@@ -1,0 +1,100 @@
+{
+  "max_angle_error_deg": {
+    "pine_flat": 0.7057,
+    "pine_quarter": 0.7059,
+    "pine_end": 0.7059,
+    "walnut_flat": 0.7058
+  },
+  "shift_errors": {
+    "ao": 0,
+    "basecolor": 0,
+    "height16": 0,
+    "normalGL": 0,
+    "roughness": 0
+  },
+  "intersections": {
+    "flat-quarter": 0.0,
+    "flat-end": 0.0,
+    "quarter-end": 0.0
+  },
+  "maps": {
+    "pine_flat": {
+      "rough_mean": 0.3268,
+      "rough_std": 0.0696
+    },
+    "pine_quarter": {
+      "rough_mean": 0.3215,
+      "rough_std": 0.064
+    },
+    "pine_end": {
+      "rough_mean": 0.3511,
+      "rough_std": 0.0731
+    },
+    "walnut_flat": {
+      "rough_mean": 0.3519,
+      "rough_std": 0.1143
+    },
+    "ponderosa_bark": {
+      "rough_mean": 0.7931,
+      "rough_std": 0.0547
+    }
+  },
+  "seams": {
+    "basecolor": [
+      1.1636,
+      1.1275
+    ],
+    "normalGL": [
+      1.2595,
+      0.9383
+    ],
+    "roughness": [
+      1.2153,
+      1.2246
+    ],
+    "height16": [
+      1.4829,
+      1.2428
+    ],
+    "ao": [
+      1.5965,
+      1.2198
+    ]
+  },
+  "pine": {
+    "rgb": [
+      89.36,
+      47.89,
+      7.06
+    ],
+    "mean": 53.763,
+    "std": 12.726,
+    "psd_pct": [
+      34.0,
+      30.58,
+      35.42
+    ],
+    "rms_gradient_xy": [
+      5.156,
+      9.025
+    ]
+  },
+  "scan": {
+    "rgb": [
+      89.29,
+      47.97,
+      6.87
+    ],
+    "mean": 53.784,
+    "std": 13.838,
+    "psd_pct": [
+      33.2,
+      28.21,
+      38.6
+    ],
+    "rms_gradient_xy": [
+      4.491,
+      9.277
+    ]
+  }
+}

@@ -1,0 +1,269 @@
+"""Periodic hoop damage, anisotropic competing fracture fronts and cork terraces."""
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+from pbr_io import save_maps
+
+import torch
+import torch.nn.functional as F
+
+
+
+@dataclass
+class BarkRecipe:
+    species: str = "ponderosa_pine"   # ponderosa_pine | scots_pine | coast_oak
+    res: int = 2048
+    trunk_circumference_mm: float = 900.0
+    trunk_height_mm: float = 900.0
+    expansion_steps: int = 42
+    flaking: float = 0.55             # 0..1 outer cork delamination
+    lichen: float = 0.22              # 0..1 moisture/exposure lichen
+    seed: int = 404
+
+
+BARK_PRESETS = {
+    "ponderosa_pine": {
+        "outer_rgb":   (0.422, 0.334, 0.265),
+        "inner_rgb":   (0.602, 0.36, 0.207),
+        "fissure_rgb": (0.10, 0.065, 0.045),
+        "aniso_ratio": 3.4,           # axial elongation of bark plates
+        "plate_scale": 10.0,
+        "fissure_mm":  26.0,
+    },
+    "scots_pine": {
+        "outer_rgb":   (0.28, 0.22, 0.18),
+        "inner_rgb":   (0.62, 0.33, 0.16),
+        "fissure_rgb": (0.11, 0.07, 0.05),
+        "aniso_ratio": 4.2,
+        "plate_scale": 13.0,
+        "fissure_mm":  19.0,
+    },
+    "coast_oak": {
+        "outer_rgb":   (0.29, 0.28, 0.25),
+        "inner_rgb":   (0.22, 0.19, 0.16),
+        "fissure_rgb": (0.08, 0.075, 0.065),
+        "aniso_ratio": 2.6,
+        "plate_scale": 16.0,
+        "fissure_mm":  22.0,
+    },
+}
+
+
+def _sample(g, x, y):
+    # Pixel centers, exact periods even for non-divisors of the texture size.
+    h,w = g.shape
+    padded = F.pad(g[None,None],(2,2,2,2),mode='circular')
+    uv = torch.stack(((x.remainder(1)*w+2)/(w+4), (y.remainder(1)*h+2)/(h+4)), -1)
+    return F.grid_sample(padded,2*uv[None]-1,mode='bicubic',align_corners=False)[0,0]
+
+
+def _plates(x,y,nx,ny,gen):
+    """Anisotropic competing fronts on a torus. Return arrival gap and plate traits."""
+    seeds = torch.rand((3,nx*ny),device=x.device,generator=gen)
+    x,y = x.remainder(1)*nx,y.remainder(1)*ny
+    ix,iy = x.floor().int(),y.floor().int()
+    x,y = x-ix,y-iy
+    first = second = torch.full_like(x,100.)
+    label = torch.zeros_like(ix)
+    # Jitter limited to +/- .39. Two closest sites lie in the 5x5 stencil.
+    for j in range(-2,3):
+        for i in range(-2,3):
+            idx = (iy+j).remainder(ny)*nx+(ix+i).remainder(nx)
+            dx = x-i-.11-.78*seeds[0,idx]
+            dy = y-j-.11-.78*seeds[1,idx]
+            dist = dx*dx+dy*dy
+            label = torch.where(dist<first,idx,label)
+            second = torch.minimum(second,torch.maximum(first,dist))
+            first = torch.minimum(first,dist)
+    return (second.sqrt()-first.sqrt())*.5, seeds[2,label], first.sqrt()
+
+
+def _periodic_blur(x: torch.Tensor, sigma_y: float, sigma_x: float) -> torch.Tensor:
+    t = x.unsqueeze(0).unsqueeze(0)
+    if sigma_x > 0.15:
+        rx = max(1, int(math.ceil(3.0 * sigma_x)))
+        cx = torch.arange(-rx, rx + 1, device=x.device, dtype=torch.float32)
+        kx = torch.exp(-0.5 * (cx / sigma_x) ** 2)
+        kx = (kx / kx.sum()).view(1, 1, 1, -1)
+        t = F.conv2d(F.pad(t, (rx, rx, 0, 0), mode="circular"), kx)
+    if sigma_y > 0.15:
+        ry = max(1, int(math.ceil(3.0 * sigma_y)))
+        cy = torch.arange(-ry, ry + 1, device=x.device, dtype=torch.float32)
+        ky = torch.exp(-0.5 * (cy / sigma_y) ** 2)
+        ky = (ky / ky.sum()).view(1, 1, -1, 1)
+        t = F.conv2d(F.pad(t, (0, 0, ry, ry), mode="circular"), ky)
+    return t[0, 0]
+
+
+def _smoothstep(e0: float, e1: float, x: torch.Tensor) -> torch.Tensor:
+    t = torch.clamp((x - e0) / max(e1 - e0, 1e-6), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> dict:
+    t0 = time.perf_counter()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=device).manual_seed(recipe.seed)
+    spec = BARK_PRESETS[recipe.species]
+    R = recipe.res
+    sim_r = 512  # nonlocal damage updated at 512x512 then physically upsampled with multi-scale micro-cork detail
+
+    def axes(n):
+        a = (torch.arange(n,device=device)+.5)/n
+        return torch.meshgrid(a,a,indexing="ij")
+
+    def heterogeneity(x,y,fx,fy):
+        return _sample(torch.randn((fy,fx),device=device,generator=gen),x,y)
+
+    sy,sx = axes(sim_r)
+    toughness = 1+.18*heterogeneity(sx,sy,18,7)+.12*heterogeneity(sx,sy,78,25)
+
+    # 2. Iterative Radial-Expansion Brittle Fracture with Anisotropic Elastic Stress Shadowing
+    # Outer rhytidome stretches circumferentially (X) as trunk radius grows -> axial primary fissures (along Y)
+    # plus secondary transverse cross-cracks (along X) breaking ridges into authentic interlocking plates!
+    damage = torch.zeros((sim_r, sim_r), device=device, dtype=torch.float32)
+    fissure_age = torch.zeros((sim_r, sim_r), device=device, dtype=torch.float32)
+
+    # Periodic directional kernels for axial crack propagation & lateral stress relief
+    for step in range(recipe.expansion_steps):
+        frac = (step + 1) / float(recipe.expansion_steps)
+        # Hoop stress increases as trunk expands; existing cracks cast a wide lateral stress shadow (X)
+        # while concentrating stress at their axial tips (Y)!
+        shadow = _periodic_blur(damage, sigma_y=3.5, sigma_x=13.5)
+        tip_boost = _periodic_blur(damage, sigma_y=9.0, sigma_x=1.4) - _periodic_blur(damage, sigma_y=2.0, sigma_x=1.4)
+        hoop_stress = (0.72 + 1.05 * frac) * torch.clamp(1.0 - 0.92 * shadow, 0.05, 1.0) + 0.55 * torch.clamp(tip_boost, 0.0, 1.0)
+
+        # Fracture nucleation & growth where local hoop stress > fracture toughness
+        excess = torch.clamp(hoop_stress - toughness, min=0.0)
+        new_crack = torch.clamp(excess * 2.8, 0.0, 1.0)
+        damage = torch.clamp(damage + new_crack * (1.0 - damage * 0.75), 0.0, 1.0)
+        # Earlier cracks open deeper and wider as trunk keeps expanding!
+        fissure_age = fissure_age + (damage > 0.25).float() / float(recipe.expansion_steps)
+
+    # Heterogeneous expansion determines the opening along competing fronts.
+    y,x = axes(R)
+    x,y = x.roll(shift_px[0],1),y.roll(shift_px[1],0)
+    width,height = recipe.trunk_circumference_mm,recipe.trunk_height_mm
+    def strands(fx,fy):
+        return heterogeneity(x,y,fx,fy)
+
+    age = _sample(fissure_age,x,y).clamp(0,1)
+    weather = strands(17,9)
+    fib = strands(835,127)
+    splinter = strands(1337,469)
+    cork_fine = strands(887,1220)
+    chips = strands(136,243)
+    dust = strands(1603,1151)
+    # Lateral deflections in mm, constrained by longitudinal reinforcement.
+    warp = 7*strands(19,9)+3.5*strands(49,24)+1.6*strands(96,68)+.72*chips+.32*cork_fine
+    shear = 12*strands(16,10)+5*strands(48,34)+2*strands(110,95)+.9*chips+.43*splinter
+    X,Y = x+warp/width,y+shear/height
+    nx = round(spec["plate_scale"]*1.35)
+    ny = max(3,round(nx/spec["aniso_ratio"]))
+    gap,patina,radius = _plates(X,Y,nx,ny,gen)
+    dist = gap*width/nx
+    # V profile with weathered shoulders. Time under load opens old joints.
+    aperture = (1.25+5.95*age+.67*weather).clamp(1,9)
+    deep_fissure = (1-dist/aperture).clamp(0,1)
+    shoulder = torch.exp(-dist/(aperture*1.78))
+    plate_mask = 1-deep_fissure
+    # Arrested secondary splits and cross-grain brittle scales.
+    gap2,oxidation,_ = _plates(X+.34*warp/width,Y,39,17,gen)
+    arrest = _smoothstep(-.8,.84,weather*.58+strands(38,21)*.46+age)
+    split = (1-gap2*width/39/1.85).clamp(0,1)*arrest
+    # Layer loss by discontinuous fracture across two scales. Rounded bevel
+    # only within ~1 pixel. Prefer peeling near openings and dry raised edges.
+    flakes = recipe.flaking
+    gap3,scale,tip = _plates(x+(.28*warp+.25*chips)/width,
+                            y+(.44*shear+.48*chips+.24*dust)/height,38,91,gen)
+    gap4,chip,_ = _plates(x+(.19*warp+.35*splinter)/width,
+                           y+(.23*shear+.38*dust)/height,102,177,gen)
+    # Rupture of thin sheets. Cross-grain steps follow locally tilted strata,
+    # terminate on boundaries, and lift on the dry side of each cut.
+    strata = (y*128 + .53*scale + .09*shear + .052*chips + .025*dust).remainder(1)
+    detach = _smoothstep(.22,.84,scale+.21*weather)*plate_mask*flakes
+    terrace = (strata-.5)*detach
+    peel = torch.exp(-((strata-.925)/.069)**2)*detach
+    curl = torch.exp(-gap3*12)*_smoothstep(.18,.73,scale)*tip
+    lip = torch.exp(-gap4*14)*chip
+    loss = (.32*patina+.24*oxidation+.31*scale+.13*chip+.06*weather+.12*shoulder)
+    layer1 = _smoothstep(.26,.30,1-loss+.26*(.55-flakes))
+    layer2 = _smoothstep(.49,.54,1-loss+.31*(.55-flakes))
+    exposed_inner = (1-.52*layer1-.48*layer2+.2*shoulder).clamp(0,1)
+    pits = (-dust-.42*splinter-1.27).clamp(0,1)
+    relief = 1.9*patina+1.35*oxidation+flakes*(2.85*scale+1.27*chip+1.52*curl+.44*lip)
+    relief += 1.25*terrace+.54*peel+.97*layer1+.74*layer2+.55*weather-.69*radius
+    h_mm = (relief*plate_mask - spec["fissure_mm"]*(.34*deep_fissure+.17*shoulder)*(.64+.67*age)
+            - 3.2*split+.098*chips+.054*cork_fine+.066*fib+.04*splinter-.225*pits)
+    h_mm = _periodic_blur(h_mm,.48,.48)
+    def pigment(key):
+        return torch.tensor(spec[key],device=device)**2.2
+    plate_col = torch.lerp(pigment("outer_rgb"),pigment("inner_rgb"),exposed_inner[...,None])
+    value = (.31*(oxidation-.5)+.37*(scale-.5)+.21*(chip-.5)+.18*weather+.16*chips+
+             .145*cork_fine+.21*fib+.157*splinter+.128*dust-.59*pits+.55*curl+.36*lip+.44*terrace+.49*peel)
+    plate_col = plate_col*torch.exp(value.clamp(-1.6,1.2)[...,None])
+    fiss_mix = (deep_fissure*1.13+.16*shoulder+.56*split).clamp(0,1)
+    albedo_lin = torch.lerp(plate_col,pigment("fissure_rgb"),fiss_mix[...,None])
+
+    # Crevice AO and weathering-biased lichen
+    h_blur_s = _periodic_blur(h_mm, 3.0, 3.0)
+    h_blur_l = _periodic_blur(h_mm, 16.0, 16.0)
+    ao = torch.clamp(
+        torch.exp(-torch.clamp((h_blur_s - h_mm) * 0.14, min=0.0))
+        * torch.exp(-torch.clamp((h_blur_l - h_mm) * 0.075, min=0.0))
+        * (1.0 - 0.55 * deep_fissure),
+        0.10, 1.0,
+    )
+
+    if recipe.lichen > 0.01:
+        lich_n = .52*strands(28,16)+.27*chips+.21*dust
+        # Lichen prefers weathered outer plate shoulders with moderate moisture
+        lichen_mask = _smoothstep(0.85 - 0.55 * recipe.lichen, 1.25 - 0.45 * recipe.lichen, lich_n) * plate_mask * layer1
+        lichen_col = torch.tensor([0.36, 0.42, 0.27], device=device).view(1, 1, 3) ** 2.2
+        albedo_lin = albedo_lin * (1.0 - 0.36 * lichen_mask.unsqueeze(-1)) + lichen_col * (0.36 * lichen_mask.unsqueeze(-1))
+    else:
+        lichen_mask = torch.zeros_like(h_mm)
+
+    # Roughness: dry cork is matte (0.76-0.93), slightly smoother on worn outer ridges, rough in fissures/lichen
+    roughness = torch.clamp(
+        0.80 + 0.09 * deep_fissure + 0.06 * lichen_mask - 0.05 * layer2 + 0.05 * cork_fine,
+        0.58, 0.98,
+    )
+
+    # Seamless periodic normals (OpenGL +Y up)
+    px_per_mm_x = R / recipe.trunk_circumference_mm
+    px_per_mm_y = R / recipe.trunk_height_mm
+    dx = 0.5 * (torch.roll(h_mm, -1, dims=1) - torch.roll(h_mm, 1, dims=1)) * px_per_mm_x
+    dy = 0.5 * (torch.roll(h_mm, -1, dims=0) - torch.roll(h_mm, 1, dims=0)) * px_per_mm_y
+    inv_l = torch.rsqrt(dx * dx + dy * dy + 1.0)
+    normal_gl = 0.5 + 0.5 * torch.stack([-dx * inv_l, dy * inv_l, inv_l], dim=-1)
+
+    h_min = float(h_mm.min().item())
+    h_max = float(h_mm.max().item())
+    h_norm = (h_mm - h_min) / max(h_max - h_min, 1e-5)
+
+    save_maps(out_dir,albedo_lin,normal_gl,roughness,h_norm,ao)
+    elapsed = time.perf_counter() - t0
+    meta = {
+        "recipe": asdict(recipe),
+        "device": str(device),
+        "elapsed_sec": round(elapsed, 3),
+        "height_mm_range": [round(h_min, 3), round(h_max, 3)],
+        "fissure_fraction": round(float(deep_fissure.mean().item()), 4),
+        "inner_cork_fraction": round(float(exposed_inner.mean().item()), 4),
+        "tileable": True,
+    }
+    (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
+
+
+if __name__ == "__main__":
+    out = Path(__file__).parent / "out" / "ponderosa_bark"
+    info = generate_bark_pbr(BarkRecipe(), out)
+    print(json.dumps(info, indent=2))
