@@ -1,5 +1,5 @@
 """Blender 4.5: blender -b --factory-startup --python-exit-code 1 -P render_kino_trailer.py
-Append -- --preview-stills for four uncaptained camera negatives only.
+Append -- --preview-stills for five captioned hero stills only.
 Full delivery requires ffmpeg with drawtext, libx264 and AAC on PATH.
 """
 import json
@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import time
-import wave
+import re
 
 import bpy
 from mathutils import Vector
@@ -100,6 +100,8 @@ def finish(folder):
     normal.inputs["Strength"].default_value = .12 if "cellular" in folder.name else .32
     wire(texture("normalGL"), normal.inputs["Color"])
     wire(normal.outputs[0], bs["Normal"])
+    if "cellular" in folder.name:
+        bs["Specular IOR Level"].default_value = .20
     if folder.name != PACKS[2]:
         split = new("ShaderNodeSeparateColor")
         wire(texture("anisotropy"), split.inputs[0])
@@ -167,7 +169,7 @@ def specimen(index):
     im.pixels.foreach_get(pixels)
     field = pixels.reshape(ny,nx,-1)[:,:,0]
     bpy.data.images.remove(im)
-    step = 1 if index == 2 else (2 if PREVIEW else 1)
+    step = 1
     if micro:
         xs, ys = slice(256,1792,step), slice(384,1664,step)
     elif index == 2:
@@ -176,7 +178,7 @@ def specimen(index):
         xs = ys = slice(None,None,step)
     u = (np.arange(nx,dtype=np.float32)[xs]+.5)/nx
     v = (np.arange(ny,dtype=np.float32)[ys]+.5)/ny
-    z = (lo+(hi-lo)*field[ys,xs])*unit*(4.5 if index in (3,4) else 1)
+    z = (lo+(hi-lo)*field[ys,xs])*unit
     mat = finish(folder)
     if index == 2:
         # Duplicate the rear meridian for the UV seam. Taper and buttress
@@ -193,9 +195,9 @@ def specimen(index):
         width = unit*meta["fov_mm"]
         return milled(mat,width,width,z,u,v,[(.0001,.0003),(.0001,.048)])
     obj = milled(mat,recipe["width_mm"]*unit,recipe["height_mm"]*unit,z,u,v,
-                 [(.00035,.00008),(.0006,.00035),(.0007,.0007),(.0007,.009),(.0003,.0095)])
+                 [(.000045,.000015),(.000075,.000045),(.00009,.00009),(.00009,.009),(.00003,.0095)])
     if index in (0,1):
-        obj.location.y = (.0625 if index == 1 else -.0625)
+        obj.location.y = (1 if index == 1 else -1) * (recipe["height_mm"]*unit*(1-1/ny)/2 + .00009)
     return obj
 
 
@@ -225,46 +227,66 @@ def stage(beat):
         specimen(0)
     specimen(beat)
     if beat == 2:
-        s.view_settings.exposure = -0.45
-        key = lamp("Sun break",(1,.52,.22),11.5,.028)
-        aim(lamp("Forest sky",(.46,.68,.78),.35,.32,.4),(-.23,-.36,.15),(0,-.14,0))
+        s.cycles.samples = 32 if PREVIEW else 48
+        sky = s.world.node_tree.nodes["Background"].inputs
+        sky[0].default_value = (.73,.85,1,1)
+        sky[1].default_value = .82
+        # A muted backdrop at the silhouette, independent of skylight energy.
+        tree = s.world.node_tree
+        path = tree.nodes.new("ShaderNodeLightPath")
+        backdrop = tree.nodes.new("ShaderNodeMixRGB")
+        backdrop.inputs[1].default_value = sky[0].default_value
+        backdrop.inputs[2].default_value = (.016,.024,.020,1)
+        tree.links.new(path.outputs["Is Camera Ray"],backdrop.inputs[0])
+        tree.links.new(backdrop.outputs[0],sky[0])
+        sun = bpy.data.lights.new("Afternoon", "SUN")
+        sun.color, sun.energy, sun.angle = (1,.91,.78), 3.1, math.radians(3)
+        key = link(sun)
+        aim(key,(.82,-.44,.54),(0,0,0))
+        aim(lamp("Open sky",(.78,.89,1),2.6,.65,.7),(-.42,-.38,.29),(0,-.14,0))
+    elif beat in (3,4):
+        s.world.node_tree.nodes["Background"].inputs[0].default_value = (.55,.56,.58,1)
+        key = lamp("Epi",(1,.97,.92),3.6 if beat==3 else 2.2,.4,.38)
     else:
-        micro = beat in (3,4)
-        key = lamp("Blade",(1,.54,.18) if micro else (1,.80,.58),
-                   3.8 if micro else 0.34,.24,.032 if micro else .024)
-        aim(lamp("Bounce",(.62,.76,1),0.45 if micro else 0.08,.36,.28),(-.15,-.13,.29),(0,0,0))
-        aim(lamp("Edge",(1,.66,.37),0.75 if micro else 0.16,.15,.045),(.22,.03,.095),(0,0,0))
+        key = lamp("Softbox",(1,.94,.85),.65 if beat==1 else .39,.26,.16)
+        aim(lamp("Bounce",(.83,.91,1),.23,.36,.28),(-.15,-.13,.29),(0,0,0))
+        aim(lamp("Rim",(1,.88,.70),.36,.19,.045),(.18,.07,.09),(0,0,0))
     return s,key
 
 
 def compose(s,key,beat,t):
     cam = s.camera
-    p = .65*t+.35*t*t*(3-2*t)
-    q = p-.5
+    q = .65*t+.35*t*t*(3-2*t)-.5
     if beat == 2:
-        target = (.038*q,-.144,.18*q)
-        eye = (.086-.055*p,-.443,.18*q-.044)
-        aim(key,(.294,-.218,.18*q+.12),(.035,-.138,.18*q))
-        lens,stop,rack = 90,5.6,-.003
+        target = (.008*q,-.144,.16*q)
+        eye = (.052-.040*q,-.610,.16*q-.024)
+        lens,stop = 58,8
     else:
         if beat in (3,4):
-            target = (.068*q,.018*math.sin(math.pi*q),.002 if beat==3 else 0)
-            offset = Vector((.051,-.218,.307))
-            source = (-.255,.14+.14*q,.073+.026*p)
-            lens,stop,rack = 78,9, .005*q
+            # Target emergent cambial growth-ring transition (Beat 3) & living hyphae vessel-collision zone (Beat 4a)
+            if beat == 3:
+                target = (-.038+.042*q,-.012+.008*q,0)
+                offset = (0,-.058,.345)
+            else:
+                target = (-.020+.024*q,-.010+.012*q,0)
+                offset = (0,-.028,.215)
+            source = (-.055,.074,.30)
+            lens,stop = 78,11
         else:
-            gallery = beat==5
-            target = ((.057 if gallery else .085)*q, (.006 if gallery else .032)*q,0)
-            offset = Vector((.072,-.195,.168 if gallery else .148))
-            source = (-.086+.26*q,.215,.165+.035*q)
-            lens,stop = 85, 5.6 if gallery else 4.5
-            rack = (.008 if gallery else .018)*math.sin(math.pi*q)
-        eye = Vector(target)+offset
+            if beat == 5:
+                target = (.021+.021*q,.012+.004*q,0)
+                offset = (.005,-.026,.318)
+            else:
+                target = (.062*q,.003*q,0)
+                offset = (.018,-.033,.355)
+            source = (-.115+.12*q,.128,.215)
+            lens,stop = 85,8
+        eye = Vector(target)+Vector(offset)
         aim(key,source,target)
     aim(cam,eye,target)
     cam.data.lens = lens
     cam.data.dof.aperture_fstop = stop
-    cam.data.dof.focus_distance = (Vector(eye)-Vector(target)).length+rack
+    cam.data.dof.focus_distance = (Vector(eye)-Vector(target)).length
 
 
 def soundtrack(path):
@@ -283,6 +305,12 @@ def soundtrack(path):
         for n,weight in enumerate((1,.62,.32,.16,.13,.08,.036,.021),1):
             bow = .8+.2*np.cos(tau*(.09+.013*n)*t+rng.uniform(0,tau))
             voice += weight*bow*np.sin(n*phase+rng.uniform(0,tau))
+        # Upper partials and band-limited bow friction.
+        for n in range(math.ceil(2050/root), math.floor(4700/root)+1):
+            voice += .012*(2050/(n*root))*np.sin(n*phase+rng.uniform(0,tau))
+        freq = np.fft.rfftfreq(len(t),1/rate)
+        friction = np.fft.rfft(rng.standard_normal(len(t)))
+        voice += .024*np.fft.irfft(friction*np.exp(-((freq-3200)/1350)**2))
         stereo += (gain*env*voice)[:,None]*np.array([1-pan,1+pan])
     # Inharmonic soundboard modes with a soft reverse attack and damped tail.
     for beat,pan in [(3.96,-.32),(7.99,.38),(11.98,-.26),(14,.16)]:
@@ -291,18 +319,29 @@ def soundtrack(path):
             env = np.exp(np.minimum(x,0)*2.7-np.maximum(x,0)/decay)
             mode = env*np.sin(tau*hz*x+rng.uniform(0,tau))*(98/hz)**.75
             stereo += .52*mode[:,None]*np.array([1-pan,1+pan])
+        attack = np.maximum(x,0)
+        tap = sum(np.sin(tau*f*attack)*np.exp(-attack/d)
+                  for f,d in [(1140,.062),(2340,.034),(3510,.021),(5160,.012)])
+        stereo += .115*tap[:,None]*np.array([1-pan,1+pan])
     for delay,level in [(.051,.16),(.113,.12),(.217,.08),(.361,.05)]:
         k = round(delay*rate)
         stereo[k:] += level*stereo[:-k,::-1]
     stereo *= (np.sin(np.clip(np.minimum(t/1.3,(16-t)/1.55),0,1)*math.pi/2)**2)[:,None]
-    with wave.open(str(path),"wb") as wav:
-        wav.setparams((2,2,rate,0,"NONE","not compressed"))
-        wav.writeframes((stereo*(28000/np.max(np.abs(stereo)))).astype("<i2").tobytes())
+    # Two-pass integrated loudness measurement and true peak limiting.
+    raw = stereo.astype("<f4").tobytes()
+    cmd = [shutil.which("ffmpeg"),"-hide_banner","-y","-f","f32le","-ar",str(rate),
+           "-ac","2","-i","pipe:0","-af"]
+    norm = "loudnorm=I=-14:TP=-1.5:LRA=11"
+    report = subprocess.run(cmd+[norm+":print_format=json","-f","null","-"],
+                            input=raw,stderr=subprocess.PIPE,check=True).stderr.decode()
+    m = json.loads(report[report.rindex("{"):report.rindex("}")+1])
+    for k in ("I","TP","LRA","thresh"):
+        norm += f":measured_{k}=" + m["input_"+k.lower()]
+    norm += ":linear=true:offset="+m["target_offset"]
+    subprocess.run(cmd+[norm,"-ar",str(rate),"-c:a","pcm_s24le",str(path)],input=raw,check=True)
 
 
-def deliver(ffmpeg, font):
-    wav = QA/"kino_score.wav"
-    soundtrack(wav)
+def titles(font,frame=None):
     filters = ["pad=1920:1080:0:138:black","setsar=1",
                "fade=in:s=0:n=10","fade=out:s=362:n=9"]
 
@@ -311,18 +350,28 @@ def deliver(ffmpeg, font):
         filters.append(f"drawtext=fontfile='{font.name}':text='{label}':fontsize={size}:"
                        f"fontcolor=0xF7F2E9:x=(w-tw)/2:y={y}-th/2:alpha='{alpha}'")
 
-    type_line("S I M U L A T U R E",32,539,2,53,13,.92)
+    type_line("S I M U L A T U R E",32,69,0,91,9,.94)
     for label,start,end in [
-        ("LIVING TIMBER",52,94),
-        ("HOOP-STRESS BARK",101,188),
-        ("CELLULAR ANATOMY   /   1.95 µm/px",197,284),
-        ("MICROBIOLOGICAL SPALTING",291,359),
+        ("WALNUT & SCOTS PINE",0,96),
+        ("PONDEROSA PINE BARK",96,192),
+        ("SCOTS PINE  ·  TRANSVERSE SECTION  (4 mm FOV)",192,288),
+        ("SPALTED MAPLE  ·  CELLULAR MICROBIOLOGY",288,336),
+        ("SPALTED SUGAR MAPLE  ·  240 mm PLANK",336,370),
     ]:
-        type_line(label,19,1007,start,end,7,.74)
-    type_line("SIMULATURE",54,540,369,389,5,1)
+        type_line(label,24,1011,start,end,6,.90)
+    type_line("SIMULATURE",54,540,370,389,5,1)
+    if frame is not None:
+        # Still frames have no timeline, evaluate title opacity at hero time.
+        filters = [re.sub(r"\bn\b",str(frame),f) for f in filters if not f.startswith("fade")]
+    return ",".join(filters)
+
+
+def deliver(ffmpeg,font):
+    wav = QA/"kino_score.wav"
+    soundtrack(wav)
     subprocess.run([ffmpeg,"-hide_banner","-loglevel","warning","-y",
                     "-framerate","24","-start_number","0","-i",str(FRAMES/"%04d.png"),
-                    "-i",str(wav),"-vf",",".join(filters),"-t","16",
+                    "-i",str(wav),"-vf",titles(font),"-t","16",
                     "-c:v","libx264","-preset","slow","-crf","15","-pix_fmt","yuv420p",
                     "-c:a","aac","-b:a","256k","-movflags","+faststart",
                     str(QA/"Simulature_Kino_Trailer_1080p.mp4")],
@@ -333,24 +382,27 @@ def main():
     start = time.perf_counter()
     destination = QA/"kino_preview" if PREVIEW else FRAMES
     destination.mkdir(parents=True,exist_ok=True)
-    if not PREVIEW:
-        ffmpeg = shutil.which("ffmpeg")
-        font = Path("C:/Windows/Fonts/segoeui.ttf")
-        if not ffmpeg or not font.is_file():
-            raise RuntimeError("Full delivery needs ffmpeg on PATH and Windows Segoe UI")
+    ffmpeg = shutil.which("ffmpeg")
+    font = Path("C:/Windows/Fonts/segoeui.ttf")
+    if not ffmpeg or not font.is_file():
+        raise RuntimeError("Titles need ffmpeg on PATH and Windows Segoe UI")
     # Beat four cuts from the microscope to the oil finish at frame 336.
-    heroes = {1:34,2:150,3:241,5:359}
+    heroes = {1:34,2:150,3:241,4:311,5:359}
     for beat,(first,count) in enumerate([(0,96),(96,96),(192,96),(288,48),(336,48)],1):
-        if PREVIEW and beat not in heroes:
-            continue
         scene,key = stage(beat)
         for frame in ([heroes[beat]] if PREVIEW else range(first,first+count)):
             scene.frame_set(frame)
             compose(scene,key,beat,(frame-first)/(count-1))
-            name = f"shot_{min(beat,4)}.png" if PREVIEW else f"{frame:04d}.png"
-            scene.render.filepath = str(destination/name)
+            name = "shot_"+("1","2","3","4a","4b")[beat-1]+".png" if PREVIEW else f"{frame:04d}.png"
+            negative = destination/(".negative.png" if PREVIEW else name)
+            scene.render.filepath = str(negative)
             if "FINISHED" not in bpy.ops.render.render(write_still=True):
                 raise RuntimeError(f"Render cancelled at frame {frame}")
+            if PREVIEW:
+                subprocess.run([ffmpeg,"-v","error","-y","-i",str(negative),"-vf",
+                                titles(font,frame),"-frames:v","1",str(destination/name)],
+                               cwd=font.parent,check=True)
+                negative.unlink()
     if not PREVIEW:
         deliver(ffmpeg,font)
     print(f"Kino complete in {time.perf_counter()-start:.1f}s")

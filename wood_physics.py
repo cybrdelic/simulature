@@ -32,14 +32,14 @@ class WoodRecipe:
 
 SPECIES_PRESETS = {
     "scots_pine": {
-        "earlywood_rgb": (0.86, 0.71, 0.50),
-        "latewood_rgb":  (0.56, 0.36, 0.20),
-        "knot_rgb":      (0.63, 0.435, 0.244),
-        "stain_sigma":   (3.78, 5.37, 9.52),
-        "ring_mm_base":  (1.8, 3.95),
-        "late_start":    0.72,
-        "ray_strength":  0.14,
-        "pore_strength": 0.08,
+        "earlywood_rgb": (0.93, 0.81, 0.60),
+        "latewood_rgb":  (0.66, 0.42, 0.22),
+        "knot_rgb":      (0.52, 0.30, 0.14),
+        "stain_sigma":   (0.38, 0.58, 0.98),
+        "ring_mm_base":  (1.9, 4.10),
+        "late_start":    0.70,
+        "ray_strength":  0.12,
+        "pore_strength": 0.05,
     },
     "white_oak": {
         "earlywood_rgb": (0.76, 0.63, 0.45),
@@ -52,14 +52,24 @@ SPECIES_PRESETS = {
         "pore_strength": 0.28,
     },
     "black_walnut": {
-        "earlywood_rgb": (0.39, 0.28, 0.20),
-        "latewood_rgb":  (0.20, 0.13, 0.09),
-        "knot_rgb":      (0.11, 0.07, 0.05),
-        "stain_sigma":   (0.35, 0.55, 0.85),
-        "ring_mm_base":  (1.10, 2.50),
+        "earlywood_rgb": (0.29, 0.19, 0.13),
+        "latewood_rgb":  (0.13, 0.08, 0.05),
+        "knot_rgb":      (0.08, 0.05, 0.03),
+        "stain_sigma":   (0.32, 0.50, 0.78),
+        "ring_mm_base":  (1.20, 2.65),
         "late_start":    0.68,
-        "ray_strength":  0.16,
-        "pore_strength": 0.22,
+        "ray_strength":  0.14,
+        "pore_strength": 0.20,
+    },
+    "sugar_maple": {
+        "earlywood_rgb": (0.91, 0.83, 0.68),
+        "latewood_rgb":  (0.73, 0.59, 0.42),
+        "knot_rgb":      (0.32, 0.19, 0.09),
+        "stain_sigma":   (0.26, 0.42, 0.68),
+        "ring_mm_base":  (1.05, 2.35),
+        "late_start":    0.78,
+        "ray_strength":  0.26,
+        "pore_strength": 0.06,
     },
 }
 
@@ -233,9 +243,15 @@ def anatomy(recipe, x3, y3, z3):
     density = strength_t[phase.long().clamp_max(len(radii)-1)]*(.23*t+.71*rise)
     density = density*(1-_smoothstep(.93,1,t))
     density = (density*(1-knot_mask)+branch_density+.18*collar).clamp(0,1.16)
-    ducts = (field(x3,u,v,1.35,.16,.19)-1.96).clamp(0,1)
-    pores = (ducts*(.26+.45*rise) if recipe.species == "scots_pine" else
-             (-fine-1.03).clamp(0,1.5)*(1-rise)*spec["pore_strength"]*3)
+    ducts = _smoothstep(1.65, 2.55, field(x3,u,v,1.35,.16,.19))
+    pore_raw = _smoothstep(0.95, 2.15, -fine)
+    if recipe.species == "scots_pine":
+        pores = ducts * (0.20 + 0.35 * rise)
+    elif recipe.species == "sugar_maple":
+        # Diffuse-porous fine maple vessels distributed softly across the ring
+        pores = pore_raw * (0.55 + 0.45 * (1.0 - rise)) * spec["pore_strength"] * 1.6
+    else:
+        pores = pore_raw * (0.25 + 0.75 * (1.0 - rise)) * spec["pore_strength"] * 2.4
     ray = field(x3,ay,az,1.7,.23,4.6)
     # Reorient tracheid sampling onto the inclined branch axis. Mix field
     # values rather than interpolating between unrelated spatial labels.

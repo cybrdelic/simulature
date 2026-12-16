@@ -28,12 +28,12 @@ class BarkRecipe:
 
 BARK_PRESETS = {
     "ponderosa_pine": {
-        "outer_rgb":   (0.422, 0.334, 0.265),
-        "inner_rgb":   (0.602, 0.36, 0.207),
-        "fissure_rgb": (0.10, 0.065, 0.045),
-        "aniso_ratio": 3.4,           # axial elongation of bark plates
-        "plate_scale": 10.0,
-        "fissure_mm":  26.0,
+        "outer_rgb":   (0.49, 0.43, 0.36),   # sun-weathered dry silver-buff outer cork plates
+        "inner_rgb":   (0.57, 0.36, 0.22),   # warm cinnamon-rust freshly shed inner rhytidome scales
+        "fissure_rgb": (0.14, 0.095, 0.068), # deep umber fibrous fissure bark (never flat black void!)
+        "aniso_ratio": 3.8,                  # tall interlocking jigsaw plates
+        "plate_scale": 12.0,
+        "fissure_mm":  16.5,                 # physical depth without stretched vertical wall spikes
     },
     "scots_pine": {
         "outer_rgb":   (0.28, 0.22, 0.18),
@@ -197,19 +197,29 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
     layer2 = _smoothstep(.49,.54,1-loss+.31*(.55-flakes))
     exposed_inner = (1-.52*layer1-.48*layer2+.2*shoulder).clamp(0,1)
     pits = (-dust-.42*splinter-1.27).clamp(0,1)
-    relief = 1.9*patina+1.35*oxidation+flakes*(2.85*scale+1.27*chip+1.52*curl+.44*lip)
-    relief += 1.25*terrace+.54*peel+.97*layer1+.74*layer2+.55*weather-.69*radius
-    h_mm = (relief*plate_mask - spec["fissure_mm"]*(.34*deep_fissure+.17*shoulder)*(.64+.67*age)
-            - 3.2*split+.098*chips+.054*cork_fine+.066*fib+.04*splinter-.225*pits)
-    h_mm = _periodic_blur(h_mm,.48,.48)
+    # Crisp flaky jigsaw-plate relief: flat-topped stratified papery cork scales + fibrous fissure floors!
+    fiss_fibers = 0.45 * fib + 0.30 * splinter + 0.25 * cork_fine
+    relief = 1.45*patina+1.05*oxidation+flakes*(2.35*scale+1.45*chip+1.35*curl+.68*lip)
+    relief += 1.45*terrace+.72*peel+.88*layer1+.68*layer2+.38*weather-.35*radius
+    fiss_prof = _smoothstep(0.05, 0.92, deep_fissure)
+    h_mm = (relief*plate_mask
+            - spec["fissure_mm"]*(.46*fiss_prof+.15*shoulder)*(.68+.55*age)
+            + 0.42*fiss_fibers*fiss_prof
+            - 2.4*split+.18*chips+.14*cork_fine+.15*fib+.11*splinter-.24*pits)
+    # Minimal blur (0.28 px) preserves crisp papery cork scale steps instead of waxy melted knobs!
+    h_mm = _periodic_blur(h_mm,.28,.28)
     def pigment(key):
         return torch.tensor(spec[key],device=device)**2.2
     plate_col = torch.lerp(pigment("outer_rgb"),pigment("inner_rgb"),exposed_inner[...,None])
-    value = (.31*(oxidation-.5)+.37*(scale-.5)+.21*(chip-.5)+.18*weather+.16*chips+
-             .145*cork_fine+.21*fib+.157*splinter+.128*dust-.59*pits+.55*curl+.36*lip+.44*terrace+.49*peel)
-    plate_col = plate_col*torch.exp(value.clamp(-1.6,1.2)[...,None])
-    fiss_mix = (deep_fissure*1.13+.16*shoulder+.56*split).clamp(0,1)
-    albedo_lin = torch.lerp(plate_col,pigment("fissure_rgb"),fiss_mix[...,None])
+    # Bleached dry silver-grey highlight along curled outer scale lips
+    dry_edge = torch.tensor([0.62, 0.56, 0.49], device=device) ** 2.2
+    plate_col = torch.lerp(plate_col, dry_edge, (curl * 0.42 + lip * 0.28).clamp(0, 0.55)[..., None])
+    value = (.24*(oxidation-.5)+.30*(scale-.5)+.20*(chip-.5)+.14*weather+.16*chips+
+             .16*cork_fine+.22*fib+.18*splinter+.14*dust-.48*pits+.38*curl+.30*lip+.32*terrace+.36*peel)
+    plate_col = plate_col*torch.exp(value.clamp(-1.2,0.9)[...,None])
+    fiss_col = pigment("fissure_rgb") * torch.exp((0.28 * fiss_fibers).clamp(-0.6, 0.6)[..., None])
+    fiss_mix = (fiss_prof*0.95+.14*shoulder+.48*split).clamp(0,1)
+    albedo_lin = torch.lerp(plate_col, fiss_col, fiss_mix[...,None])
 
     # Crevice AO and weathering-biased lichen
     h_blur_s = _periodic_blur(h_mm, 3.0, 3.0)
