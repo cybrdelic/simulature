@@ -23,8 +23,8 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from wood_physics import WoodRecipe, generate_wood_pbr
-from bark_physics import BarkRecipe, generate_bark_pbr
+from simulature.matter.wood import WoodRecipe, generate_wood_pbr
+from simulature.matter.bark import BarkRecipe, generate_bark_pbr
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -445,7 +445,7 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
 
 
 def pack_simulature_bark(simulature_root: Path, out_dir: Path):
-    """Pack Simulature's verified zero-seam Ponderosa bark directly into maps_v2 triplet."""
+    """Pack Simulature's verified zero-seam Ponderosa bark directly into a 2K PBR triplet."""
     t0 = time.perf_counter()
     bark_dir = simulature_root / "out" / "ponderosa_bark"
     if not (bark_dir / "basecolor.png").is_file():
@@ -459,21 +459,22 @@ def pack_simulature_bark(simulature_root: Path, out_dir: Path):
     print(f"  coastal_bark_2k       {time.perf_counter()-t0:.2f}s (packed from Simulature ponderosa_bark)")
 
 
-def generate_isla_vista_pack(maps_v2_dir: Path, simulature_root: Path):
-    print(f"[Simulature] Generating 2K physics PBR architectural pack -> {maps_v2_dir} ({DEVICE})")
+def generate_surface_suite(out_dir: Path, cache_root: Path | None = None):
+    """Generate all 9 seamless 2K physics PBR architectural & terrain surface triplets."""
+    print(f"[Simulature] Generating 2K physics PBR surface pack -> {out_dir} ({DEVICE})")
     t_all = time.perf_counter()
-    gen_asphalt_weathered(maps_v2_dir)
-    gen_concrete_broom(maps_v2_dir)
-    gen_stucco_california(maps_v2_dir)
-    gen_wood_fence_and_shakes(maps_v2_dir, simulature_root / "out")
-    gen_roof_gravel(maps_v2_dir)
-    gen_cast_iron(maps_v2_dir)
-    gen_coastal_sand(maps_v2_dir)
-    pack_simulature_bark(simulature_root, maps_v2_dir)
-    print(f"[Simulature] All 9 Isla Vista 2K PBR packs generated in {time.perf_counter()-t_all:.2f}s!")
+    cache_base = cache_root if cache_root is not None else (Path(__file__).resolve().parents[2] / "out")
+    gen_asphalt_weathered(out_dir)
+    gen_concrete_broom(out_dir)
+    gen_stucco_california(out_dir)
+    gen_wood_fence_and_shakes(out_dir, cache_base)
+    gen_roof_gravel(out_dir)
+    gen_cast_iron(out_dir)
+    gen_coastal_sand(out_dir)
+    pack_simulature_bark(cache_base.parent, out_dir)
+    print(f"[Simulature] All 9 2K PBR surface packs generated in {time.perf_counter()-t_all:.2f}s!")
 
 
 if __name__ == "__main__":
-    root = Path(__file__).resolve().parent
-    target = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\isla_vista\maps_v2")
-    generate_isla_vista_pack(target, root)
+    root = Path(__file__).resolve().parents[2]
+    generate_surface_suite(root / "out" / "surface_suite_2k", root / "out")

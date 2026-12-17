@@ -27,7 +27,7 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "spalt_micro_3d"
 DIAG_PNG = ROOT / "out" / "simulature_v10_micro" / "spalt_micro_3d_diag.png"
 

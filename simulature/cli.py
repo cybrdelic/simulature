@@ -1,0 +1,158 @@
+"""Simulature Unified CLI — Matter, Surfaces, Inverse Photo-to-Physics & Validation."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from simulature.matter.wood import WoodRecipe, generate_wood_pbr, SPECIES_PRESETS
+from simulature.matter.bark import BarkRecipe, generate_bark_pbr, BARK_PRESETS
+from simulature.matter.architectural import generate_surface_suite
+from simulature.inverse.photo_to_physics import fit_photo_to_physics
+from simulature.validate.verify import audit
+
+
+def _run_matter(args) -> None:
+    if args.res < 128 or args.res % 2 or args.knots < 0 or args.benchmark < 0:
+        raise SystemExit("Use even resolution >=128 and nonnegative counts")
+    if any(not 0 <= a <= 1 for a in [args.checks, args.wear, args.lichen, args.flaking]):
+        raise SystemExit("Use levels between zero and one")
+    if args.material == "suite" and args.species:
+        raise SystemExit("Suite has fixed species")
+    jobs = []
+
+    def wood(name, species, cut):
+        if species not in SPECIES_PRESETS:
+            raise SystemExit(f"Unknown wood species: {species}")
+        end = cut == "end"
+        rec = WoodRecipe(
+            species=species,
+            cut=cut,
+            res_x=args.res,
+            res_y=args.res if end else args.res // 2,
+            height_mm=240 if end else 120,
+            knots=args.knots,
+            finish=args.finish,
+            wear_level=args.wear,
+            drying_checks=args.checks,
+            seed=args.seed,
+        )
+        jobs.append((name, generate_wood_pbr, rec))
+
+    if args.material == "suite":
+        for cut in ("flat", "quarter", "end"):
+            wood("pine_" + cut, "scots_pine", cut)
+        wood("walnut_flat", "black_walnut", "flat")
+    elif args.material == "wood":
+        wood("", args.species or "scots_pine", args.cut)
+    if args.material != "wood":
+        species = args.species or "ponderosa_pine"
+        if species not in BARK_PRESETS:
+            raise SystemExit(f"Unknown bark species: {species} (choices: {list(BARK_PRESETS)})")
+        jobs.append(
+            (
+                "ponderosa_bark" if args.material == "suite" else "",
+                generate_bark_pbr,
+                BarkRecipe(
+                    species=species,
+                    res=args.res,
+                    flaking=args.flaking,
+                    lichen=args.lichen,
+                    seed=args.seed,
+                ),
+            )
+        )
+
+    timings = {
+        "device": torch.cuda.get_device_name() if torch.cuda.is_available() else "CPU",
+        "torch": str(torch.__version__),
+        "warmups": 1,
+        "seconds": {},
+    }
+    for name, generate, rec in jobs:
+        path = args.out / name
+        runs = []
+        for _ in range(args.benchmark + 1):
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            start = time.perf_counter()
+            info = generate(rec, path)
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            runs.append(round(time.perf_counter() - start, 4))
+        if args.benchmark:
+            median, p95 = np.percentile(runs[1:], [50, 95])
+            record = dict(warmup=runs[0], runs=runs[1:], median=median, p95=p95)
+            timings["seconds"][name or path.name] = record
+            print(name, record, flush=True)
+        else:
+            print(path, info["elapsed_sec"], info["height_mm_range"], flush=True)
+    if args.benchmark:
+        (args.out / "timings.json").write_text(json.dumps(timings, indent=2))
+
+
+def main(argv: list[str] | None = None) -> None:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Backwards-compatible invocation: `python -m simulature --material suite --out out`
+    if argv and argv[0].startswith("--"):
+        argv = ["matter", *argv]
+
+    p = argparse.ArgumentParser(prog="simulature", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pm = sub.add_parser("matter", help="Synthesize continuum wood & multi-species bark PBR packs")
+    pm.add_argument("--material", choices=["wood", "bark", "suite"], required=True)
+    pm.add_argument("--species")
+    pm.add_argument("--cut", choices=["flat", "quarter", "rift", "end"], default="flat")
+    pm.add_argument("--finish", choices=["raw", "oiled_varnish", "heavy_lacquer"], default="oiled_varnish")
+    pm.add_argument("--wear", type=float, default=0.45)
+    pm.add_argument("--checks", type=float, default=0.5)
+    pm.add_argument("--knots", type=int, default=2)
+    pm.add_argument("--flaking", type=float, default=0.55)
+    pm.add_argument("--lichen", type=float, default=0.22)
+    pm.add_argument("--res", type=int, default=2048)
+    pm.add_argument("--seed", type=int, default=747)
+    pm.add_argument("--out", type=Path, required=True)
+    pm.add_argument("--benchmark", type=int, default=0)
+
+    ps = sub.add_parser("surfaces", help="Generate the 9-pack 2K architectural & terrain surface suite")
+    ps.add_argument("--out", type=Path, required=True)
+
+    pi = sub.add_parser("inverse", help="Differentiable Photo-to-Physics inverse material fit")
+    pi.add_argument("--photo", type=Path, required=True)
+    pi.add_argument("--out", type=Path, required=True)
+    pi.add_argument("--steps", type=int, default=140)
+    pi.add_argument("--res", type=int, default=1024)
+    pi.add_argument("--wetness", type=float, default=0.0)
+    pi.add_argument("--aging", type=float, default=0.0)
+    pi.add_argument("--char", type=float, default=0.0)
+
+    sub.add_parser("validate", help="Run quantitative PBR seam/cut/scan validation gates")
+
+    args = p.parse_args(argv)
+    if args.cmd == "matter":
+        _run_matter(args)
+    elif args.cmd == "surfaces":
+        generate_surface_suite(args.out)
+    elif args.cmd == "inverse":
+        res = fit_photo_to_physics(
+            args.photo,
+            args.out,
+            export_res=args.res,
+            steps=args.steps,
+            wetness=args.wetness,
+            aging=args.aging,
+            char_intensity=args.char,
+        )
+        print(json.dumps(res.__dict__, indent=2))
+    elif args.cmd == "validate":
+        audit()
+
+
+if __name__ == "__main__":
+    main()

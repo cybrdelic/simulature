@@ -10,7 +10,7 @@ import numpy as np
 from mathutils import Vector
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def studio(w, h, span, bark=False):

@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "tree_gate4"
 HOMOG_JSON = ROOT / "out" / "simulature_v10_micro" / "gate1_homogenized_wood.json"
 ECOL_PLATE = ROOT / "out" / "simulature_v10_micro" / "gate4_ecology_dynamics_plate.png"

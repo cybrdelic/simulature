@@ -37,7 +37,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 
-from simulature_v18_terrain import (
+from simulature.terrain.uplift_hydrology import (
     UnifiedRootUpliftTerrain,
     creek_center_y,
     creek_center_y_vec,
@@ -49,14 +49,15 @@ from simulature_v18_terrain import (
     trail_center_x_vec,
 )
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "tree_gate4"
 HOMOG_JSON = ROOT / "out" / "simulature_v10_micro" / "gate1_homogenized_wood.json"
 OUT_NPZ = OUT_DIR / "yosemite_ecosystem_v18.npz"
 OUT_PLATE = ROOT / "out" / "simulature_v10_micro" / "v18_ecosystem_mycelium_plate.png"
-ENGINE_HEIGHT_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\terrain_height.bin")
-ENGINE_META_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\forest_metadata.bin")
-ENGINE_MYC_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\mycelium_highways.bin")
+SIDECAR_DIR = Path(os.environ.get("SIMULATURE_SIDECAR_DIR", str(OUT_DIR)))
+ENGINE_HEIGHT_BIN = SIDECAR_DIR / "terrain_height.bin"
+ENGINE_META_BIN = SIDECAR_DIR / "forest_metadata.bin"
+ENGINE_MYC_BIN = SIDECAR_DIR / "mycelium_highways.bin"
 
 SP_PINE = 0
 SP_CEDAR = 1

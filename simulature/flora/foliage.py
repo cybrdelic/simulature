@@ -1123,7 +1123,7 @@ def build_botanical_bough_prototypes(
 if __name__ == "__main__":
     import time
     t0 = time.perf_counter()
-    dbg = Path(r"C:\Users\alexf\.gemini\antigravity\brain\3982b019-66a1-4c25-90cf-046128e51957\scratch\foliage_preview")
+    dbg = Path(__file__).resolve().parents[2] / "out" / "foliage_preview"
     atlases = make_botanical_foliage_atlases(debug_dir=dbg)
     for k, (ab, nb) in atlases.items():
         print(f"  {k:6s}: rgba={len(ab)/1024:.0f} KB, nrm={len(nb)/1024:.0f} KB")

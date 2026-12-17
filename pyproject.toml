@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "simulature"
+version = "0.2.0"
+description = "GPU-Accelerated Differentiable Multi-Physics World, Material & Ecology Simulation Engine"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "pillow>=10.0",
+    "opencv-python>=4.8",
+    "torch>=2.1",
+]
+
+[project.scripts]
+simulature = "simulature.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["simulature*"]

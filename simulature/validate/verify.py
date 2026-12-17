@@ -1,7 +1,7 @@
 """Audit the 2K suite against the native scan crop and common trunk lines."""
 import json
 from uuid import uuid4
-from bark_physics import BarkRecipe, generate_bark_pbr
+from simulature.matter.bark import BarkRecipe, generate_bark_pbr
 from pathlib import Path
 from dataclasses import replace
 
@@ -9,10 +9,11 @@ import cv2
 import numpy as np
 import torch
 
-from wood_physics import WoodRecipe, anatomy, saw_coordinates
+from simulature.matter.wood import WoodRecipe, anatomy, saw_coordinates
 
-root = Path("out")
-qa = Path("qa")
+REPO_ROOT = Path(__file__).resolve().parents[2]
+root = REPO_ROOT / "out"
+qa = REPO_ROOT / "qa"
 
 
 def luma_stats(rgb):
@@ -69,9 +70,13 @@ def check_angles():
 
 
 def audit():
-    scan = cv2.imread("../genesis01/scan-crop.png")[:,:,::-1]
-    full = cv2.imread("../genesis01/reference.jpg")[:,:,::-1]
-    assert np.array_equal(scan,full[230:479,1100:1764])
+    scan_path = REPO_ROOT.parent / "genesis01" / "scan-crop.png"
+    full_path = REPO_ROOT.parent / "genesis01" / "reference.jpg"
+    has_scan = scan_path.is_file() and full_path.is_file()
+    if has_scan:
+        scan = cv2.imread(str(scan_path))[:, :, ::-1]
+        full = cv2.imread(str(full_path))[:, :, ::-1]
+        assert np.array_equal(scan, full[230:479, 1100:1764])
     # Move original seams into the interior before any full-resolution
     # morphology, filtering or derivatives. Compare every encoded channel.
     shifts = (719,513)
@@ -90,10 +95,11 @@ def audit():
         tmp.rmdir()
     assert not any(equivariance.values()),equivariance
     stats = {"max_angle_error_deg":check_angles(),"shift_errors":equivariance,"intersections":intersections(),"maps":{},"seams":{}}
-    flat = cv2.imread("out/pine_flat/basecolor.png")[128:896,:,::-1]
+    flat = cv2.imread(str(root / "pine_flat" / "basecolor.png"))[128:896,:,::-1]
     flat = cv2.resize(flat,(664,249),interpolation=cv2.INTER_AREA)
     stats["pine"] = luma_stats(flat)
-    stats["scan"] = luma_stats(scan)
+    if has_scan:
+        stats["scan"] = luma_stats(scan)
     for name in ("pine_flat","pine_quarter","pine_end","walnut_flat","ponderosa_bark"):
         folder = root/name
         bark = name == "ponderosa_bark"

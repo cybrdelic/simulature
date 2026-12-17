@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-from pbr_io import save_maps
+from simulature.matter.pbr_io import save_maps
 
 import torch
 import torch.nn.functional as F
@@ -50,6 +50,22 @@ BARK_PRESETS = {
         "aniso_ratio": 2.6,
         "plate_scale": 16.0,
         "fissure_mm":  22.0,
+    },
+    "incense_cedar": {
+        "outer_rgb":   (0.41, 0.23, 0.13),   # fibrous warm cinnamon-reddish Calocedrus decurrens ridges
+        "inner_rgb":   (0.52, 0.27, 0.14),   # freshly exposed reddish-cinnamon inner bast fibers
+        "fissure_rgb": (0.12, 0.065, 0.042), # deep fibrous vertical clefts
+        "aniso_ratio": 7.5,                  # long vertical shredded-ribbon strips
+        "plate_scale": 14.0,
+        "fissure_mm":  21.0,
+    },
+    "white_alder": {
+        "outer_rgb":   (0.36, 0.34, 0.31),   # smooth silver-ash riparian alder bark with lichen/lenticels
+        "inner_rgb":   (0.27, 0.24, 0.20),   # weathered taupe sub-periderm
+        "fissure_rgb": (0.13, 0.115, 0.098), # shallow blocky lower-trunk cracks
+        "aniso_ratio": 1.6,                  # smooth mottled plates with horizontal lenticel banding
+        "plate_scale": 19.0,
+        "fissure_mm":  6.5,
     },
 }
 
@@ -274,6 +290,6 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
 
 
 if __name__ == "__main__":
-    out = Path(__file__).parent / "out" / "ponderosa_bark"
+    out = Path(__file__).resolve().parents[2] / "out" / "ponderosa_bark"
     info = generate_bark_pbr(BarkRecipe(), out)
     print(json.dumps(info, indent=2))

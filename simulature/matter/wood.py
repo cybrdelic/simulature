@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
-from pbr_io import save_maps
+from simulature.matter.pbr_io import save_maps
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -483,6 +483,6 @@ def generate_wood_pbr(recipe: WoodRecipe, out_dir: Path) -> dict:
 
 
 if __name__ == "__main__":
-    out = Path(__file__).parent / "out" / "pine_flat"
+    out = Path(__file__).resolve().parents[2] / "out" / "pine_flat"
     info = generate_wood_pbr(WoodRecipe(), out)
     print(json.dumps(info, indent=2))

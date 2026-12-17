@@ -1,26 +1,52 @@
 # Simulature
 
-**GPU-Accelerated Continuum & Mesoscale Physics PBR Texture Synthesizer** (PyTorch CUDA + Blender 4.5 Cycles OptiX validation).
+**GPU-Accelerated Differentiable Multi-Physics World, Material & Ecology Simulation Engine** (PyTorch CUDA + Blender Cycles validation).
 
-Simulature generates engine-ready 2K/4K PBR material packs (`basecolor`, `normalGL`, `roughness`, `height16`, `ao`, `anisotropy`) from reduced continuum & mesoscale physical models at matched millimeter physical scale — replacing generic procedural noise and intractable cellular embryology.
+Simulature synthesizes engine-agnostic 2K/4K PBR materials, botanical flora, geomorphology, coupled ecosystems, climate weathering, anisotropic fracture mechanics, inverse Photo-to-Physics recipes, and multi-modal physical/sensor ground truth from reduced continuum & mesoscale physical models on CUDA.
 
-## Verified Performance (RTX 4060 Laptop GPU, 2K PBR Packs)
+## Modular Package Architecture (`simulature/`)
 
-| Material Pack | Resolution | Median Time | Physical Consistency |
+| Module | Domain | Key Capabilities |
+|---|---|---|
+| `simulature.matter` | Bulk & Surface Material Physics | 3D volumetric wood (`scots_pine`, `black_walnut`), multi-species fracture bark (`ponderosa_pine`, `scots_pine`, `coast_oak`, `incense_cedar`, `white_alder`), Gate-3 rhytidome shells, 3D spalting, and 9 seamless 2K architectural/terrain surfaces |
+| `simulature.flora` | Botanical Morphogenesis | Biomechanical tree growth (`tree_biomech`) + pure-procedural 3D needle & Ada-OMM foliage prototypes (`foliage`) |
+| `simulature.terrain` | Geomorphology & Hydrology | Unified root-uplift heightfields & watershed creek geometry (`uplift_hydrology`) |
+| `simulature.ecology` | Coupled Multi-Species Ecology | 200-yr succession, surface wildfire, gnarled roots & 3D adaptive Physarum mycelium networks (`mycelium`) |
+| `simulature.climate` | Coupled Climate & Weathering | GPU terrain-deflected wind, hydraulic runoff & pooling, moss colonization, coastal salt-spray corrosion & erosion (`weather_fields`) |
+| `simulature.mechanics` | Fracture, Decay & Wear | Orthotropic wood/bark/concrete/granite tensile toughness, notch stress concentration, fungal rot softening & mass-conserving tire rut wear (`fracture_wear`) |
+| `simulature.inverse` | Differentiable Photo-to-Physics | PyTorch CUDA inverse continuum optimizer recovering editable physical recipes + seamless PBR packs from a single photo (`photo_to_physics`) |
+| `simulature.sensing` | Multi-Modal Sim-to-Real | Coupled static/kinetic friction, Young's modulus, acoustic absorption/centroid, 905 nm LiDAR intensity, LWIR emissivity & semantics (`multimodal`) |
+| `simulature.validate` | Quantitative Photorealism Gate | Zero-seam equivariance, 0.0 3D cut-plane mismatch, fiber tangent accuracy & scan PSD validation (`verify`, `proofs`, `cycles`) |
+
+> **Clean Separation Rule:** Simulature outputs engine-agnostic assets only (`.png`/`.npz`/`.json`/`.gltf`). Playable scene assembly (e.g., Yosemite Forest) lives in `cybr-scenes/scenes/yosemite-forest/`.
+
+## Verified Performance (RTX 4060 Laptop GPU)
+
+| Benchmark | Resolution / Size | Time | Quantitative Gate |
 |---|---|---:|---|
-| `pine_flat` (Scots Pine flat-sawn) | 2048×1024 | **0.263 s** | 0.0 mismatch across 3D flat/quarter/end cuts |
-| `pine_quarter` (Scots Pine quarter-sawn) | 2048×1024 | **0.282 s** | 0.706° max fiber tangent error |
-| `pine_end` (Scots Pine end-grain) | 2048×2048 | **0.935 s** | Shared implicit 105-year trunk volume |
-| `walnut_flat` (Black Walnut ring-porous) | 2048×1024 | **0.365 s** | Open-vessel pore roughness & relief |
-| `ponderosa_bark` (Mature rhytidome) | 2048×2048 | **1.343 s** | 0 wrap mismatches across all 5 seamless maps |
+| `matter` 2K Wood & Bark Suite (5 packs) | 2048×1024 / 2048² | **0.45–1.79 s** | `0` shift/seam errors, `0.0` 3D cut mismatch, `0.706°` max fiber error |
+| `matter` Native Multi-Species Bark (`incense_cedar`, `white_alder`) | 512²–2048² | **0.33–0.74 s** | Seamless periodic rhytidome fracture & lenticels |
+| `climate` Wind + Runoff + 40-yr Weathering | 256×256 | **0.10 s** | Coupled wind deflection, pooling, moss, salt spray & incision |
+| `inverse` Differentiable Photo-to-Physics Fit | 192² fit → 1024² bake | **4.95 s** | **94.4% loss reduction** + causal wetness/aging/char counterfactuals |
 
 ## Quick Start
 
 ```powershell
-python cli.py --material suite --out out
-python verify.py
-& "C:\Program Files\Blender Foundation\Blender 4.5\blender.exe" -b -t 8 --factory-startup --python-exit-code 1 -P render_cycles.py -- --mode suite --samples 64
-python proofs.py
+# Install editable package
+python -m pip install -e . --no-build-isolation --no-deps
+
+# Generate the 2K continuum wood & bark PBR suite + verify all gates
+python -m simulature matter --material suite --out out
+python -m simulature validate
+
+# Generate all 9 2K architectural & terrain surface packs
+python -m simulature surfaces --out out/surface_suite_2k
+
+# Differentiable Photo-to-Physics inverse fit from any reference photo
+python -m simulature inverse --photo path/to/bark.png --out out/fitted_bark --wetness 0.2
+
+# Run the multi-physics GPU test suite
+python tests/test_multiphysics.py
 ```
 
-See [REPORT.md](REPORT.md) and `qa/` for calibrated Blender 4.5 Cycles renders and side-by-side scan statistics.
+See [REPORT.md](REPORT.md) and `qa/` for calibrated Blender Cycles renders and Track 3B scan statistics.
