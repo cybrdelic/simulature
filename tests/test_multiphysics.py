@@ -1,4 +1,4 @@
-"""GPU & CPU Verification Suite for Simulature's Modular Multi-Physics Package."""
+"""GPU & CPU Verification Suite for Simulature v0.3.0 Modular Multi-Physics Package."""
 from __future__ import annotations
 
 import tempfile
@@ -9,30 +9,60 @@ import numpy as np
 import torch
 
 import simulature
-from simulature.matter import BarkRecipe, BARK_PRESETS, generate_bark_pbr
-from simulature.climate import ClimateConfig, solve_climate_fields
+from simulature.matter import BarkRecipe, BARK_PRESETS, generate_bark_pbr, generate_bark_suite
+from simulature.climate import (
+    ClimateConfig,
+    solve_climate_fields,
+    apply_climate_weathering,
+    apply_climate_weathering_to_pack,
+)
 from simulature.mechanics import solve_fracture_mechanics, simulate_tire_rut_wear
 from simulature.inverse import fit_photo_to_physics
 from simulature.sensing import synthesize_multimodal_fields, save_multimodal_pack
+from simulature.flora import (
+    SPECIES_CROWN_SPECS,
+    compute_crown_lai,
+    build_botanical_bough_prototypes,
+)
 
 
-def test_matter_new_species():
-    print("[1/5] Testing native multi-species bark physics (incense_cedar + white_alder)...")
+class _DummyMeshCollector:
+    def __init__(self):
+        self.vert_count = 0
+        self.tri_count = 0
+
+    def add_chunk(self, P, N, U, I, C):
+        self.vert_count += len(P)
+        self.tri_count += len(I) // 3
+
+
+def test_matter_five_species_and_mechanics():
+    print("[1/7] Testing 5 native multi-species barks + macro_disp16 + fracture mechanics...")
+    species = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder", "california_fan_palm")
     with tempfile.TemporaryDirectory() as td:
-        for sp in ("incense_cedar", "white_alder"):
-            assert sp in BARK_PRESETS
+        summary = generate_bark_suite(
+            Path(td),
+            species=species,
+            res=512,
+            seed=42,
+            export_macro_disp=True,
+            export_mechanics=True,
+        )
+        assert (Path(td) / "bark_suite_manifest.json").is_file()
+        for sp in species:
+            assert sp in BARK_PRESETS and sp in summary
             out = Path(td) / sp
-            info = generate_bark_pbr(BarkRecipe(species=sp, res=512, seed=42), out)
-            for fname in ("basecolor.png", "normalGL.png", "roughness.png", "height16.png", "ao.png"):
+            for fname in ("basecolor.png", "normalGL.png", "roughness.png", "height16.png", "ao.png", "macro_disp16.png", "mechanics.npz"):
                 assert (out / fname).is_file(), f"Missing {fname} for {sp}"
-            print(f"      OK {sp}: {info['elapsed_sec']:.3f}s, relief={info['height_mm_range']}")
+            with np.load(out / "mechanics.npz") as mech:
+                assert float(mech["tensile_par_mpa"].mean()) > float(mech["tensile_perp_mpa"].mean()) * 2.0
+            print(f"      OK {sp:20s}: {summary[sp]['elapsed_sec']:.3f}s, relief={summary[sp]['height_mm_range']}")
 
 
 def test_climate_solver():
-    print("[2/5] Testing GPU coupled climate/wind/runoff/weathering solver...")
+    print("[2/7] Testing GPU coupled climate/wind/runoff/weathering solver...")
     t0 = time.perf_counter()
     y, x = np.meshgrid(np.linspace(-20, 20, 256), np.linspace(-20, 20, 256), indexing="ij")
-    # Valley with central creek depression + uphill ridge
     H = (0.14 * y + 2.4 * np.exp(-((x - 4.0) / 8.0) ** 2) - 1.2 * np.exp(-((x + 3.0) / 3.5) ** 2)).astype(np.float32)
     canopy = (0.8 * np.exp(-((x - 5.0) ** 2 + (y - 3.0) ** 2) / 50.0)).astype(np.float32)
     fields = solve_climate_fields(
@@ -55,18 +85,42 @@ def test_climate_solver():
     )
 
 
+def test_climate_coupled_surface_weathering():
+    print("[3/7] Testing GPU climate-coupled surface weathering (coastal salt + moss + wet gloss)...")
+    y, x = np.meshgrid(np.linspace(-20, 20, 128), np.linspace(-20, 20, 128), indexing="ij")
+    H = (0.10 * y - 0.8 * np.exp(-((x) / 5.0) ** 2)).astype(np.float32)
+    coastal = solve_climate_fields(H, ClimateConfig(wind_speed_ms=9.5, annual_precip_mm=650.0, coastal_salinity=0.95, years=50.0))
+    wet_mountain = solve_climate_fields(H, ClimateConfig(wind_speed_ms=4.0, annual_precip_mm=1800.0, coastal_salinity=0.0, years=60.0))
+
+    base_alb = np.full((256, 256, 3), [0.38, 0.31, 0.24], dtype=np.float32)
+    base_rgh = np.full((256, 256), 0.84, dtype=np.float32)
+    base_ao = np.ones((256, 256), dtype=np.float32)
+
+    w_coast = apply_climate_weathering(base_alb, base_rgh, base_ao, coastal)
+    w_mtn = apply_climate_weathering(base_alb, base_rgh, base_ao, wet_mountain)
+    assert float(w_coast["salt_mask"].mean()) > 0.12
+    assert float(w_mtn["wet_mask"].mean()) > 0.25
+    assert float(w_mtn["roughness"].mean()) < float(base_rgh.mean())
+    with tempfile.TemporaryDirectory() as td:
+        pack = Path(td) / "bark_in"
+        out_w = Path(td) / "bark_weathered"
+        generate_bark_pbr(BarkRecipe(species="california_fan_palm", res=256, seed=7), pack)
+        stats = apply_climate_weathering_to_pack(pack, out_w, coastal, strength=1.0)
+        for fname in ("basecolor.png", "normalGL.png", "roughness.png", "height16.png", "ao.png"):
+            assert (out_w / fname).is_file()
+        print(f"      OK weathering pack: salt={stats['mean_salt']:.3f}, wet={stats['mean_wet']:.3f}, rgh {stats['mean_roughness_before']:.3f}->{stats['mean_roughness_after']:.3f}")
+
+
 def test_mechanics_solver():
-    print("[3/5] Testing anisotropic fracture toughness, decay & tire rut mechanics...")
+    print("[4/7] Testing anisotropic fracture toughness, decay & tire rut mechanics...")
     y, x = np.meshgrid(np.linspace(0, 1, 256), np.linspace(0, 1, 256), indexing="ij")
     h_mm = (8.0 * np.sin(x * 16.0 * np.pi) ** 2 + 2.0 * np.cos(y * 6.0 * np.pi)).astype(np.float32)
     decay = np.clip(x * 0.85, 0.0, 1.0).astype(np.float32)
     mech = solve_fracture_mechanics(h_mm, material_class="wood", moisture=0.22, decay=decay)
-    # Decayed right side (x > 0.7) must be significantly weaker than sound left side (x < 0.2)
     sound_s = float(mech["tensile_par_mpa"][:, :50].mean())
     rot_s = float(mech["tensile_par_mpa"][:, 200:].mean())
     assert sound_s > rot_s * 1.8, (sound_s, rot_s)
 
-    # Mass-conserving tire rut test
     H_soil = np.zeros((128, 128), dtype=np.float32)
     moist = np.full((128, 128), 0.72, dtype=np.float32)
     track = ((np.abs(np.linspace(-1, 1, 128)[None, :] - 0.0) < 0.12)).astype(np.float32) * np.ones((128, 1), dtype=np.float32)
@@ -77,7 +131,7 @@ def test_mechanics_solver():
 
 
 def test_inverse_photo_to_physics():
-    print("[4/5] Testing Differentiable PyTorch CUDA Photo-to-Physics inverse solver...")
+    print("[5/7] Testing Differentiable PyTorch CUDA Photo-to-Physics inverse solver...")
     repo_root = Path(__file__).resolve().parents[1]
     ref = repo_root / "out" / "simulature_v10_micro" / "bark_gate3" / "bark_albedo.png"
     if not ref.is_file():
@@ -95,12 +149,11 @@ def test_inverse_photo_to_physics():
 
 
 def test_multimodal_sensing():
-    print("[5/5] Testing Multi-Modal Sensing synthesizer (friction, acoustics, LiDAR, LWIR)...")
+    print("[6/7] Testing Multi-Modal Sensing synthesizer (friction, acoustics, LiDAR, LWIR)...")
     rgb = np.full((128, 128, 3), [0.32, 0.24, 0.16], dtype=np.float32)
     rgh = np.full((128, 128), 0.78, dtype=np.float32)
     dry = synthesize_multimodal_fields(rgb, rgh, "soil", moisture=0.05)
     wet = synthesize_multimodal_fields(rgb, rgh, "soil", moisture=0.90)
-    # Wet soil must be slipperier (lower friction) and absorb more 905nm LiDAR!
     assert float(wet["mu_static"].mean()) < float(dry["mu_static"].mean()) * 0.75
     assert float(wet["lidar_intensity_905nm"].mean()) < float(dry["lidar_intensity_905nm"].mean()) * 0.80
     with tempfile.TemporaryDirectory() as td:
@@ -112,11 +165,43 @@ def test_multimodal_sensing():
     )
 
 
+def test_flora_crown_density():
+    print("[7/7] Testing Flora Crown Density (v16 Ponderosa shoot calibration + LAI)...")
+    assert set(SPECIES_CROWN_SPECS.keys()) >= {"ponderosa_pine", "incense_cedar", "black_oak", "white_alder", "california_fan_palm"}
+    lai_info = compute_crown_lai("ponderosa_pine", bough_count=165, crown_radius_m=4.8)
+    assert 1.5 < lai_info["lai"] < 8.0 and 0.01 < lai_info["beer_lambert_transmittance"] < 0.6
+
+    def sim_to_yup(pts):
+        return np.stack([pts[:, 0], pts[:, 2], -pts[:, 1]], axis=-1).astype(np.float32)
+
+    def smooth_nrm(P, I):
+        N = np.zeros_like(P, dtype=np.float32)
+        N[:, 1] = 1.0
+        return N
+
+    p_std = [_DummyMeshCollector() for _ in range(6)]
+    p_v16 = [_DummyMeshCollector() for _ in range(6)]
+    c_std = [_DummyMeshCollector() for _ in range(3)]
+    o_std = [_DummyMeshCollector() for _ in range(3)]
+    a_std = [_DummyMeshCollector() for _ in range(3)]
+    build_botanical_bough_prototypes(p_std, c_std, o_std, a_std, sim_to_yup, smooth_nrm, crown_density=1.0)
+    build_botanical_bough_prototypes(
+        p_v16, [_DummyMeshCollector() for _ in range(3)], [_DummyMeshCollector() for _ in range(3)], [_DummyMeshCollector() for _ in range(3)],
+        sim_to_yup, smooth_nrm, crown_density=SPECIES_CROWN_SPECS["ponderosa_pine"].foliage_density_scale,
+    )
+    tris_std = sum(m.tri_count for m in p_std)
+    tris_v16 = sum(m.tri_count for m in p_v16)
+    assert tris_v16 > tris_std * 1.25, (tris_std, tris_v16)
+    print(f"      OK crown density: Ponderosa boughs std={tris_std} tris -> v16_dense={tris_v16} tris | LAI={lai_info['lai']:.2f} (T={lai_info['beer_lambert_transmittance']:.3f})")
+
+
 if __name__ == "__main__":
     print(f"Simulature v{simulature.__version__} on {torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'}")
-    test_matter_new_species()
+    test_matter_five_species_and_mechanics()
     test_climate_solver()
+    test_climate_coupled_surface_weathering()
     test_mechanics_solver()
     test_inverse_photo_to_physics()
     test_multimodal_sensing()
-    print("ALL 5 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_flora_crown_density()
+    print("ALL 7 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

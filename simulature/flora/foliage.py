@@ -827,6 +827,8 @@ def build_botanical_bough_prototypes(
     mb_alder_boughs: list,
     sim_to_yup_fn,
     compute_smooth_normals_fn,
+    *,
+    crown_density: float = 1.0,
 ) -> None:
     """Populate all 15 3D botanical bough prototypes:
       - 6 Ponderosa Pine: TRUE 3D opaque Cycles-exact 4-twig forked hairline curving pine needles + cones (ZERO flat cards!)
@@ -937,14 +939,18 @@ def build_botanical_bough_prototypes(
                     ])
                     vc += 5
 
-        # Main parent shoot + 4 spreading forked sub-twigs (74 3-needle fascicles = 222 lush arching 3D needles per bough!)
-        add_pine_subtwig(np.array([0.0, 0.0, 0.0], np.float32), np.array([0.0, 0.0, 1.0], np.float32), 0.38, n_fasc=18)
-        for fk in range(4):
-            f_az = fk * (math.pi * 0.5) + float(rng.uniform(-0.34, 0.34))
+        # Main parent shoot + forked sub-twigs scaled by crown_density (1.0 = balanced RT, 1.25+ = dense v16 Ponderosa shoots)
+        d_scale = float(max(0.5, min(2.0, crown_density)))
+        n_main_fasc = max(10, int(round(18 * d_scale)))
+        n_forks = 5 if d_scale >= 1.20 else 4
+        n_fork_fasc = max(8, int(round(14 * d_scale)))
+        add_pine_subtwig(np.array([0.0, 0.0, 0.0], np.float32), np.array([0.0, 0.0, 1.0], np.float32), 0.38, n_fasc=n_main_fasc)
+        for fk in range(n_forks):
+            f_az = fk * (2.0 * math.pi / float(n_forks)) + float(rng.uniform(-0.34, 0.34))
             f_z = float(rng.uniform(0.05, 0.18))
             f_sp = math.radians(float(rng.uniform(34.0, 58.0)))
             f_dir = np.array([math.sin(f_sp) * math.cos(f_az), math.sin(f_sp) * math.sin(f_az), math.cos(f_sp)], np.float32)
-            add_pine_subtwig(np.array([0.0, 0.0, f_z], np.float32), f_dir, float(rng.uniform(0.25, 0.36)), n_fasc=14)
+            add_pine_subtwig(np.array([0.0, 0.0, f_z], np.float32), f_dir, float(rng.uniform(0.25, 0.36)), n_fasc=n_fork_fasc)
 
         if has_cones:
             for c_i in range(2):

@@ -16,7 +16,7 @@ import torch.nn.functional as F
 
 @dataclass
 class BarkRecipe:
-    species: str = "ponderosa_pine"   # ponderosa_pine | scots_pine | coast_oak
+    species: str = "ponderosa_pine"   # ponderosa_pine | scots_pine | coast_oak | black_oak | incense_cedar | white_alder | california_fan_palm
     res: int = 2048
     trunk_circumference_mm: float = 900.0
     trunk_height_mm: float = 900.0
@@ -24,6 +24,8 @@ class BarkRecipe:
     flaking: float = 0.55             # 0..1 outer cork delamination
     lichen: float = 0.22              # 0..1 moisture/exposure lichen
     seed: int = 404
+    export_macro_disp: bool = False   # write 16-bit macro silhouette displacement map (macro_disp16.png)
+    export_mechanics: bool = False    # run continuum fracture mechanics solver -> mechanics.npz
 
 
 BARK_PRESETS = {
@@ -66,6 +68,22 @@ BARK_PRESETS = {
         "aniso_ratio": 1.6,                  # smooth mottled plates with horizontal lenticel banding
         "plate_scale": 19.0,
         "fissure_mm":  6.5,
+    },
+    "black_oak": {
+        "outer_rgb":   (0.23, 0.22, 0.20),   # dark charcoal-grey Quercus kelloggii checkered bark
+        "inner_rgb":   (0.20, 0.16, 0.13),   # deep russet-umber sub-bark inside blocky checks
+        "fissure_rgb": (0.075, 0.068, 0.060),# dark shadowed deep cross-checked fissures
+        "aniso_ratio": 1.85,                 # chunky blocky checkered plates
+        "plate_scale": 17.5,
+        "fissure_mm":  20.0,
+    },
+    "california_fan_palm": {
+        "outer_rgb":   (0.45, 0.41, 0.35),   # sun-bleached silver-tan Washingtonia filifera cortex
+        "inner_rgb":   (0.34, 0.27, 0.20),   # fibrous warm-brown petiole scar under-layer
+        "fissure_rgb": (0.14, 0.11, 0.085),  # recessed annular horizontal leaf-scar rings & vertical checks
+        "aniso_ratio": 0.42,                 # strongly horizontal annular petiole rings (wider than tall!)
+        "plate_scale": 11.0,
+        "fissure_mm":  13.5,
     },
 }
 
@@ -275,6 +293,20 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
     h_norm = (h_mm - h_min) / max(h_max - h_min, 1e-5)
 
     save_maps(out_dir,albedo_lin,normal_gl,roughness,h_norm,ao)
+    if recipe.export_macro_disp:
+        import numpy as np
+        from PIL import Image
+        h_macro = _periodic_blur(h_norm, max(2.0, R / 256.0), max(2.0, R / 256.0))
+        h_mmin = float(h_macro.min().item())
+        h_mmax = float(h_macro.max().item())
+        h_mnorm = ((h_macro - h_mmin) / max(h_mmax - h_mmin, 1e-5)).clamp(0.0, 1.0)
+        Image.fromarray((h_mnorm.detach().cpu().numpy() * 65535.0).round().astype(np.uint16), mode="I;16").save(
+            out_dir / "macro_disp16.png"
+        )
+    if recipe.export_mechanics:
+        from simulature.mechanics.fracture_wear import solve_fracture_mechanics, save_mechanics_npz
+        mech = solve_fracture_mechanics(h_mm, material_class="bark", moisture=0.12 + 0.35 * recipe.lichen)
+        save_mechanics_npz(mech, out_dir / "mechanics.npz")
     elapsed = time.perf_counter() - t0
     meta = {
         "recipe": asdict(recipe),
@@ -284,9 +316,36 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
         "fissure_fraction": round(float(deep_fissure.mean().item()), 4),
         "inner_cork_fraction": round(float(exposed_inner.mean().item()), 4),
         "tileable": True,
+        "has_macro_disp16": bool(recipe.export_macro_disp),
+        "has_mechanics": bool(recipe.export_mechanics),
     }
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
+
+
+def generate_bark_suite(
+    out_root: Path,
+    species: tuple[str, ...] = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder", "california_fan_palm"),
+    *,
+    res: int = 2048,
+    seed: int = 404,
+    export_macro_disp: bool = True,
+    export_mechanics: bool = True,
+) -> dict[str, dict]:
+    """Generate native multi-species GPU continuum bark packs (+ macro displacement & fracture mechanics)."""
+    out_root.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, dict] = {}
+    for idx, sp in enumerate(species):
+        rec = BarkRecipe(
+            species=sp,
+            res=res,
+            seed=seed + idx * 17,
+            export_macro_disp=export_macro_disp,
+            export_mechanics=export_mechanics,
+        )
+        summary[sp] = generate_bark_pbr(rec, out_root / sp)
+    (out_root / "bark_suite_manifest.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
 if __name__ == "__main__":

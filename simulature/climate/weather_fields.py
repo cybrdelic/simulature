@@ -166,3 +166,110 @@ def save_climate_npz(fields: dict[str, torch.Tensor], out_path: Path, cfg: Clima
             payload[f"cfg_{k}"] = np.array(v)
     np.savez_compressed(out_path, **payload)
     return out_path
+
+
+def apply_climate_weathering(
+    albedo_lin: np.ndarray | torch.Tensor,
+    roughness: np.ndarray | torch.Tensor,
+    ao: np.ndarray | torch.Tensor,
+    climate_fields: dict[str, torch.Tensor | np.ndarray],
+    *,
+    strength: float = 1.0,
+    porosity: float = 0.65,
+) -> dict[str, torch.Tensor]:
+    """Couple GPU climate weathering fields onto any linear PBR surface (moisture, moss, coastal salt, UV bleach)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    alb = torch.as_tensor(albedo_lin, dtype=torch.float32, device=device).clamp(0.0, 1.0)
+    rgh = torch.as_tensor(roughness, dtype=torch.float32, device=device).clamp(0.02, 1.0)
+    ao_t = torch.as_tensor(ao, dtype=torch.float32, device=device).clamp(0.05, 1.0)
+    H, W = rgh.shape
+
+    def resample(key: str) -> torch.Tensor:
+        if key not in climate_fields:
+            return torch.zeros((H, W), dtype=torch.float32, device=device)
+        t = torch.as_tensor(climate_fields[key], dtype=torch.float32, device=device)
+        if t.shape != (H, W):
+            t = F.interpolate(t[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
+        return t.clamp(0.0, 1.0)
+
+    s = float(max(0.0, strength))
+    moist = (resample("soil_moisture") + 0.6 * resample("standing_water")).clamp(0.0, 1.0) * s
+    water_film = resample("standing_water").clamp(0.0, 1.0) * s
+    moss = resample("moss_colonization").clamp(0.0, 1.0) * s
+    salt = resample("salt_corrosion").clamp(0.0, 1.0) * s
+    bleach = resample("sun_bleaching").clamp(0.0, 1.0) * s
+
+    # 1. Solar UV photo-oxidation bleaching on exposed dry faces
+    luma = (0.2126 * alb[..., 0] + 0.7152 * alb[..., 1] + 0.0722 * alb[..., 2]).unsqueeze(-1)
+    silver_warm = torch.tensor([0.52, 0.49, 0.45], device=device).view(1, 1, 3) ** 2.2
+    bleached = torch.lerp(alb, 0.55 * luma + 0.45 * silver_warm, (0.42 * bleach * (1.0 - 0.6 * moist)).clamp(0.0, 0.65).unsqueeze(-1))
+
+    # 2. Porous moisture darkening (Beer-Lambert internal reflections) + water-film gloss drop
+    wet_darken = torch.pow(bleached.clamp_min(1e-4), 1.0 + 0.68 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1))
+    wet_albedo = torch.lerp(bleached, wet_darken * (1.0 - 0.28 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1)), moist.clamp(0.0, 1.0).unsqueeze(-1))
+
+    # 3. Biological moss colonization (chlorophyll-olive micro-tufts preferring shaded damp crevices)
+    crevice_bias = (1.15 - 0.55 * ao_t).clamp(0.4, 1.15)
+    moss_w = (moss * crevice_bias * 0.78).clamp(0.0, 0.85)
+    moss_col = torch.tensor([0.16, 0.25, 0.085], device=device).view(1, 1, 3) ** 2.2
+    weathered = torch.lerp(wet_albedo, moss_col, moss_w.unsqueeze(-1))
+
+    # 4. Coastal marine salt-spray efflorescence & mineral crust on exposed windward faces
+    salt_w = (salt * (0.45 + 0.55 * ao_t) * 0.58).clamp(0.0, 0.72)
+    salt_col = torch.tensor([0.84, 0.83, 0.79], device=device).view(1, 1, 3) ** 2.2
+    out_alb = torch.lerp(weathered, salt_col, salt_w.unsqueeze(-1)).clamp(0.0, 1.0)
+
+    # Roughness: wet film smooths microfacets; moss & salt efflorescence increase matte roughness
+    wet_rgh = torch.lerp(rgh, (rgh * 0.32).clamp(0.04, 0.35), (0.65 * moist + 0.75 * water_film).clamp(0.0, 1.0))
+    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.91), moss_w * 0.75)
+    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.86), salt_w * 0.60).clamp(0.03, 0.99)
+    out_ao = (ao_t * (1.0 - 0.14 * moss_w)).clamp(0.05, 1.0)
+
+    return {
+        "albedo_lin": out_alb,
+        "roughness": out_rgh,
+        "ao": out_ao,
+        "moss_mask": moss_w,
+        "salt_mask": salt_w,
+        "wet_mask": moist.clamp(0.0, 1.0),
+    }
+
+
+def apply_climate_weathering_to_pack(
+    pack_dir: Path,
+    out_dir: Path,
+    climate_fields: dict[str, torch.Tensor | np.ndarray],
+    *,
+    strength: float = 1.0,
+    porosity: float = 0.65,
+) -> dict[str, float]:
+    """Load an existing Simulature PBR pack directory, apply GPU climate weathering, and write weathered maps."""
+    from PIL import Image
+    import shutil
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    alb_srgb = np.asarray(Image.open(pack_dir / "basecolor.png").convert("RGB"), dtype=np.float32) / 255.0
+    alb_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
+    rgh = np.asarray(Image.open(pack_dir / "roughness.png").convert("L"), dtype=np.float32) / 255.0
+    ao_p = pack_dir / "ao.png"
+    ao = np.asarray(Image.open(ao_p).convert("L"), dtype=np.float32) / 255.0 if ao_p.is_file() else np.ones_like(rgh)
+
+    res = apply_climate_weathering(alb_lin, rgh, ao, climate_fields, strength=strength, porosity=porosity)
+    alb_out = np.power(np.clip(res["albedo_lin"].detach().cpu().numpy(), 0.0, 1.0), 1.0 / 2.2)
+    rgh_out = np.clip(res["roughness"].detach().cpu().numpy(), 0.0, 1.0)
+    ao_out = np.clip(res["ao"].detach().cpu().numpy(), 0.0, 1.0)
+
+    Image.fromarray((alb_out * 255.0).round().astype(np.uint8), mode="RGB").save(out_dir / "basecolor.png")
+    Image.fromarray((rgh_out * 255.0).round().astype(np.uint8), mode="L").save(out_dir / "roughness.png")
+    Image.fromarray((ao_out * 255.0).round().astype(np.uint8), mode="L").save(out_dir / "ao.png")
+    for passthrough in ("normalGL.png", "height16.png", "macro_disp16.png"):
+        src_p = pack_dir / passthrough
+        if src_p.is_file():
+            shutil.copy2(src_p, out_dir / passthrough)
+    return {
+        "mean_moss": round(float(res["moss_mask"].mean().item()), 4),
+        "mean_salt": round(float(res["salt_mask"].mean().item()), 4),
+        "mean_wet": round(float(res["wet_mask"].mean().item()), 4),
+        "mean_roughness_before": round(float(rgh.mean()), 4),
+        "mean_roughness_after": round(float(rgh_out.mean()), 4),
+    }

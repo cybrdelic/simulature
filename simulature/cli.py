@@ -11,8 +11,9 @@ import numpy as np
 import torch
 
 from simulature.matter.wood import WoodRecipe, generate_wood_pbr, SPECIES_PRESETS
-from simulature.matter.bark import BarkRecipe, generate_bark_pbr, BARK_PRESETS
+from simulature.matter.bark import BarkRecipe, generate_bark_pbr, generate_bark_suite, BARK_PRESETS
 from simulature.matter.architectural import generate_surface_suite
+from simulature.climate.weather_fields import ClimateConfig, solve_climate_fields, apply_climate_weathering_to_pack
 from simulature.inverse.photo_to_physics import fit_photo_to_physics
 from simulature.validate.verify import audit
 
@@ -52,8 +53,20 @@ def _run_matter(args) -> None:
         wood("", args.species or "scots_pine", args.cut)
     if args.material != "wood":
         species = args.species or "ponderosa_pine"
+        if species == "all":
+            if args.benchmark:
+                raise SystemExit("Use a single species with --benchmark")
+            summary = generate_bark_suite(
+                args.out,
+                res=args.res,
+                seed=args.seed,
+                export_macro_disp=args.macro_disp,
+                export_mechanics=args.mechanics,
+            )
+            print(json.dumps({k: v["elapsed_sec"] for k, v in summary.items()}, indent=2), flush=True)
+            return
         if species not in BARK_PRESETS:
-            raise SystemExit(f"Unknown bark species: {species} (choices: {list(BARK_PRESETS)})")
+            raise SystemExit(f"Unknown bark species: {species} (choices: {list(BARK_PRESETS)} or 'all')")
         jobs.append(
             (
                 "ponderosa_bark" if args.material == "suite" else "",
@@ -64,6 +77,8 @@ def _run_matter(args) -> None:
                     flaking=args.flaking,
                     lichen=args.lichen,
                     seed=args.seed,
+                    export_macro_disp=args.macro_disp,
+                    export_mechanics=args.mechanics,
                 ),
             )
         )
@@ -117,8 +132,18 @@ def main(argv: list[str] | None = None) -> None:
     pm.add_argument("--lichen", type=float, default=0.22)
     pm.add_argument("--res", type=int, default=2048)
     pm.add_argument("--seed", type=int, default=747)
+    pm.add_argument("--macro-disp", action="store_true", help="Export 16-bit macro silhouette displacement map")
+    pm.add_argument("--mechanics", action="store_true", help="Export continuum fracture mechanics fields (mechanics.npz)")
     pm.add_argument("--out", type=Path, required=True)
     pm.add_argument("--benchmark", type=int, default=0)
+
+    pw = sub.add_parser("weather", help="Apply GPU climate-coupled coastal/mountain weathering to a PBR pack")
+    pw.add_argument("--pack", type=Path, required=True)
+    pw.add_argument("--out", type=Path, required=True)
+    pw.add_argument("--salinity", type=float, default=0.0)
+    pw.add_argument("--precip-mm", type=float, default=920.0)
+    pw.add_argument("--years", type=float, default=40.0)
+    pw.add_argument("--strength", type=float, default=1.0)
 
     ps = sub.add_parser("surfaces", help="Generate the 9-pack 2K architectural & terrain surface suite")
     ps.add_argument("--out", type=Path, required=True)
@@ -139,6 +164,15 @@ def main(argv: list[str] | None = None) -> None:
         _run_matter(args)
     elif args.cmd == "surfaces":
         generate_surface_suite(args.out)
+    elif args.cmd == "weather":
+        yy, xx = np.meshgrid(np.linspace(-10.0, 10.0, 256), np.linspace(-10.0, 10.0, 256), indexing="ij")
+        h_demo = (0.12 * yy + 0.6 * np.sin(xx * 0.45) * np.cos(yy * 0.35)).astype(np.float32)
+        fields = solve_climate_fields(
+            h_demo,
+            ClimateConfig(annual_precip_mm=args.precip_mm, coastal_salinity=args.salinity, years=args.years),
+        )
+        stats = apply_climate_weathering_to_pack(args.pack, args.out, fields, strength=args.strength)
+        print(json.dumps(stats, indent=2), flush=True)
     elif args.cmd == "inverse":
         res = fit_photo_to_physics(
             args.photo,
