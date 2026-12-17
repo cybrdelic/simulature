@@ -69,7 +69,10 @@ def setup_cycles_optix(scene: bpy.types.Scene, samples: int = 80) -> None:
     scene.cycles.glossy_bounces = 4
     scene.cycles.transmission_bounces = 4
     scene.cycles.transparent_max_bounces = 8
-    scene.cycles.volume_bounces = 0
+    scene.cycles.volume_bounces = 0          # Pure single-scatter crepuscular god rays -> DEEP rich shadows, ZERO milky fog washout!
+    scene.cycles.volume_step_rate = 0.45
+    scene.cycles.volume_max_steps = 180
+    scene.cycles.sample_clamp_indirect = 8.0
     scene.render.resolution_x = 1920
     scene.render.resolution_y = 816
     scene.render.resolution_percentage = 100
@@ -1368,13 +1371,13 @@ def build_sierra_valley_and_mountains(scene: bpy.types.Scene, mat_bark: bpy.type
     sky = nt_w.nodes.new("ShaderNodeTexSky")
     sky.sky_type = "NISHITA"
     sky.sun_disc = True
-    sky.sun_size = math.radians(2.4)       # Soft late-afternoon mountain-air scatter (ZERO harsh laser shadows!)
-    sky.sun_intensity = 0.88               # Balanced golden sun-to-sky ratio -> lush detailed forest shadows!
-    sky.sun_elevation = math.radians(15.5)
-    sky.sun_rotation = math.radians(104.0)  # Golden afternoon rays raking deeply under cathedral canopy & lighting cones!
+    sky.sun_size = math.radians(1.10)       # Razor-defined crepuscular light shafts!
+    sky.sun_intensity = 2.25                # Blazing golden dawn sunbeams punching dramatically through deep velvety shadows!
+    sky.sun_elevation = math.radians(18.5)  # Cuts diagonally straight through Crown Shyness channels & trunks!
+    sky.sun_rotation = math.radians(146.0)  # Back-side golden dawn raking angle -> blazing Mie forward-scattered rays!
     sky.altitude = 2100.0
-    sky.air_density = 1.08
-    sky.dust_density = 1.35                # Warm golden Sierra aerial scatter
+    sky.air_density = 1.05
+    sky.dust_density = 1.30
     sky.ozone_density = 1.85
 
     # Procedural wispy high-altitude golden-lit Sierra cirrus clouds projected onto upper sky dome!
@@ -1425,18 +1428,75 @@ def build_sierra_valley_and_mountains(scene: bpy.types.Scene, mat_bark: bpy.type
     nt_w.links.new(mix_sky.outputs[2], bg_w.inputs["Color"])
     nt_w.links.new(bg_w.outputs["Background"], out_w.inputs["Surface"])
 
-    # MID-TO-FAR VALLEY ONLY Yosemite golden-blue aerial perspective (y = 52..580 m — ZERO foreground washout!)
-    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 316.0, 95.0))
+    # 7A. TRUE PHYSICAL HETEROGENEOUS FOREST MORNING-MIST VOLUME (Real Mie g=0.80 Crepuscular God Rays!)
+    # Envelops the cool shaded forest microclimate (y = -16..158 m, z = -4..32 m) so open meadow stays crisp
+    # while golden sunlight slicing through Crown Shyness channels & towering trunks bursts into real 3D god rays!
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 71.0, 14.0))
+    mist = bpy.context.active_object
+    mist.name = "ForestGodRayMist"
+    mist.scale = (210.0, 174.0, 36.0)
+    m_mist = bpy.data.materials.new("YosemiteGodRayMist")
+    m_mist.use_nodes = True
+    nt_v = m_mist.node_tree; nt_v.nodes.clear()
+    ov = nt_v.nodes.new("ShaderNodeOutputMaterial")
+    vscat = nt_v.nodes.new("ShaderNodeVolumeScatter")
+    vscat.inputs["Color"].default_value = (1.0, 0.90, 0.72, 1.0)  # Rich golden-amber pine-terpene mist (ZERO milky grey!)
+    vscat.inputs["Anisotropy"].default_value = 0.87                # Tight physical Mie forward scattering -> dramatic laser-crisp golden shafts, rich dark shadows!
+
+    geo_v = nt_v.nodes.new("ShaderNodeNewGeometry")
+    sep_v = nt_v.nodes.new("ShaderNodeSeparateXYZ")
+    nt_v.links.new(geo_v.outputs["Position"], sep_v.inputs["Vector"])
+
+    # Height falloff: delicate cool mist hugging shaded forest understory (z < 18 m), crystal-clear above crowns!
+    h_fall = nt_v.nodes.new("ShaderNodeMapRange")
+    h_fall.inputs["From Min"].default_value = 1.0
+    h_fall.inputs["From Max"].default_value = 26.0
+    h_fall.inputs["To Min"].default_value = 1.0
+    h_fall.inputs["To Max"].default_value = 0.04
+    nt_v.links.new(sep_v.outputs["Z"], h_fall.inputs["Value"])
+
+    # Soft front-edge feather (y = -12..+2 m) so outside meadow & close trunk shots stay 100% razor-crisp!
+    y_feth = nt_v.nodes.new("ShaderNodeMapRange")
+    y_feth.inputs["From Min"].default_value = -12.0
+    y_feth.inputs["From Max"].default_value = 2.0
+    y_feth.inputs["To Min"].default_value = 0.0
+    y_feth.inputs["To Max"].default_value = 1.0
+    nt_v.links.new(sep_v.outputs["Y"], y_feth.inputs["Value"])
+
+    # Slow wispy 3D drifting morning mist pockets
+    n_mist = nt_v.nodes.new("ShaderNodeTexNoise")
+    n_mist.inputs["Scale"].default_value = 0.055
+    n_mist.inputs["Detail"].default_value = 4.0
+    n_mist.inputs["Roughness"].default_value = 0.60
+    nt_v.links.new(geo_v.outputs["Position"], n_mist.inputs["Vector"])
+    m_mod = nt_v.nodes.new("ShaderNodeMapRange")
+    m_mod.inputs["From Min"].default_value = 0.25; m_mod.inputs["From Max"].default_value = 0.78
+    m_mod.inputs["To Min"].default_value = 0.50; m_mod.inputs["To Max"].default_value = 1.55
+    nt_v.links.new(n_mist.outputs["Fac"], m_mod.inputs["Value"])
+
+    mul_v1 = nt_v.nodes.new("ShaderNodeMath"); mul_v1.operation = "MULTIPLY"
+    nt_v.links.new(h_fall.outputs["Result"], mul_v1.inputs[0]); nt_v.links.new(y_feth.outputs["Result"], mul_v1.inputs[1])
+    mul_v2 = nt_v.nodes.new("ShaderNodeMath"); mul_v2.operation = "MULTIPLY"
+    nt_v.links.new(mul_v1.outputs["Value"], mul_v2.inputs[0]); nt_v.links.new(m_mod.outputs["Result"], mul_v2.inputs[1])
+    mul_v3 = nt_v.nodes.new("ShaderNodeMath"); mul_v3.operation = "MULTIPLY"; mul_v3.inputs[1].default_value = 0.0044
+    nt_v.links.new(mul_v2.outputs["Value"], mul_v3.inputs[0])
+    nt_v.links.new(mul_v3.outputs["Value"], vscat.inputs["Density"])
+    nt_v.links.new(vscat.outputs["Volume"], ov.inputs["Volume"])
+    mist.data.materials.append(m_mist)
+
+    # 7B. Distant Yosemite Golden-Blue Aerial Perspective behind the mist zone (y = 158..580 m)
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 369.0, 95.0))
     haze = bpy.context.active_object
-    haze.scale = (980.0, 528.0, 220.0)
+    haze.name = "AlpineMountainHaze"
+    haze.scale = (980.0, 422.0, 220.0)
     m_hz = bpy.data.materials.new("AlpineMountainHaze")
     m_hz.use_nodes = True
     nt_h = m_hz.node_tree; nt_h.nodes.clear()
     oh = nt_h.nodes.new("ShaderNodeOutputMaterial")
     vol = nt_h.nodes.new("ShaderNodeVolumeScatter")
-    vol.inputs["Color"].default_value = (0.72, 0.78, 0.92, 1.0)
-    vol.inputs["Density"].default_value = 0.00095
-    vol.inputs["Anisotropy"].default_value = 0.56
+    vol.inputs["Color"].default_value = (0.74, 0.80, 0.94, 1.0)
+    vol.inputs["Density"].default_value = 0.00085
+    vol.inputs["Anisotropy"].default_value = 0.62
     nt_h.links.new(vol.outputs["Volume"], oh.inputs["Volume"])
     haze.data.materials.append(m_hz)
 

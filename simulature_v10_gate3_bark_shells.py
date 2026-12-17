@@ -204,25 +204,41 @@ def propagate_orthotropic_bark_cracks(H: int, W: int, device: torch.device, seed
     return d0, d1, d2
 
 
-def generate_3d_howard_periderm_lenses(H: int, W: int, n_lenses: int = 1650, seed: int = 202655) -> dict:
+def generate_3d_howard_periderm_lenses(H: int, W: int, n_lenses: int = 3800, seed: int = 202655) -> dict:
     """
-    Generate 1,650 TRUE 3D imbricated squamiform Howard (1971) periderm lens shells stacked sequentially
-    across the FULL 2.14 m x 2.14 m trunk surface (ZERO tiling!) from inner living phloem (z = 0.08)
-    to outer exfoliating flaky rhytidome jigsaw plates (z = 1.00)!
+    Generate 3,800 TRUE 3D MULTI-SCALE imbricated squamiform Howard (1971) periderm jigsaw-puzzle shells
+    across the FULL 2.14 m x 2.14 m trunk surface (ZERO tiling!):
+      - Layer A (1,100 base structural ridge plates, 3-6 cm wide): establishes broad interlocking ponderosa ridge terraces.
+      - Layer B (2,700 crisp exfoliating jigsaw-puzzle scales, 1.0-3.2 cm wide): creates authentic Pinus ponderosa
+        papery puzzle-piece flaky mosaic with crisp hairline delamination steps even at 1:1 macro zoom!
     """
     rng = np.random.default_rng(seed)
-    z_top = np.sort(rng.uniform(0.10, 1.00, size=n_lenses).astype(np.float32))
+    n_base = int(n_lenses * 0.30)
+    n_flake = n_lenses - n_base
+
+    # Base structural plates sit throughout inner->mid rhytidome; papery jigsaw flakes concentrate in outer active exfoliation zone!
+    z_base = rng.uniform(0.10, 0.90, size=n_base).astype(np.float32)
+    z_flake = rng.uniform(0.64, 1.00, size=n_flake).astype(np.float32)
+    z_all = np.concatenate([z_base, z_flake])
+    order = np.argsort(z_all)
+    z_top = z_all[order]
+
+    rx_base = rng.uniform(32.0, 68.0, size=n_base).astype(np.float32)
+    ry_base = rx_base * rng.uniform(1.80, 2.85, size=n_base).astype(np.float32)
+    rx_flake = rng.uniform(13.0, 34.0, size=n_flake).astype(np.float32)
+    ry_flake = rx_flake * rng.uniform(1.35, 2.35, size=n_flake).astype(np.float32)
+
+    rx = np.concatenate([rx_base, rx_flake])[order]
+    ry = np.concatenate([ry_base, ry_flake])[order]
     cx = rng.uniform(0.0, float(W), size=n_lenses).astype(np.float32)
     cy = rng.uniform(0.0, float(H), size=n_lenses).astype(np.float32)
-    rx = rng.uniform(28.0, 74.0, size=n_lenses).astype(np.float32)     # ~2.0 - 5.2 cm half-width on 3072px full wrap
-    ry = rx * rng.uniform(1.75, 2.95, size=n_lenses).astype(np.float32)  # Elongated angular ponderosa jigsaw scales!
-    thick = rng.uniform(0.055, 0.115, size=n_lenses).astype(np.float32)
-    arch = rng.uniform(0.042, 0.088, size=n_lenses).astype(np.float32)
-    rot = rng.uniform(-0.22, 0.22, size=n_lenses).astype(np.float32)
-    exfoliated = (z_top > 0.70) & (rng.random(n_lenses) < (0.56 * (np.maximum(0.0, z_top - 0.70) / 0.30) ** 0.75 + 0.12))
+    thick = rng.uniform(0.045, 0.095, size=n_lenses).astype(np.float32)
+    arch = rng.uniform(0.036, 0.075, size=n_lenses).astype(np.float32)
+    rot = rng.uniform(-0.26, 0.26, size=n_lenses).astype(np.float32)
+    exfoliated = (z_top > 0.72) & (rng.random(n_lenses) < (0.58 * (np.maximum(0.0, z_top - 0.72) / 0.28) ** 0.75 + 0.14))
     hue_var = rng.uniform(0.0, 1.0, size=n_lenses).astype(np.float32)
-    # Angular superellipse exponent p in [2.4..3.8] gives CRISP angular polygonal flaky bark scale corners (NOT oval balloons!)
-    p_ang = rng.uniform(2.4, 3.8, size=n_lenses).astype(np.float32)
+    # Crisp angular superellipse exponent p in [2.6..4.2] gives razor-authentic polygonal puzzle-piece flake corners!
+    p_ang = rng.uniform(2.6, 4.2, size=n_lenses).astype(np.float32)
     return {
         "cx": cx, "cy": cy, "rx": rx, "ry": ry, "z_top": z_top,
         "thick": thick, "arch": arch, "rot": rot, "exfoliated": exfoliated,
@@ -363,31 +379,31 @@ def main() -> None:
     # Crisp dry granular cork-pitting speckle (authentic matte papery ponderosa bark micro-texture!)
     cork_speck = fbm_periodic_gpu(H, W, [(2.0, 0.8), (0.8, 1.0)], device, seed=618)
 
-    # STAGE 3B: TRUE 3D COUPLED 1,650-LENS HOWARD (1971) SQUAMIFORM PERIDERM SHELL STACK!
+    # STAGE 3B: TRUE 3D COUPLED 3,800-FLAKE MULTI-SCALE HOWARD (1971) JIGSAW-PUZZLE PERIDERM STACK!
     t2 = time.perf_counter()
-    lenses = generate_3d_howard_periderm_lenses(H, W, n_lenses=1650, seed=202655)
+    lenses = generate_3d_howard_periderm_lenses(H, W, n_lenses=3800, seed=202655)
 
-    # Clean natural angular fracture perturbation along Howard scale perimeters (ZERO concentric marble swirls!)
-    wx_l = jagged_macro * 6.0 + jagged_med * 2.8
-    wy_l = jagged_macro * 7.5 + jagged_med * 3.2
+    # Brittle multi-scale jigsaw fracture perturbation along flaky scale boundaries (crisp papery serrated edges!)
+    wx_l = jagged_macro * 5.0 + jagged_med * 3.4 + jagged_micro * 1.4
+    wy_l = jagged_macro * 6.2 + jagged_med * 3.8 + jagged_micro * 1.6
 
-    plate_z = torch.full((H, W), 0.72, device=device, dtype=torch.float32)
+    plate_z = torch.full((H, W), 0.70, device=device, dtype=torch.float32)
     plate_hue = torch.full((H, W), 0.50, device=device, dtype=torch.float32)
     plate_age = torch.full((H, W), 0.62, device=device, dtype=torch.float32)
     scale_edge_rim = torch.zeros((H, W), device=device, dtype=torch.float32)
     scale_step_ao = torch.zeros((H, W), device=device, dtype=torch.float32)
+    flake_crack = torch.zeros((H, W), device=device, dtype=torch.float32)
 
-    # Vectorized periodic bounding-box evaluation on CUDA (blazing fast for 1,650 lenses at 3072^2!)
-    outer_ids = [m for m in range(len(lenses["cx"])) if lenses["z_top"][m] >= 0.62 and not lenses["exfoliated"][m]]
+    # Vectorized periodic bounding-box evaluation on CUDA (~1.5s for 3,800 flakes at 3072^2!)
+    outer_ids = [m for m in range(len(lenses["cx"])) if lenses["z_top"][m] >= 0.64 and not lenses["exfoliated"][m]]
     for m in outer_ids:
         cx_m, cy_m = float(lenses["cx"][m]), float(lenses["cy"][m])
         rx_m, ry_m = float(lenses["rx"][m]), float(lenses["ry"][m])
         zt_m, hv_m, pa_m = float(lenses["z_top"][m]), float(lenses["hue_var"][m]), float(lenses["p_ang"][m])
         ca, sa = math.cos(float(lenses["rot"][m])), math.sin(float(lenses["rot"][m]))
 
-        # Local periodic window around lens center (covers 1.32x radius + warp padding)
-        rad_x = int(math.ceil(rx_m * 1.45 + 32.0))
-        rad_y = int(math.ceil(ry_m * 1.45 + 36.0))
+        rad_x = int(math.ceil(rx_m * 1.42 + 24.0))
+        rad_y = int(math.ceil(ry_m * 1.42 + 28.0))
         ix0 = int(round(cx_m))
         iy0 = int(round(cy_m))
         ox = torch.arange(-rad_x, rad_x + 1, device=device, dtype=torch.int64)
@@ -402,153 +418,172 @@ def main() -> None:
         u = (dx * ca + dy * sa) / rx_m
         v = (-dx * sa + dy * ca) / ry_m
 
-        # Angular superellipse distance -> crisp polygonal sheared flaky jigsaw scales (NOT oval blobs!)
+        # Crisp polygonal jigsaw-puzzle scale outline!
         r_ang = (u.abs().clamp(min=1e-5) ** pa_m + v.abs().clamp(min=1e-5) ** pa_m) ** (2.0 / pa_m)
         inside = r_ang < 1.0
 
-        # Quantized flat papery exfoliation plateau (virtually dead-flat top with razor 2-px cliff step — ZERO Play-Doh dome!)
-        h_lens = zt_m - 0.004 * (r_ang ** 4.0)
+        # Dead-flat papery flake plateau with tiny crisp curled lip edge (ZERO rubbery rounded dome!)
+        h_lens = zt_m - 0.002 * (r_ang ** 6.0) + 0.005 * ((r_ang - 0.82).clamp(min=0.0) / 0.18)
         pz_p = plate_z[py_idx][:, px_idx]
         higher = inside & (h_lens > pz_p)
 
-        on_rim = higher & (r_ang > 0.90)
-        shadow_band = (~inside) & (r_ang < 1.09) & (h_lens > pz_p + 0.012)
+        on_rim = higher & (r_ang > 0.91)
+        # Razor hairline dark delamination seam tucked strictly under each overlapping papery puzzle scale!
+        delam_gap = (~inside) & (r_ang < 1.07) & (h_lens > pz_p + 0.008)
+        shadow_band = (~inside) & (r_ang < 1.12) & (h_lens > pz_p + 0.008)
 
         new_pz = torch.where(higher, h_lens, pz_p)
         new_ph = torch.where(higher, torch.full_like(pz_p, hv_m), plate_hue[py_idx][:, px_idx])
         new_pa = torch.where(higher, torch.full_like(pz_p, zt_m), plate_age[py_idx][:, px_idx])
         cur_rim = scale_edge_rim[py_idx][:, px_idx]
-        new_rim = torch.where(on_rim, torch.full_like(cur_rim, 1.0), cur_rim * torch.where(higher, 0.15, 1.0))
+        new_rim = torch.where(on_rim, torch.full_like(cur_rim, 1.0), cur_rim * torch.where(higher, 0.10, 1.0))
         cur_ao = scale_step_ao[py_idx][:, px_idx]
-        new_ao = torch.maximum(cur_ao, shadow_band.float() * ((1.09 - r_ang) / 0.09) * 0.48)
+        new_ao = torch.maximum(cur_ao, shadow_band.float() * ((1.12 - r_ang) / 0.12) * 0.72)
+        cur_fc = flake_crack[py_idx][:, px_idx]
+        new_fc = torch.where(higher, cur_fc * 0.12, torch.maximum(cur_fc, delam_gap.float() * ((1.07 - r_ang) / 0.07)))
 
-        # Scatter back into full 3072^2 periodic buffers cleanly
         plate_z[py_idx[:, None], px_idx[None, :]] = new_pz
         plate_hue[py_idx[:, None], px_idx[None, :]] = new_ph
         plate_age[py_idx[:, None], px_idx[None, :]] = new_pa
         scale_edge_rim[py_idx[:, None], px_idx[None, :]] = new_rim
         scale_step_ao[py_idx[:, None], px_idx[None, :]] = new_ao
+        flake_crack[py_idx[:, None], px_idx[None, :]] = new_fc
 
-    # STAGE 3C: CRISP NARROW ANGULAR V-CANYON TENSILE FRACTURE (Preserves broad flat interlocking jigsaw plates!)
+    # STAGE 3C: CRISP STEPPED ANGULAR V-CANYON TENSILE FRACTURE (26 brittle strata -> jagged flaky canyon walls, ZERO smooth clay ramps!)
     open_var = torch.exp(0.45 * jagged_macro + 0.24 * jagged_med).clamp(0.26, 1.72)
-    N_STRATA = 18
+    N_STRATA = 26
     canyon_z = torch.ones((H, W), device=device, dtype=torch.float32)
     canyon_rim = torch.zeros((H, W), device=device, dtype=torch.float32)
 
     for k in range(N_STRATA):
         kf = k / float(N_STRATA - 1)
-        z_lvl = 0.10 + 0.90 * kf
-        serr = (2.4 * math.sin(k * 2.31) + 1.6) * jagged_med
-        # Sharp, tight, angular stepped fissures (broad flat flaky jigsaw plates, ZERO jagged confetti!)
-        w0 = (1.4 + 17.5 * (kf ** 2.30)) * open_var + serr
-        w1 = (0.0 + 9.2 * max(0.0, kf - 0.28) ** 1.90) * open_var + serr * 0.65
-        w2 = (0.0 + 4.4 * max(0.0, kf - 0.56) ** 1.70) * open_var + serr * 0.45
+        z_lvl = 0.08 + 0.92 * kf
+        serr = (2.6 * math.sin(k * 2.71) + 1.5) * jagged_med + 1.2 * jagged_micro
+        w0 = (1.2 + 16.8 * (kf ** 2.15)) * open_var + serr
+        w1 = (0.0 + 8.6 * max(0.0, kf - 0.26) ** 1.85) * open_var + serr * 0.65
+        w2 = (0.0 + 4.0 * max(0.0, kf - 0.54) ** 1.65) * open_var + serr * 0.45
 
         broken = (d0 <= w0) | (d1 <= w1) | (d2 <= w2)
         canyon_z = torch.where(broken, torch.minimum(canyon_z, torch.full_like(canyon_z, z_lvl)), canyon_z)
         d_edge = torch.minimum(d0 - w0, torch.minimum(d1 - w1, d2 - w2))
-        on_step = (~broken) & (d_edge < 2.0)
-        canyon_rim = torch.where(on_step, torch.full_like(canyon_rim, 1.0), canyon_rim * 0.72)
+        on_step = (~broken) & (d_edge < 2.2)
+        canyon_rim = torch.where(on_step, torch.full_like(canyon_rim, 1.0), canyon_rim * 0.74)
 
-    # Exact coupled surface elevation Z_surf = min(plate_z, canyon_z)!
-    z_surf_clean = torch.minimum(plate_z, canyon_z)
+    # Exact coupled surface elevation Z_surf = min(plate_z, canyon_z) MINUS razor papery hairline delamination cracks!
+    z_surf_clean = (torch.minimum(plate_z, canyon_z) - 0.055 * flake_crack * (canyon_z >= plate_z - 0.015).float()).clamp(0.04, 1.0)
     in_canyon = (canyon_z < plate_z - 0.015).float()
     on_plate = 1.0 - in_canyon
 
-    # Crisp dry granular cork-fiber micro-relief on flat plates + fibrous inner-phloem shreds in canyons!
-    h_base = smooth_periodic_2d(z_surf_clean, 0.55)
-    canyon_shreds = 0.044 * fib_warped.abs() * in_canyon * (0.35 + 0.65 * z_surf_clean)
-    plate_grain = (0.011 * fib_warped + 0.010 * cork_speck + 0.005 * jagged_med) * on_plate
-    hgt = (h_base * 0.90 + plate_grain + canyon_shreds + 0.03).clamp(0.0, 1.0)
+    # Crisp fibrous shredded cork-fiber relief on both plates AND rough flaky canyon ledges (ZERO melted dough!)
+    h_base = smooth_periodic_2d(z_surf_clean, 0.40)
+    canyon_shreds = (0.068 * fib_warped.abs() + 0.025 * cork_speck) * in_canyon * (0.30 + 0.70 * z_surf_clean)
+    plate_grain = (0.016 * fib_warped + 0.018 * cork_speck + 0.010 * jagged_micro - 0.045 * flake_crack) * on_plate
+    hgt = (h_base * 0.88 + plate_grain + canyon_shreds + 0.03).clamp(0.0, 1.0)
 
-    print(f"  [Stage 3B+C] Coupled 1,650-lens 3D Howard rhytidome + sharp angular fissures done in {time.perf_counter()-t2:.2f}s")
+    print(f"  [Stage 3B+C] Coupled 3,800-flake 3D Howard jigsaw rhytidome + 26-strata sharp fissures done in {time.perf_counter()-t2:.2f}s")
 
-    # Multi-scale physical crevice AO (subtle micro-AO only — let Cycles physical GI & bounce light shade deep canyons!)
-    h_s = smooth_periodic_2d(hgt, 6.0)
-    h_m = smooth_periodic_2d(hgt, 24.0)
-    h_l = smooth_periodic_2d(hgt, 64.0)
+    # Multi-scale physical crevice AO (strong hairline flake delamination shadow + deep fissure occlusion!)
+    h_s = smooth_periodic_2d(hgt, 5.0)
+    h_m = smooth_periodic_2d(hgt, 20.0)
+    h_l = smooth_periodic_2d(hgt, 56.0)
     ao = (
-        0.34
-        + 0.66 * (hgt ** 0.62)
-        + 0.36 * (hgt - h_s).clamp(-0.32, 0.18)
-        + 0.22 * (hgt - h_m).clamp(-0.32, 0.18)
-        + 0.12 * (hgt - h_l).clamp(-0.32, 0.18)
-        - 0.30 * scale_step_ao * on_plate
-    ).clamp(0.28, 1.0)
+        0.30
+        + 0.70 * (hgt ** 0.65)
+        + 0.42 * (hgt - h_s).clamp(-0.36, 0.20)
+        + 0.24 * (hgt - h_m).clamp(-0.34, 0.18)
+        + 0.12 * (hgt - h_l).clamp(-0.30, 0.18)
+        - 0.48 * scale_step_ao * on_plate
+        - 0.44 * flake_crack * on_plate
+    ).clamp(0.16, 1.0)
 
     # -------------------------------------------------------------------------
-    # STAGE 3D: AUTHENTIC DRY FLAKY SIERRA NEVADA PINUS PONDEROSA BARK PALETTE!
-    #   Physically calibrated reflectance (NEVER painted pure-black ink cracks!) so
-    #   Cycles GI & soft forest sky bounce naturally sculpt deep dark mahogany fissures!
+    # STAGE 3D: AUTHENTIC SIERRA NEVADA PINUS PONDEROSA JIGSAW-FLAKE PALETTE!
+    #   Freshly popped butterscotch-ochre puzzle pieces -> warm burnt-cinnamon mid plates ->
+    #   weathered ash-taupe & dark wildfire-charred deepest fissure recesses + alpine wolf lichen!
     # -------------------------------------------------------------------------
-    fresh_k = on_plate * torch.sigmoid((0.83 - plate_age) * 14.0)
+    fresh_k = on_plate * torch.sigmoid((0.84 - plate_age) * 16.0)
     mature_k = on_plate * (1.0 - fresh_k)
     cliff_k = in_canyon * torch.sigmoid((z_surf_clean - 0.28) * 12.0)
     floor_k = in_canyon * (1.0 - cliff_k)
 
     # Rich weathered cool silver-taupe/ash patina across oldest sun-bleached outer jigsaw crowns
-    weather_f = fbm_periodic_gpu(H, W, [(120.0, 1.0), (36.0, 0.55), (10.0, 0.25)], device, seed=715)
-    ash_patina = mature_k * torch.sigmoid((weather_f + 0.08) * 2.2) * 0.56
+    weather_f = fbm_periodic_gpu(H, W, [(110.0, 1.0), (32.0, 0.55), (9.0, 0.28)], device, seed=715)
+    ash_patina = mature_k * torch.sigmoid((weather_f + 0.05) * 2.4) * 0.58
 
-    pv = (plate_hue - 0.5) * 0.24
+    # Subtle authentic Yosemite Sierra wildfire char darkening strictly inside deepest protected canyon floors!
+    char_n = fbm_periodic_gpu(H, W, [(85.0, 1.0), (24.0, 0.55)], device, seed=721)
+    char_k = floor_k * torch.sigmoid((char_n - 0.25) * 3.2) * 0.68
+
+    pv = (plate_hue - 0.5) * 0.34  # Stronger per-flake puzzle-piece color contrast!
 
     r_c = (
-        fresh_k  * (0.48 + pv * 0.90)
-        + mature_k * (0.31 + pv * 0.78)
-        + cliff_k  * (0.165 + 0.068 * z_surf_clean + 0.028 * fib_warped)
-        + floor_k  * (0.105 + 0.030 * fib_warped.abs())
+        fresh_k  * (0.50 + pv * 0.95)
+        + mature_k * (0.29 + pv * 0.82)
+        + cliff_k  * (0.145 + 0.064 * z_surf_clean + 0.032 * fib_warped)
+        + floor_k  * (0.088 + 0.028 * fib_warped.abs())
     )
     g_c = (
         fresh_k  * (0.295 + pv * 0.62)
-        + mature_k * (0.182 + pv * 0.48)
-        + cliff_k  * (0.098 + 0.036 * z_surf_clean + 0.016 * fib_warped)
-        + floor_k  * (0.066 + 0.018 * fib_warped.abs())
+        + mature_k * (0.168 + pv * 0.48)
+        + cliff_k  * (0.082 + 0.034 * z_surf_clean + 0.018 * fib_warped)
+        + floor_k  * (0.054 + 0.016 * fib_warped.abs())
     )
     b_c = (
-        fresh_k  * (0.145 + pv * 0.34)
-        + mature_k * (0.102 + pv * 0.28)
-        + cliff_k  * (0.058 + 0.018 * z_surf_clean + 0.010 * fib_warped)
-        + floor_k  * (0.044 + 0.012 * fib_warped.abs())
+        fresh_k  * (0.135 + pv * 0.32)
+        + mature_k * (0.092 + pv * 0.26)
+        + cliff_k  * (0.048 + 0.016 * z_surf_clean + 0.010 * fib_warped)
+        + floor_k  * (0.036 + 0.010 * fib_warped.abs())
     )
 
-    # Cool silver-ash / weathered grey-taupe patina across oldest exposed outer plate crowns!
-    r_c = r_c * (1.0 - ash_patina) + 0.285 * ash_patina
-    g_c = g_c * (1.0 - ash_patina) + 0.262 * ash_patina
-    b_c = b_c * (1.0 - ash_patina) + 0.238 * ash_patina
+    # Cool weathered silver-ash patina on oldest outer plates
+    r_c = r_c * (1.0 - ash_patina) + 0.265 * ash_patina
+    g_c = g_c * (1.0 - ash_patina) + 0.244 * ash_patina
+    b_c = b_c * (1.0 - ash_patina) + 0.222 * ash_patina
 
-    # Subtle papery pale-buff abscission edge strictly along real flaky scale steps (ZERO pale contour rings!)
-    rim_tot = (scale_edge_rim * on_plate * 0.28 + canyon_rim * in_canyon * 0.28).clamp(0.0, 1.0)
-    r_c = r_c * (1.0 - 0.28 * rim_tot) + 0.64 * (0.28 * rim_tot)
-    g_c = g_c * (1.0 - 0.28 * rim_tot) + 0.46 * (0.28 * rim_tot)
-    b_c = b_c * (1.0 - 0.28 * rim_tot) + 0.26 * (0.28 * rim_tot)
+    # Wildfire charcoal patina strictly in deepest canyon troughs
+    r_c = r_c * (1.0 - char_k) + 0.032 * char_k
+    g_c = g_c * (1.0 - char_k) + 0.028 * char_k
+    b_c = b_c * (1.0 - char_k) + 0.026 * char_k
 
-    # Subtle authentic alpine crustose sage-grey & wolf-lichen flecks tucked into shaded mid-fissures!
-    lich_n = fbm_periodic_gpu(H, W, [(16.0, 1.0), (5.0, 0.75), (2.0, 0.45)], device, seed=719)
-    lich_k = (in_canyon * (z_surf_clean > 0.26).float() * torch.sigmoid((lich_n - 1.58) * 6.0) * 0.52).clamp(0.0, 0.60)
-    r_c = r_c * (1.0 - lich_k) + 0.34 * lich_k
-    g_c = g_c * (1.0 - lich_k) + 0.40 * lich_k
-    b_c = b_c * (1.0 - lich_k) + 0.22 * lich_k
+    # Dark crisp hairline delamination crack shadow right between overlapping jigsaw flakes!
+    fc_dark = (flake_crack * on_plate * 0.72).clamp(0.0, 0.78)
+    r_c = r_c * (1.0 - fc_dark) + 0.045 * fc_dark
+    g_c = g_c * (1.0 - fc_dark) + 0.028 * fc_dark
+    b_c = b_c * (1.0 - fc_dark) + 0.018 * fc_dark
 
-    # Dry papery granular cork micro-grain & gentle crevice AO (ZERO marbled liquid swirls!)
-    g_mod = (1.0 + 0.08 * fib_warped + 0.11 * cork_speck + 0.06 * jagged_med).clamp(0.70, 1.30)
-    ao_mod = (0.58 + 0.42 * ao).clamp(0.50, 1.04)
-    r_c = (r_c * g_mod * ao_mod).clamp(0.055, 0.88)
-    g_c = (g_c * g_mod * ao_mod).clamp(0.038, 0.78)
-    b_c = (b_c * g_mod * ao_mod).clamp(0.026, 0.68)
+    # Delicate dry papery pale-cinnamon abscission lip along freshly peeling jigsaw scale edges!
+    rim_tot = (scale_edge_rim * on_plate * 0.34 + canyon_rim * in_canyon * 0.30).clamp(0.0, 1.0)
+    r_c = r_c * (1.0 - 0.30 * rim_tot) + 0.66 * (0.30 * rim_tot)
+    g_c = g_c * (1.0 - 0.30 * rim_tot) + 0.45 * (0.30 * rim_tot)
+    b_c = b_c * (1.0 - 0.30 * rim_tot) + 0.24 * (0.30 * rim_tot)
 
-    # Dry matte bark roughness (NO glossy wet-clay highlights!)
-    rgh = (0.86 * mature_k + 0.80 * fresh_k + 0.92 * cliff_k + 0.97 * floor_k + 0.04 * jagged_med).clamp(0.74, 0.99)
+    # Authentic Sierra chartreuse-olive wolf lichen (Letharia vulpina) & sage crustose lichen tucked into shaded fissures!
+    lich_n = fbm_periodic_gpu(H, W, [(14.0, 1.0), (4.5, 0.80), (1.8, 0.50)], device, seed=719)
+    lich_k = (in_canyon * (z_surf_clean > 0.28).float() * torch.sigmoid((lich_n - 1.48) * 6.5) * 0.68).clamp(0.0, 0.72)
+    r_c = r_c * (1.0 - lich_k) + 0.38 * lich_k
+    g_c = g_c * (1.0 - lich_k) + 0.47 * lich_k
+    b_c = b_c * (1.0 - lich_k) + 0.16 * lich_k
+
+    # Dry granular crumbly cork micro-texture & strong micro-flake crevice AO
+    g_mod = (1.0 + 0.10 * fib_warped + 0.15 * cork_speck + 0.08 * jagged_micro).clamp(0.62, 1.38)
+    ao_mod = (0.48 + 0.52 * ao).clamp(0.36, 1.05)
+    r_c = (r_c * g_mod * ao_mod).clamp(0.032, 0.88)
+    g_c = (g_c * g_mod * ao_mod).clamp(0.022, 0.78)
+    b_c = (b_c * g_mod * ao_mod).clamp(0.016, 0.68)
+
+    # 100% dry fibrous matte cork roughness (ZERO plastic or melted-clay specular glare!)
+    rgh = (0.91 * mature_k + 0.86 * fresh_k + 0.95 * cliff_k + 0.98 * floor_k + 0.04 * cork_speck).clamp(0.82, 0.99)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     alb_u8 = (torch.stack([r_c, g_c, b_c], dim=-1).cpu().numpy() * 255.0).round().astype(np.uint8)
     hgt_np = hgt.cpu().numpy()
     hgt_u16 = (hgt_np * 65535.0).round().astype(np.uint16)
-    nrm_u8 = height_to_normal_u8(hgt_np, strength=9.5)
+    nrm_u8 = height_to_normal_u8(hgt_np, strength=13.5)
     rgh_u8 = (rgh.cpu().numpy() * 255.0).round().astype(np.uint8)
     ao_u8 = (ao.cpu().numpy() * 255.0).round().astype(np.uint8)
 
-    # CRISP FLAT-TOPPED 3D DISPLACEMENT MAP (sigma = 0.70 px — ZERO melted Play-Doh sausage rounding!)
-    h_macro_disp = smooth_periodic_2d(z_surf_clean, 0.70).clamp(0.0, 1.0)
+    # CRISP UN-MELTED 3D DISPLACEMENT MAP (sigma = 0.45 px -> razor papery jigsaw flake steps + sharp canyon ledges!)
+    h_macro_disp = smooth_periodic_2d(z_surf_clean, 0.45).clamp(0.0, 1.0)
     h_macro_u16 = (h_macro_disp.cpu().numpy() * 65535.0).round().astype(np.uint16)
 
     Image.fromarray(alb_u8, mode="RGB").save(OUT_DIR / "bark_albedo.png")

@@ -51,18 +51,18 @@ def main() -> None:
     n_branches = int(npz["br_starts"].shape[0])
     n_shoots = int(npz["shoot_pos"].shape[0])
 
-    # Archive fresh v16 Clean Botanical & Ecological Kino proofs to QA folder
+    # Archive fresh v17 MEGACOOK Botanical & Ecological Kino proofs to QA folder
     copies = [
-        (os.path.join(OUT, "pinus_v10_zeiss_2k.png"), os.path.join(QA, "v16_gate1_pinus_zeiss.png")),
-        (os.path.join(OUT, "gate2_spalted_block_3d_cycles.png"), os.path.join(QA, "v16_gate2_wood_anatomy_hero.png")),
-        (os.path.join(OUT, "gate2_spalted_corner_macro.png"), os.path.join(QA, "v16_gate2_wood_anatomy_corner.png")),
-        (os.path.join(OUT, "bark_gate3", "bark_gate3_diag.png"), os.path.join(QA, "v16_gate3_bark_diag.png")),
-        (os.path.join(OUT, "gate3_bark_3d_closeup.png"), os.path.join(QA, "v16_gate3_bark_3d_closeup.png")),
-        (os.path.join(OUT, "gate3_bark_3d_grazing.png"), os.path.join(QA, "v16_gate3_bark_3d_grazing.png")),
-        (os.path.join(OUT, "gate4_whole_tree_hero.png"), os.path.join(QA, "v16_gate4_tree_hero.png")),
-        (os.path.join(OUT, "gate4_canopy_branch_closeup.png"), os.path.join(QA, "v16_gate4_canopy_closeup.png")),
-        (os.path.join(OUT, "gate4_forest_dynamics_view.png"), os.path.join(QA, "v16_gate4_forest_dynamics_view.png")),
-        (os.path.join(OUT, "gate4_ecology_dynamics_plate.png"), os.path.join(QA, "v16_gate4_ecology_dynamics_plate.png")),
+        (os.path.join(OUT, "pinus_v10_zeiss_2k.png"), os.path.join(QA, "v17_gate1_pinus_zeiss.png")),
+        (os.path.join(OUT, "gate2_spalted_block_3d_cycles.png"), os.path.join(QA, "v17_gate2_wood_anatomy_hero.png")),
+        (os.path.join(OUT, "gate2_spalted_corner_macro.png"), os.path.join(QA, "v17_gate2_wood_anatomy_corner.png")),
+        (os.path.join(OUT, "bark_gate3", "bark_gate3_diag.png"), os.path.join(QA, "v17_gate3_bark_diag.png")),
+        (os.path.join(OUT, "gate3_bark_3d_closeup.png"), os.path.join(QA, "v17_gate3_bark_3d_closeup.png")),
+        (os.path.join(OUT, "gate3_bark_3d_grazing.png"), os.path.join(QA, "v17_gate3_bark_3d_grazing.png")),
+        (os.path.join(OUT, "gate4_whole_tree_hero.png"), os.path.join(QA, "v17_gate4_tree_hero.png")),
+        (os.path.join(OUT, "gate4_canopy_branch_closeup.png"), os.path.join(QA, "v17_gate4_canopy_closeup.png")),
+        (os.path.join(OUT, "gate4_forest_dynamics_view.png"), os.path.join(QA, "v17_gate4_forest_dynamics_view.png")),
+        (os.path.join(OUT, "gate4_ecology_dynamics_plate.png"), os.path.join(QA, "v17_gate4_ecology_dynamics_plate.png")),
     ]
     for src, dst in copies:
         if os.path.exists(src):
@@ -81,12 +81,11 @@ def main() -> None:
     # Header bar
     draw.rectangle([0, 0, W, 134], fill=(19, 21, 26))
     draw.line([0, 134, W, 134], fill=(64, 72, 86), width=2)
-    draw.text((48, 22), "SIMULATURE v16 — 4-SCALE COUPLED BOTANICAL & MYCORRHIZAL FOREST HOMOGENIZATION", fill=(242, 244, 248), font=f_title)
+    draw.text((48, 22), "SIMULATURE v17 — 4-SCALE BOTANICAL, CROWN SHYNESS, GOD RAYS & MYCORRHIZAL FOREST", fill=(242, 244, 248), font=f_title)
     subtitle = (
-        f"Gate 1 Histology ({g1['total_simulated_cells']:,} cells, phi={g1['effective_solid_wall_vol_frac']:.3f})  ->  "
-        f"Gibson-Ashby (E_L={g1['E_L_Pa']/1e9:.2f} GPa, rho={g1['rho_wood_kg_m3']:.1f} kg/m3)  ->  "
-        f"Gate 2 3D Vessels/Rays Wood Cube  ->  Gate 3 1,650-Lens Bark  ->  "
-        f"Gate 4 180-yr Forest ({n_trees} trees, {n_cmn} CMN links, {n_logs} nurse logs)"
+        f"Gate 1 Histology ({g1['total_simulated_cells']:,} cells)  ->  "
+        f"Gate 2 3D Vessels/Rays Wood  ->  Gate 3 3,800-Flake Jigsaw Bark (4.2M quads)  ->  "
+        f"Gate 4 180-yr Forest ({n_trees} trees, {n_cmn} CMN links, Crown Shyness + Mie God Rays)"
     )
     draw.text((50, 84), subtitle, fill=(176, 188, 206), font=f_sub)
 
@@ -114,8 +113,8 @@ def main() -> None:
             (222, 186, 128),
         ),
         (
-            "GATE 3  |  mm -> 48 cm  (Non-Tiling 3D Rhytidome)",
-            "1,650 Howard shells | 3072^2 TILE 1x1 | 2.56M-quad Cycles",
+            "GATE 3  |  mm -> 48 cm  (3,800-Flake Jigsaw Bark)",
+            "3,800 Howard scales | 3072^2 TILE 1x1 | 4.19M-quad Cycles",
             os.path.join(OUT, "gate3_bark_3d_closeup.png"),
             (0.45, 0.5),
             (204, 126, 78),
@@ -220,8 +219,8 @@ def main() -> None:
             im_fit = fit_crop(im, col_w - 24, r2_img_h, cx=cx, cy=cy)
             bg.paste(im_fit, (x0 + 12, y0 + 48))
 
-    out_main = os.path.join(OUT, "SIMULATURE_V16_4GATES_MASTER_PLATE.png")
-    out_qa = os.path.join(QA, "v16_simulature_4gates_master.png")
+    out_main = os.path.join(OUT, "SIMULATURE_V17_4GATES_MASTER_PLATE.png")
+    out_qa = os.path.join(QA, "v17_simulature_4gates_master.png")
     bg.save(out_main, compress_level=3)
     shutil.copy2(out_main, out_qa)
     print(f"Saved: {out_main}")

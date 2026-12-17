@@ -6,19 +6,19 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\simulature")
-OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "forest_gallery_v16"
+OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "forest_gallery_v17"
 QA_DIR = Path(r"C:\Users\alexf\.gemini\antigravity\brain\3995dd2c-3925-4cb1-9b93-0be63586c48a\qa_proofs")
 
 SHOTS = [
-    ("forest_01_outside_meadow_wide", "01  OUTSIDE WIDE  |  Yosemite Meadow Clearing & 253-Tree Emergent Stand"),
-    ("forest_02_mid_east_mother_tree", "02  MID-DISTANCE EAST  |  Sunlit 28m Mother Tree & Multi-Age Clearing Edge"),
-    ("forest_03_mid_west_backlit_glade", "03  MID-DISTANCE WEST  |  Cross-Lit Canopy Tiers, Boulders & Ferns"),
-    ("forest_04_inside_cathedral_floor", "04  INSIDE FOREST (FLOOR)  |  Patchy Ferns, Sun-Dappled Trunks & CMN Saplings"),
-    ("forest_05_inside_deep_grove", "05  DEEP INSIDE GROVE  |  Interior Cathedral Corridor & Shaded Understory"),
-    ("forest_06_inside_looking_up", "06  INSIDE LOOKING UP  |  Self-Pruned Limbs & Competitive Canopy Sky Gaps"),
-    ("forest_07_close_trunk_roots", "07  CLOSE DISTANCE (TRUNK)  |  Furrowed Ponderosa Bark, Root Flare & Duff"),
+    ("forest_01_outside_meadow_wide", "01  OUTSIDE WIDE  |  Yosemite Meadow, Backlit Stand & Morning Mist"),
+    ("forest_02_mid_east_mother_tree", "02  MID-DISTANCE EAST  |  Sunlit 28m Mother Tree & Golden Mist Shafts"),
+    ("forest_03_mid_west_backlit_glade", "03  MID-DISTANCE WEST  |  Golden Rim-Lit Canopy, Snags & God Rays"),
+    ("forest_04_inside_cathedral_floor", "04  INSIDE FOREST (GOD RAYS)  |  Crepuscular Sunbeams, Ferns & CMN Saplings"),
+    ("forest_05_inside_deep_grove", "05  DEEP INSIDE GROVE  |  Volumetric Mie Light Shafts Slicing Through Trunks"),
+    ("forest_06_inside_looking_up", "06  CROWN SHYNESS (LOOKING UP)  |  Interlocking Serpentine Sky Rivers & Rays"),
+    ("forest_07_close_trunk_roots", "07  CLOSE DISTANCE (TRUNK & ROOTS)  |  Jigsaw-Flake Bark, Root Flare & Mist"),
     ("forest_08_close_cones_macro", "08  CLOSE MACRO (CANOPY)  |  88-Scale Woody Pine Cones, Scaly Twigs & Needles"),
-    ("forest_09_elevated_canopy_overlook", "09  ELEVATED OVERVIEW  |  Undulating Multi-Age Canopy Sea & Light Gaps"),
+    ("forest_09_elevated_canopy_overlook", "09  ELEVATED CROWN SHYNESS  |  Canopy Mosaic, Shyness Channels & Golden Mist"),
 ]
 
 
@@ -41,8 +41,8 @@ def main() -> None:
     dr = ImageDraw.Draw(canvas)
 
     dr.rectangle([0, 0, W, hdr - 6], fill=(20, 22, 27))
-    dr.text((pad, 14), "SIMULATURE v16 — 180-YEAR ECOLOGICAL YOSEMITE FOREST (9-ANGLE PORTFOLIO)", fill=(242, 244, 248), font=load_font(34, True))
-    dr.text((pad, 56), "253 emergent trees  |  722 mycorrhizal CMN links  |  Beer-Lambert light + Soil N/P PDE  |  88-scale woody cones  |  Cycles OptiX", fill=(172, 184, 202), font=load_font(18, False))
+    dr.text((pad, 14), "SIMULATURE v17 — 180-YR ECOLOGICAL FOREST: CROWN SHYNESS, VOLUMETRIC GOD RAYS & CMN", fill=(242, 244, 248), font=load_font(34, True))
+    dr.text((pad, 56), "253 emergent trees  |  722 mycorrhizal CMN links  |  Biophysical Crown Shyness  |  Mie g=0.80 God Rays  |  3,800-flake Jigsaw Bark", fill=(172, 184, 202), font=load_font(18, False))
 
     f_c = load_font(16, True)
     for idx, (slug, label) in enumerate(SHOTS):
@@ -54,9 +54,9 @@ def main() -> None:
         canvas.paste(im, (x0, y0))
         dr.text((x0 + 10, y0 + th + 6), label, fill=(224, 232, 244), font=f_c)
 
-    out_sheet = ROOT / "out" / "simulature_v10_micro" / "SIMULATURE_V16_FOREST_9ANGLES_PORTFOLIO.png"
+    out_sheet = ROOT / "out" / "simulature_v10_micro" / "SIMULATURE_V17_FOREST_9ANGLES_PORTFOLIO.png"
     canvas.save(out_sheet, compress_level=3)
-    shutil.copy2(out_sheet, QA_DIR / "v16_forest_9angles_portfolio.png")
+    shutil.copy2(out_sheet, QA_DIR / "v17_forest_9angles_portfolio.png")
     print(f"Saved: {out_sheet}")
 
 

@@ -74,7 +74,7 @@ def make_bark_material() -> bpy.types.Material:
     out = nt.nodes.new("ShaderNodeOutputMaterial")
     bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
     bsdf.inputs["IOR"].default_value = 1.46
-    bsdf.inputs["Specular IOR Level"].default_value = 0.12
+    bsdf.inputs["Specular IOR Level"].default_value = 0.06  # 100% dry fibrous matte cork (ZERO rubbery/chocolate sheen!)
     bsdf.inputs["Subsurface Weight"].default_value = 0.0
 
     uv = nt.nodes.new("ShaderNodeTexCoord")
@@ -120,15 +120,25 @@ def make_bark_material() -> bpy.types.Material:
     steep_m.inputs["To Max"].default_value = 0.0
     nt.links.new(dot_rn.outputs["Value"], steep_m.inputs["Value"])
 
-    # 3D Object-space dry fibrous woody-cork micro-strata for steep canyon walls (NEVER stretches in UV space!)
+    # 3D Object-space razor-crisp dry shredded cork-fiber & brittle micro-crackle detail (visible even at 1:1 macro zoom!)
     mp_3d = nt.nodes.new("ShaderNodeMapping")
-    mp_3d.inputs["Scale"].default_value = (1.0, 1.0, 0.26)
+    mp_3d.inputs["Scale"].default_value = (1.0, 1.0, 0.22)
     nt.links.new(geo.outputs["Position"], mp_3d.inputs["Vector"])
     n_3d = nt.nodes.new("ShaderNodeTexNoise")
-    n_3d.inputs["Scale"].default_value = 64.0
-    n_3d.inputs["Detail"].default_value = 12.0
-    n_3d.inputs["Roughness"].default_value = 0.76
+    n_3d.inputs["Scale"].default_value = 145.0
+    n_3d.inputs["Detail"].default_value = 15.0
+    n_3d.inputs["Roughness"].default_value = 0.84
     nt.links.new(mp_3d.outputs["Vector"], n_3d.inputs["Vector"])
+
+    # Fine isotropic dry cork micro-crackle Voronoi cells (kills any smooth flat-slab CG look at macro zoom!)
+    v_micro = nt.nodes.new("ShaderNodeTexVoronoi")
+    v_micro.feature = "DISTANCE_TO_EDGE"
+    v_micro.inputs["Scale"].default_value = 92.0
+    nt.links.new(geo.outputs["Position"], v_micro.inputs["Vector"])
+
+    mix_micro_h = nt.nodes.new("ShaderNodeMix"); mix_micro_h.data_type = "FLOAT"; mix_micro_h.inputs[0].default_value = 0.38
+    nt.links.new(n_3d.outputs["Fac"], mix_micro_h.inputs[2])
+    nt.links.new(v_micro.outputs["Distance"], mix_micro_h.inputs[3])
 
     # Macro 3D natural trunk weathering variation (subtle sun-bleach / silver-ash / warm rust modulation)
     n_mac = nt.nodes.new("ShaderNodeTexNoise")
@@ -140,10 +150,10 @@ def make_bark_material() -> bpy.types.Material:
     mac_r.color_ramp.elements[-1].position = 0.78; mac_r.color_ramp.elements[-1].color = (1.14, 1.04, 0.94, 1.0)
     nt.links.new(n_mac.outputs["Fac"], mac_r.inputs["Fac"])
 
-    # Warm deep mahogany-umber fibrous canyon wall color (NEVER crushed pure black, NEVER stretched spikes!)
+    # Rough shredded dark mahogany-charcoal canyon wall color blended gently (never overrides jagged canyon strata!)
     wall_r = nt.nodes.new("ShaderNodeValToRGB")
-    wall_r.color_ramp.elements[0].position = 0.25; wall_r.color_ramp.elements[0].color = (0.036, 0.020, 0.012, 1.0)
-    wall_r.color_ramp.elements[-1].position = 0.76; wall_r.color_ramp.elements[-1].color = (0.105, 0.054, 0.028, 1.0)
+    wall_r.color_ramp.elements[0].position = 0.22; wall_r.color_ramp.elements[0].color = (0.022, 0.012, 0.008, 1.0)
+    wall_r.color_ramp.elements[-1].position = 0.78; wall_r.color_ramp.elements[-1].color = (0.088, 0.044, 0.022, 1.0)
     nt.links.new(n_3d.outputs["Fac"], wall_r.inputs["Fac"])
 
     mix_mac = nt.nodes.new("ShaderNodeMix"); mix_mac.data_type = "RGBA"; mix_mac.blend_type = "MULTIPLY"
@@ -152,24 +162,28 @@ def make_bark_material() -> bpy.types.Material:
     nt.links.new(mac_r.outputs["Color"], mix_mac.inputs[7])
 
     mix_ao = nt.nodes.new("ShaderNodeMix"); mix_ao.data_type = "RGBA"; mix_ao.blend_type = "MULTIPLY"
-    mix_ao.inputs[0].default_value = 0.30
+    mix_ao.inputs[0].default_value = 0.42
     nt.links.new(mix_mac.outputs[2], mix_ao.inputs[6])
     nt.links.new(t_ao.outputs["Color"], mix_ao.inputs[7])
 
+    # Blend ONLY 45% of 3D wall shred color on steep cliffs so jagged strata & wolf-lichen remain razor visible!
+    steep_w = nt.nodes.new("ShaderNodeMath"); steep_w.operation = "MULTIPLY"; steep_w.inputs[1].default_value = 0.45
+    nt.links.new(steep_m.outputs["Result"], steep_w.inputs[0])
+
     mix_wall = nt.nodes.new("ShaderNodeMix"); mix_wall.data_type = "RGBA"
-    nt.links.new(steep_m.outputs["Result"], mix_wall.inputs[0])
+    nt.links.new(steep_w.outputs["Value"], mix_wall.inputs[0])
     nt.links.new(mix_ao.outputs[2], mix_wall.inputs[6])
     nt.links.new(wall_r.outputs["Color"], mix_wall.inputs[7])
     nt.links.new(mix_wall.outputs[2], bsdf.inputs["Base Color"])
 
     nt.links.new(t_rgh.outputs["Color"], bsdf.inputs["Roughness"])
 
-    # Crisp 3K tangent normal on flat plates + smooth 3D fibrous cork bump on steep cliffs (attenuated on cliffs to prevent stipple!)
+    # Crisp 3K tangent normal + strong 3D fibrous cork & micro-flake crackle bump across EVERY millimeter!
     inv_steep = nt.nodes.new("ShaderNodeMath"); inv_steep.operation = "SUBTRACT"
     inv_steep.inputs[0].default_value = 1.0
     nt.links.new(steep_m.outputs["Result"], inv_steep.inputs[1])
     nrm_str = nt.nodes.new("ShaderNodeMath"); nrm_str.operation = "MULTIPLY"
-    nrm_str.inputs[1].default_value = 0.88
+    nrm_str.inputs[1].default_value = 1.05
     nt.links.new(inv_steep.outputs["Value"], nrm_str.inputs[0])
 
     nrm = nt.nodes.new("ShaderNodeNormalMap")
@@ -177,9 +191,9 @@ def make_bark_material() -> bpy.types.Material:
     nt.links.new(t_nrm.outputs["Color"], nrm.inputs["Color"])
 
     bmp3d = nt.nodes.new("ShaderNodeBump")
-    bmp3d.inputs["Strength"].default_value = 0.32
-    bmp3d.inputs["Distance"].default_value = 0.003
-    nt.links.new(n_3d.outputs["Fac"], bmp3d.inputs["Height"])
+    bmp3d.inputs["Strength"].default_value = 0.72
+    bmp3d.inputs["Distance"].default_value = 0.0024
+    nt.links.new(mix_micro_h.outputs[0], bmp3d.inputs["Height"])
     nt.links.new(nrm.outputs["Normal"], bmp3d.inputs["Normal"])
     nt.links.new(bmp3d.outputs["Normal"], bsdf.inputs["Normal"])
 
@@ -200,24 +214,24 @@ def build_physically_displaced_3d_trunk() -> bpy.types.Object:
     img_h.pixels.foreach_get(pix)
     hgt_u16 = pix[0::4].reshape(IH, IW)
 
-    # Anti-alias steep diagonal canyon lips smoothly across 1.55 px so ZERO quad-grid sawtooth appears on diagonal splits!
-    xs_k = np.arange(-5, 6, dtype=np.float32)
-    k1 = np.exp(-0.5 * (xs_k / 1.55) ** 2); k1 /= k1.sum()
+    # Ultra-crisp 0.85 px anti-aliasing on 2048x2048 (4.19M-quad!) trunk -> razor papery jigsaw flake steps, ZERO melted clay!
+    xs_k = np.arange(-3, 4, dtype=np.float32)
+    k1 = np.exp(-0.5 * (xs_k / 0.85) ** 2); k1 /= k1.sum()
     tmp = np.zeros_like(hgt_u16)
-    for o, w in zip(range(-5, 6), k1):
+    for o, w in zip(range(-3, 4), k1):
         tmp += w * np.roll(hgt_u16, o, axis=1)
     hgt_smooth = np.zeros_like(hgt_u16)
-    for o, w in zip(range(-5, 6), k1):
+    for o, w in zip(range(-3, 4), k1):
         hgt_smooth += w * np.roll(tmp, o, axis=0)
     hgt_u16 = hgt_smooth
 
     R_BASE = 0.36
     HEIGHT = 2.60
-    N_TH = 1600
-    N_Z = 1600
+    N_TH = 2048
+    N_Z = 2048
     TILE_U = 1.0  # FULL-TRUNK NON-TILING WRAP (ZERO repeated bark islands!)
     TILE_V = 1.15
-    DISP_M = 0.021  # Crisp sharp-stepped 2.1 cm flat jigsaw plates & tight angular V-canyons (ZERO jagged spikes!)
+    DISP_M = 0.024  # Crisp 2.4 cm layered jigsaw-puzzle plates & deep splintered fissures!
 
     u_lin = np.linspace(0.0, 1.0, N_TH + 1, dtype=np.float32)
     v_lin = np.linspace(0.0, 1.0, N_Z + 1, dtype=np.float32)
