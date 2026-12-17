@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import struct
 import time
 from pathlib import Path
 
@@ -53,10 +55,13 @@ HOMOG_JSON = ROOT / "out" / "simulature_v10_micro" / "gate1_homogenized_wood.jso
 OUT_NPZ = OUT_DIR / "yosemite_ecosystem_v18.npz"
 OUT_PLATE = ROOT / "out" / "simulature_v10_micro" / "v18_ecosystem_mycelium_plate.png"
 ENGINE_HEIGHT_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\terrain_height.bin")
+ENGINE_META_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\forest_metadata.bin")
+ENGINE_MYC_BIN = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\simulature_forest\mycelium_highways.bin")
 
 SP_PINE = 0
 SP_CEDAR = 1
 SP_OAK = 2
+SP_ALDER = 3  # Riparian White Alder / Creek Willow overhanging saturated stream banks!
 
 
 def load_gate1_homogenized_wood() -> tuple[float, float]:
@@ -189,7 +194,11 @@ def simulate_200yr_yosemite_ecosystem(seed: int = 202618) -> dict:
         cy = creek_center_y(x)
         hw = creek_half_width(x)
         dc = abs(y - cy)
-        # Never sprout underwater! (Cedars & Oaks can hug right up to bank edge hw + 0.95m!)
+        # Never sprout underwater! (Alders hug right at saturated water edge hw+0.35m; Cedars/Oaks hw+1.05m!)
+        if sp == SP_ALDER:
+            if dc < hw + 0.35 or dc > hw + 2.45 or abs(x - trail_center_x(y)) < 3.8:
+                return False
+            return True
         min_bank = hw + (1.05 if sp in (SP_CEDAR, SP_OAK) else 1.75)
         if dc < min_bank:
             return False
@@ -240,40 +249,59 @@ def simulate_200yr_yosemite_ecosystem(seed: int = 202618) -> dict:
 
     # Seed natural pioneer old-growth cohort:
     #   - Hero Mother Ponderosa Pine right near sunlit cathedral entrance (-0.2, 0.4) + flanking cathedral monarchs
-    #   - Riparian pioneer Incense Cedars framing the moist creek banks (outside central bridge sightline!)
-    #   - Sunny meadow-edge California Black Oaks framing the sunlit clearing!
+    #   - Riparian pioneer Incense Cedars & overhanging White Alders/Willows framing the moist creek banks!
+    #   - Stately old-growth California Black Oaks framing the sunlit meadow edges (glow gold in Autumn mode!)
     spawn_seedling(-0.15, 0.35, yr=0, sp=SP_PINE, init_h=4.6)  # Hero Mother Tree!
-    for px, py, sp in [
-        (-11.5, 4.5, SP_PINE), (9.5, 5.2, SP_PINE), (-7.2, 14.0, SP_PINE), (8.4, 15.5, SP_PINE),
-        (-18.5, 11.5, SP_PINE), (19.0, 12.0, SP_PINE), (-15.0, 26.0, SP_PINE), (15.5, 27.5, SP_PINE),
+    for px, py, sp, h0 in [
+        (-11.5, 4.5, SP_PINE, 3.8), (9.5, 5.2, SP_PINE, 3.6), (-7.2, 14.0, SP_PINE, 3.4), (8.4, 15.5, SP_PINE, 3.5),
+        (-18.5, 11.5, SP_PINE, 3.6), (19.0, 12.0, SP_PINE, 3.6), (-15.0, 26.0, SP_PINE, 3.5), (15.5, 27.5, SP_PINE, 3.5),
         # Creek-loving Incense Cedars along the cool moist banks (flanking left & right of bridge!)
-        (-11.5, creek_center_y(-11.5) + 4.2, SP_CEDAR),
-        (11.8, creek_center_y(11.8) + 4.3, SP_CEDAR),
-        (-18.5, creek_center_y(-18.5) - 4.4, SP_CEDAR),
-        (18.0, creek_center_y(18.0) + 4.4, SP_CEDAR),
-        (-14.5, creek_center_y(-14.5) + 6.0, SP_CEDAR),
-        # Sun-loving California Black Oaks on sunny meadow edges & creek-meadow benches!
-        (-22.5, -24.5, SP_OAK), (22.5, -23.0, SP_OAK), (-16.5, -7.5, SP_OAK), (16.5, -6.5, SP_OAK),
-        (-25.0, -14.0, SP_OAK), (24.5, -11.5, SP_OAK),
+        (-11.5, creek_center_y(-11.5) + 4.2, SP_CEDAR, 3.5),
+        (11.8, creek_center_y(11.8) + 4.3, SP_CEDAR, 3.5),
+        (-18.5, creek_center_y(-18.5) - 4.4, SP_CEDAR, 3.4),
+        (18.0, creek_center_y(18.0) + 4.4, SP_CEDAR, 3.5),
+        (-14.5, creek_center_y(-14.5) + 6.0, SP_CEDAR, 3.2),
+        # Hero Old-Growth California Black Oaks framing sunlit meadow & creek benches!
+        (-17.2, -7.2, SP_OAK, 4.4), (16.8, -6.5, SP_OAK, 4.3),
+        (-21.8, -24.0, SP_OAK, 4.5), (21.6, -22.5, SP_OAK, 4.4),
+        (-12.2, -2.5, SP_OAK, 4.0), (13.8, 0.8, SP_OAK, 4.1),
+        (-25.0, -14.0, SP_OAK, 3.8), (24.5, -11.5, SP_OAK, 3.8),
+        # Mid/upper Yosemite valley ridge monarchs so hillside is richly forested!
+        (-24.0, 52.0, SP_PINE, 3.4), (-6.0, 56.0, SP_PINE, 3.5), (12.0, 54.0, SP_PINE, 3.4), (28.0, 58.0, SP_PINE, 3.3),
+        (-34.0, 74.0, SP_PINE, 3.5), (-14.0, 78.0, SP_PINE, 3.6), (4.0, 82.0, SP_PINE, 3.5), (22.0, 76.0, SP_PINE, 3.4),
+        (-22.0, 102.0, SP_PINE, 3.5), (0.0, 108.0, SP_PINE, 3.6), (24.0, 104.0, SP_PINE, 3.5),
     ]:
-        spawn_seedling(px + rng.uniform(-0.7, 0.7), py + rng.uniform(-0.7, 0.7), yr=0, sp=sp, init_h=float(rng.uniform(2.5, 3.8)))
+        spawn_seedling(px + rng.uniform(-0.6, 0.6), py + rng.uniform(-0.6, 0.6), yr=0, sp=sp, init_h=h0)
 
-    # 175 naturally dispersed multi-species pioneers across the full watershed
-    for _ in range(175):
-        fy = float(rng.uniform(-34.0, 148.0))
-        x_lim = min(84.0, 44.0 + max(0.0, fy + 20.0) * 0.42)
+    # 22 Riparian White Alders / Creek Willows leaning organically over the tumbling mountain stream & cascade!
+    for ax in np.linspace(-34.0, 34.0, 22):
+        if abs(float(ax) - trail_center_x(creek_center_y(float(ax)))) < 4.5:
+            continue
+        side = 1.0 if (int(round(ax)) % 2 == 0) else -1.0
+        cy_a = creek_center_y(float(ax))
+        hw_a = creek_half_width(float(ax))
+        ay = cy_a + side * (hw_a + float(rng.uniform(0.55, 1.55)))
+        spawn_seedling(float(ax) + float(rng.uniform(-0.8, 0.8)), ay, yr=0, sp=SP_ALDER, init_h=float(rng.uniform(2.2, 3.6)))
+
+    # 310 naturally dispersed multi-species pioneers across the ENTIRE watershed & upper Yosemite hillside!
+    for idx_p in range(310):
+        # Strongly populate the visible Yosemite hillside (y = 38..150m) so ZERO bare tan clay slopes remain!
+        if idx_p < 145:
+            fy = float(rng.uniform(36.0, 152.0))
+        else:
+            fy = float(rng.uniform(-34.0, 148.0))
+        x_lim = min(84.0, 44.0 + max(0.0, fy + 20.0) * 0.44)
         fx = float(rng.uniform(-x_lim, x_lim))
         ix = int(np.clip((fx - X0) / (X1 - X0) * (GX - 1), 0, GX - 1))
         iy = int(np.clip((fy - Y0) / (Y1 - Y0) * (GY - 1), 0, GY - 1))
         w_loc = float(W_base[iy, ix])
-        # Ecological niche affinity at seed germination
-        if w_loc > 0.68 and rng.random() < 0.58:
+        if w_loc > 0.68 and rng.random() < 0.52:
             sp = SP_CEDAR
-        elif fy < 4.0 and rng.random() < 0.34:
+        elif fy < 12.0 and rng.random() < 0.36:
             sp = SP_OAK
         else:
-            sp = SP_PINE if rng.random() < 0.78 else (SP_CEDAR if w_loc > 0.50 else SP_OAK)
-        spawn_seedling(fx, fy, yr=0, sp=sp, init_h=float(rng.uniform(0.7, 2.4)))
+            sp = SP_PINE if rng.random() < 0.78 else (SP_CEDAR if w_loc > 0.46 else SP_OAK)
+        spawn_seedling(fx, fy, yr=0, sp=sp, init_h=float(rng.uniform(0.9, 2.8)))
 
     fallen_logs: list[dict] = []
     hist_yr, hist_pine, hist_cedar, hist_oak, hist_snags, hist_cmn_flux = [], [], [], [], [], []
@@ -504,8 +532,10 @@ def simulate_200yr_yosemite_ecosystem(seed: int = 202618) -> dict:
                 l_km, w_km, h_max, r_max, g_rate = 0.22, 0.20, 32.0, 0.28, 0.98
             elif sp == SP_CEDAR:
                 l_km, w_km, h_max, r_max, g_rate = 0.10, 0.38, 25.5, 0.26, 0.82  # Shade-tolerant, moisture-loving!
-            else:  # SP_OAK
-                l_km, w_km, h_max, r_max, g_rate = 0.28, 0.28, 17.8, 0.44, 0.68  # Sun-loving, broad umbrella crown!
+            elif sp == SP_OAK:
+                l_km, w_km, h_max, r_max, g_rate = 0.24, 0.24, 19.2, 0.46, 0.84  # Stately broad-crowned Black Oak!
+            else:  # SP_ALDER (Riparian White Alder / Creek Willow)
+                l_km, w_km, h_max, r_max, g_rate = 0.16, 0.42, 11.2, 0.42, 0.72  # Graceful leaning creekside broadleaf!
 
             gpp = (tr["light"] / (tr["light"] + l_km)) * (eff_N / (eff_N + 0.22)) * (eff_W / (eff_W + w_km))
             gpp_net = gpp + 0.50 * tr["cmn_c_flux"]
@@ -520,8 +550,9 @@ def simulate_200yr_yosemite_ecosystem(seed: int = 202618) -> dict:
             if net_c > 0.0:
                 dh = g_rate * net_c * (1.0 - (tr["h"] / h_max) ** 1.85)
                 tr["h"] = min(h_max, tr["h"] + max(0.0, dh))
-                ddbh = (0.019 if sp == SP_OAK else 0.022) * net_c * (0.45 + 0.55 * min(1.0, tr["h"] / 15.0))
-                tr["dbh"] = min(1.18, tr["dbh"] + max(0.0, ddbh))
+                ddbh = (0.011 if sp == SP_ALDER else (0.019 if sp == SP_OAK else 0.022)) * net_c * (0.45 + 0.55 * min(1.0, tr["h"] / 15.0))
+                max_dbh = 0.38 if sp == SP_ALDER else (0.94 if sp == SP_OAK else 1.18)
+                tr["dbh"] = min(max_dbh, tr["dbh"] + max(0.0, ddbh))
                 tgt_cr = min(6.2 if sp == SP_OAK else 5.2, 0.65 + tr["h"] * r_max * (0.68 + 0.42 * tr["light"]))
                 tr["crown_r"] = 0.90 * tr["crown_r"] + 0.10 * tgt_cr
 
@@ -543,17 +574,17 @@ def simulate_200yr_yosemite_ecosystem(seed: int = 202618) -> dict:
                         "species": sp,
                     })
 
-        # Multi-species natural seed dispersal every 4 years (including nurse-log regeneration!)
-        if yr % 4 == 0 and len([t for t in trees if t["alive"]]) < 285:
-            fertile = [i for i in alive_idx if trees[i]["h"] > 9.5 and trees[i]["light"] > 0.34]
+        # Multi-species natural seed dispersal every 4 years (including nurse-log & hillside slope regeneration!)
+        if yr % 4 == 0 and len([t for t in trees if t["alive"]]) < 435:
+            fertile = [i for i in alive_idx if trees[i]["h"] > 9.5 and trees[i]["light"] > 0.30]
             if fertile:
-                for _ in range(16):
+                for _ in range(24):
                     pi = fertile[int(rng.integers(0, len(fertile)))]
                     p = trees[pi]
                     ang = float(rng.uniform(0.0, 2.0 * math.pi))
-                    dist = float(rng.exponential(11.0) + 3.2)
+                    dist = float(rng.exponential(12.0) + 3.0)
                     sx, sy = p["x"] + dist * math.cos(ang), p["y"] + dist * math.sin(ang)
-                    spawn_seedling(sx, sy, yr=yr, sp=p["species"], init_h=0.55)
+                    spawn_seedling(sx, sy, yr=yr, sp=p["species"], init_h=0.65)
 
         if yr % 5 == 0 or yr == N_YEARS:
             hist_yr.append(yr)
@@ -631,7 +662,8 @@ def solve_3d_adaptive_mycelium_cuda(
           * Emergent above-ground 3D mushroom clusters / fairy rings & log bracket conk spawn points!
     """
     t0 = time.perf_counter()
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_cpu = os.environ.get("SIMULATURE_CPU_ONLY", "0") == "1"
+    device = torch.device("cpu" if use_cpu else ("cuda" if torch.cuda.is_available() else "cpu"))
     rng = np.random.default_rng(seed)
 
     X0, X1, Y0, Y1 = eco["bounds"]
@@ -1011,16 +1043,22 @@ def grow_tree_v18(
     lg_norm = float(np.linalg.norm(lg))
     gap_dir = (lg / lg_norm) if lg_norm > 1e-4 else np.array([math.cos(rng.uniform(0, 6.28)), math.sin(rng.uniform(0, 6.28))], dtype=np.float32)
 
-    # ORDER 0: SPECIES-ACCURATE BOLE (Tall stately Pine, tapering fluted Cedar, sturdy crooked Oak!)
+    # ORDER 0: SPECIES-ACCURATE BOLE (Tall stately Pine, tapering fluted Cedar, sturdy Oak, creek-leaning White Alder!)
     n_trunk = 16 if distant_lod else (48 if is_og else 36)
-    bole_h = height_m * (0.48 if sp == SP_OAK else 1.0) + 0.72
+    bole_h = height_m * (0.48 if sp in (SP_OAK, SP_ALDER) else 1.0) + 0.72
     lean_mag = float(np.clip(0.014 + 0.030 * min(1.0, lg_norm * 4.0) + rng.uniform(0.0, 0.012), 0.010, 0.055))
+    # Riparian White Alders naturally phototropically arch OUT OVER the sunlit alpine stream!
+    if sp == SP_ALDER:
+        cy_loc = creek_center_y(bx)
+        to_creek_y = -1.0 if (by > cy_loc) else 1.0
+        gap_dir = normalize(np.array([float(rng.uniform(-0.35, 0.35)), to_creek_y, 0.0], dtype=np.float32))[:2]
+        lean_mag = float(rng.uniform(0.18, 0.34))
     sway_ph1, sway_ph2 = rng.uniform(0, 6.28), rng.uniform(0, 6.28)
     trunk_pts = np.zeros((n_trunk, 3), dtype=np.float32)
     for i in range(n_trunk):
         f = i / float(n_trunk - 1)
         z = bz + f * bole_h
-        crook = 1.65 if sp == SP_OAK else (0.75 if sp == SP_CEDAR else 1.0)
+        crook = 1.65 if sp in (SP_OAK, SP_ALDER) else (0.75 if sp == SP_CEDAR else 1.0)
         sway_x = (
             gap_dir[0] * lean_mag * (f ** 1.35) * height_m
             + 0.28 * crook * math.sin(f * math.pi * 1.9 + sway_ph1) * (f ** 0.85)
@@ -1158,7 +1196,7 @@ def grow_tree_v18(
     # -------------------------------------------------------------------------
     # C) DEAD LOWER SNAG STUBS (Self-pruned weathered stubs on mature Pines & snags!)
     # -------------------------------------------------------------------------
-    n_stubs = 0 if (distant_lod or sp == SP_CEDAR) else (6 if is_og else (9 if is_snag else (3 if not is_sap else 0)))
+    n_stubs = 0 if (distant_lod or sp in (SP_CEDAR, SP_ALDER)) else (6 if is_og else (9 if is_snag else (3 if not is_sap else 0)))
     for _ in range(n_stubs):
         hf = float(rng.uniform(0.20, max(0.25, min(0.75, crown_start - 0.02))))
         origin, _ = sample_trunk(hf)
@@ -1201,15 +1239,15 @@ def grow_tree_v18(
     az_cursor = float(rng.uniform(0.0, 2.0 * math.pi))
     vit = float(np.clip(0.58 + 0.42 * (tr_state["nutr"] + tr_state["cmn_n_bonus"]), 0.65, 1.25))
 
-    if sp == SP_OAK:
-        # CALIFORNIA BLACK OAK: Sturdy dark trunk forking into 4-6 broad gnarled spreading scaffold limbs!
+    if sp in (SP_OAK, SP_ALDER):
+        # CALIFORNIA BLACK OAK (broad gnarled cathedral dome) & RIPARIAN WHITE ALDER (graceful stream-arching canopy)!
         n_scaf = 5 if not distant_lod else 4
         for s_i in range(n_scaf):
-            hf = float(rng.uniform(0.68, 0.96))
+            hf = float(rng.uniform(0.66, 0.96))
             origin, _ = sample_trunk(hf)
             t_idx = int(np.clip(hf * (n_trunk - 1), 0, n_trunk - 1))
             az = s_i * (2.0 * math.pi / n_scaf) + float(rng.uniform(-0.35, 0.35))
-            pitch = math.radians(float(rng.uniform(22.0, 52.0)))
+            pitch = math.radians(float(rng.uniform(22.0, 52.0) if sp == SP_OAK else rng.uniform(14.0, 42.0)))
             L1 = float(rng.uniform(0.38, 0.56)) * height_m * vit
             n_s1 = 7 if distant_lod else 14
             pts1 = np.zeros((n_s1, 3), dtype=np.float32)
@@ -1218,17 +1256,17 @@ def grow_tree_v18(
             for k in range(n_s1):
                 sf = k / float(n_s1 - 1)
                 pts1[k] = cur
-                d = normalize(d + np.array([rng.normal(0, 0.24), rng.normal(0, 0.24), rng.uniform(-0.10, 0.14) - 0.14 * sf], dtype=np.float32))
+                d = normalize(d + np.array([rng.normal(0, 0.24), rng.normal(0, 0.24), rng.uniform(-0.10, 0.14) - 0.16 * sf], dtype=np.float32))
                 cur = cur + d * (L1 / (n_s1 - 1))
 
-            r1_b = max(0.06, base_rad_est * float(rng.uniform(0.36, 0.52)))
+            r1_b = max(0.05, base_rad_est * float(rng.uniform(0.36, 0.52)))
             rads1 = r1_b * ((1.0 - 0.72 * np.linspace(0, 1, n_s1, dtype=np.float32)) ** 1.05)
             rads1[0] *= 1.25
             branches.append({"pts": pts1, "rads": rads1, "order": 1, "dead": False})
             trunk_area_contrib[t_idx] += r1_b ** pipe_exp
 
-            # Broad spreading Order-2 oak boughs & lush dome foliage shoots!
-            n_s2 = 5 if not distant_lod else 3
+            # Broad spreading Order-2 boughs & lush compound broadleaf cluster shoots (fast TLAS + dense crowns!)
+            n_s2 = 4 if not distant_lod else 3
             for j in range(n_s2):
                 s2 = 0.28 + 0.68 * (j / float(max(1, n_s2 - 1)))
                 i0 = min(n_s1 - 2, int(s2 * (n_s1 - 1)))
@@ -1239,7 +1277,7 @@ def grow_tree_v18(
                         continue
                     L2 = L1 * float(rng.uniform(0.34, 0.56))
                     az2 = math.atan2(t1[1], t1[0]) + sgn * math.radians(float(rng.uniform(32.0, 68.0)))
-                    d2 = normalize(np.array([math.cos(az2), math.sin(az2), float(rng.uniform(0.05, 0.45))], dtype=np.float32))
+                    d2 = normalize(np.array([math.cos(az2), math.sin(az2), float(rng.uniform(0.04, 0.42))], dtype=np.float32))
                     pts2 = np.zeros((6, 3), dtype=np.float32)
                     c2 = p2.copy()
                     for k2 in range(6):
@@ -1249,15 +1287,15 @@ def grow_tree_v18(
                     rads2 = (r1_b * 0.48) * ((1.0 - 0.70 * np.linspace(0, 1, 6, dtype=np.float32)) ** 1.0)
                     branches.append({"pts": pts2, "rads": rads2, "order": 2, "dead": False})
 
-                    # Oak canopy leaf-cluster shoots along outer twigs!
-                    n_sh = 9 if not distant_lod else 4
+                    # Compound broadleaf cluster shoots (3 per FG limb, 2 per BG limb -> lush canopy at 3x fewer TLAS nodes!)
+                    n_sh = 3 if not distant_lod else 2
                     for sh_i in range(n_sh):
-                        tf = float(rng.uniform(0.28, 1.0))
-                        k_sh = min(4, int(tf * 5))
-                        p_sh = pts2[k_sh] + np.array([rng.normal(0, 0.42), rng.normal(0, 0.42), rng.uniform(-0.15, 0.35)], dtype=np.float32)
+                        tf = 0.45 + 0.52 * (sh_i / float(max(1, n_sh - 1)))
+                        k_sh = min(5, int(tf * 5))
+                        p_sh = pts2[k_sh] + np.array([rng.normal(0, 0.35), rng.normal(0, 0.35), rng.uniform(-0.10, 0.32)], dtype=np.float32)
                         shoot_pos.append(p_sh)
-                        shoot_dir.append(normalize(d2 + np.array([rng.normal(0, 0.45), rng.normal(0, 0.45), rng.uniform(0.1, 0.6)], dtype=np.float32)))
-                        shoot_scl.append(float(rng.uniform(0.85, 1.48)))
+                        shoot_dir.append(normalize(d2 + np.array([rng.normal(0, 0.40), rng.normal(0, 0.40), rng.uniform(0.15, 0.55)], dtype=np.float32)))
+                        shoot_scl.append(float(rng.uniform(1.05, 1.55)))
                         shoot_var.append(int(rng.integers(0, 6)))
     else:
         # PONDEROSA PINE (sp=0) & SIERRA INCENSE CEDAR (sp=1)
@@ -1350,29 +1388,28 @@ def grow_tree_v18(
                             d2 = normalize(d2 + np.array([rng.normal(0, 0.15), rng.normal(0, 0.15), rng.uniform(-0.08, 0.14)], dtype=np.float32))
                             c2 = c2 + d2 * (L2 / (n_seg2 - 1))
 
-                        n_sh = (3 if distant_lod else 5) if (not is_cedar) else (3 if distant_lod else 7)
-                        for sh_k in range(n_sh):
-                            sf_sh = float(rng.uniform(0.22, 1.0))
-                            i_sh = min(n_seg2 - 2, int(sf_sh * (n_seg2 - 1)))
-                            p_sh = pts2[i_sh] + np.array([rng.normal(0, 0.14), rng.normal(0, 0.14), rng.uniform(-0.06, 0.14)], dtype=np.float32)
-                            dir_sh = normalize(pts2[i_sh + 1] - pts2[i_sh] + np.array([rng.normal(0, 0.25), rng.normal(0, 0.25), rng.uniform(0.10, 0.45)], dtype=np.float32))
-                            shoot_pos.append(p_sh)
-                            shoot_dir.append(dir_sh)
-                            shoot_scl.append(float(rng.uniform(0.90, 1.42)))
-                            shoot_var.append(int(rng.integers(0, 6)))
+                        # Performance-optimized compound multi-shoot cluster placement:
+                        # 1 rich compound cluster at every Order-2 limb tip (+2 guaranteed Order-1 tips!) = 6x FEWER TLAS instances & FULLER crowns!
+                        i_sh = max(0, n_seg2 - 2)
+                        p_sh = 0.35 * pts2[i_sh] + 0.65 * pts2[-1] + np.array([rng.normal(0, 0.14), rng.normal(0, 0.14), rng.uniform(-0.04, 0.12)], dtype=np.float32)
+                        dir_sh = normalize(pts2[-1] - pts2[i_sh] + np.array([rng.normal(0, 0.22), rng.normal(0, 0.22), rng.uniform(0.08, 0.38)], dtype=np.float32))
+                        shoot_pos.append(p_sh)
+                        shoot_dir.append(dir_sh)
+                        shoot_scl.append(float(rng.uniform(1.08, 1.56) if not distant_lod else rng.uniform(1.38, 1.88)))
+                        shoot_var.append(int(rng.integers(0, 6)))
 
                         r2_b = max(0.012, r1_est * 0.44 * (1.0 - 0.38 * s2))
                         rads2 = r2_b * ((1.0 - 0.72 * np.linspace(0, 1, n_seg2, dtype=np.float32)) ** 1.05)
                         branches.append({"pts": pts2, "rads": rads2, "order": 2, "dead": False})
                         child_pipe1 += r2_b ** pipe_exp
 
-                # Guarantee lush outer foliage tip on EVERY Order-1 primary limb (ZERO bare sticking-out limbs!)
+                # Guarantee lush outer compound foliage clusters on EVERY Order-1 primary limb (ZERO bare sticking-out limbs!)
                 tip_dir1 = normalize(pts1[-1] - pts1[-2])
-                for tip_f in (0.72, 0.88, 1.0):
+                for tip_f in ((0.74, 1.0) if not distant_lod else (0.86,)):
                     ti = min(n_seg1 - 1, int(tip_f * (n_seg1 - 1)))
                     shoot_pos.append(pts1[ti] + np.array([rng.normal(0, 0.15), rng.normal(0, 0.15), rng.uniform(-0.04, 0.16)], dtype=np.float32))
-                    shoot_dir.append(normalize(tip_dir1 + np.array([rng.normal(0, 0.25), rng.normal(0, 0.25), rng.uniform(0.05, 0.35)], dtype=np.float32)))
-                    shoot_scl.append(float(rng.uniform(1.05, 1.50)))
+                    shoot_dir.append(normalize(tip_dir1 + np.array([rng.normal(0, 0.22), rng.normal(0, 0.22), rng.uniform(0.05, 0.32)], dtype=np.float32)))
+                    shoot_scl.append(float(rng.uniform(1.18, 1.65) if not distant_lod else rng.uniform(1.55, 2.15)))
                     shoot_var.append(int(rng.integers(0, 6)))
 
                 r1_base = max(r1_est, (child_pipe1 ** (1.0 / pipe_exp)) * 0.92)
@@ -1389,9 +1426,9 @@ def grow_tree_v18(
     trunk_rads = (pipe_r * scale_r).astype(np.float32)
     f_tr = np.linspace(0.0, 1.0, n_trunk, dtype=np.float32)
     # Smooth concave root-collar flare near ground level (f < 0.14)!
-    flare_k = 0.58 if sp == SP_CEDAR else (0.45 if sp == SP_OAK else 0.42)
+    flare_k = 0.58 if sp == SP_CEDAR else (0.45 if sp in (SP_OAK, SP_ALDER) else 0.42)
     flare = 1.0 + flare_k * np.exp(-((f_tr / 0.075) ** 1.5))
-    trunk_rads = np.maximum(trunk_rads * flare, base_rad_est * (0.14 if sp != SP_OAK else 0.42) * (1.0 - 0.75 * f_tr))
+    trunk_rads = np.maximum(trunk_rads * flare, base_rad_est * (0.38 if sp in (SP_OAK, SP_ALDER) else 0.14) * (1.0 - 0.75 * f_tr))
     branches.insert(0, {"pts": trunk_pts, "rads": trunk_rads, "order": 0, "dead": False})
 
     return {
@@ -1510,18 +1547,18 @@ def main() -> None:
     surviving = eco["surviving"]
 
     # Sort foreground hero/midground trees (within focal valley & creek corridor) vs distant watershed!
-    # Keep Hero Mother Pine closest to (0, 0.35) as tid=0!
-    fg_states = [tr for tr in surviving if tr["y"] < 42.0 and abs(tr["x"]) < 38.0]
-    bg_states = [tr for tr in surviving if not (tr["y"] < 42.0 and abs(tr["x"]) < 38.0)]
+    # Keep 48 full-detail foreground + mid-ground valley trees (y < 54m, |x| < 38m) -> ZERO sparse midground hillside pines!
+    fg_states = [tr for tr in surviving if tr["y"] < 54.0 and abs(tr["x"]) < 38.0]
+    bg_states = [tr for tr in surviving if not (tr["y"] < 54.0 and abs(tr["x"]) < 38.0)]
     fg_states.sort(
         key=lambda t: (
             0 if (t["alive"] and t["species"] == SP_PINE and math.hypot(t["x"], t["y"] - 0.35) < 3.0) else (1 if t["alive"] else 2),
             math.hypot(t["x"], t["y"] - 2.0) - (0.38 * t["h"] if t["alive"] else 0.0),
         )
     )
-    if len(fg_states) > 28:
-        bg_states = fg_states[28:] + bg_states
-        fg_states = fg_states[:28]
+    if len(fg_states) > 48:
+        bg_states = fg_states[48:] + bg_states
+        fg_states = fg_states[:48]
 
     all_ordered = fg_states + bg_states
 
@@ -1551,8 +1588,8 @@ def main() -> None:
         tr = grow_tree_v18(st, terrain, eco, mound_info_map[st["id"]], E_L=E_L, rho_wood=rho_wood, distant_lod=False)
         fg_grown.append((st, tr))
         trees_with_sub_roots.append((st, tr["sub_roots"]))
-        if idx < 10:
-            sp_nm = ("PINE", "CEDAR", "OAK")[st["species"]]
+        if idx < 12:
+            sp_nm = ("PINE", "CEDAR", "OAK", "ALDER")[st["species"]]
             print(
                 f"    FG {idx:2d} [{sp_nm:5s}] xy=({st['x']:5.1f},{st['y']:5.1f}) h={st['h']:4.1f}m "
                 f"dbh={st['dbh']:.2f}m char={st['fire_char_h']:.1f}m W={st['water']:.2f} I={st['light']:.2f}"
@@ -1576,7 +1613,7 @@ def main() -> None:
     # 6) Pack EVERYTHING cleanly into yosemite_ecosystem_v18.npz!
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     all_pts, all_rads = [], []
-    br_starts, br_counts, br_orders, br_deads, br_tids, br_species, br_chars, br_is_root = [], [], [], [], [], [], [], []
+    br_starts, br_counts, br_orders, br_deads, br_tids, br_species, br_chars, br_is_root, br_lobe_n, br_lobe_ph = [], [], [], [], [], [], [], [], [], []
     all_spos, all_sdir, all_sscl, all_svar, all_stids, all_ssp = [], [], [], [], [], []
     sub_r_pts, sub_r_starts, sub_r_counts, sub_r_sp = [], [], [], []
     cursor = 0
@@ -1587,6 +1624,7 @@ def main() -> None:
         nonlocal cursor, sub_cursor
         sp = int(tr["species"])
         ch = float(tr["fire_char_h"])
+        _, _, ln_m, lph_m = mound_info_map[st["id"]]
         for br in tr["branches"]:
             k = len(br["pts"])
             all_pts.append(br["pts"]); all_rads.append(br["rads"])
@@ -1594,6 +1632,7 @@ def main() -> None:
             br_orders.append(int(br["order"])); br_deads.append(1 if br["dead"] else 0)
             br_tids.append(tid_out); br_species.append(sp); br_chars.append(ch)
             br_is_root.append(1 if br.get("is_root", False) else 0)
+            br_lobe_n.append(float(ln_m)); br_lobe_ph.append(float(lph_m))
             cursor += k
         if len(tr["shoot_pos"]) > 0:
             n_sh = len(tr["shoot_pos"])
@@ -1634,6 +1673,8 @@ def main() -> None:
         br_species=np.array(br_species, dtype=np.int8),
         br_fire_char=np.array(br_chars, dtype=np.float32),
         br_is_root=np.array(br_is_root, dtype=np.int8),
+        br_lobe_n=np.array(br_lobe_n, dtype=np.float32),
+        br_lobe_ph=np.array(br_lobe_ph, dtype=np.float32),
         shoot_pos=np.concatenate(all_spos, axis=0),
         shoot_dir=np.concatenate(all_sdir, axis=0),
         shoot_scl=np.concatenate(all_sscl, axis=0),
@@ -1674,6 +1715,42 @@ def main() -> None:
         M_sapro_2d=myc["M_sapro_2d"],
         mushrooms=myc["mushrooms"],
     )
+
+    # 7) Export compact binary Ecological Metadata + High-Flux Mycelium Highways for CybrVybe Live HUD & Pulse Orbs!
+    ENGINE_META_BIN.parent.mkdir(parents=True, exist_ok=True)
+    with open(ENGINE_META_BIN, "wb") as fm:
+        fm.write(struct.pack("<4sI", b"SFM1", len(all_ordered)))
+        for st in all_ordered:
+            gx_w = float(st["x"])
+            gy_w = float(terrain.sample(st["x"], st["y"]))
+            gz_w = float(-st["y"])
+            fm.write(struct.pack(
+                "<ffffffffffII",
+                gx_w, gy_w, gz_w,
+                float(st["h"]), float(st["dbh"]), float(st["age"]),
+                float(st["fire_char_h"]), float(st["water"]), float(st["light"]),
+                float(st["cmn_c_flux"]),
+                int(st["species"]) | (0x100 if st["snag"] else 0),
+                int(st["cmn_deg"]),
+            ))
+
+    # Top 140 highest-flux 3D mycelium highways for live bioluminescent nutrient pulse orbs in X-Ray mode!
+    mp0, mp1, mfc, mfn, mg = myc["cords_p0"], myc["cords_p1"], myc["cords_flux_c"], myc["cords_flux_np"], myc["cords_guild"]
+    flux_tot = mfc + mfn
+    top_n = min(140, len(flux_tot))
+    top_idx = np.argsort(flux_tot)[-top_n:][::-1] if top_n > 0 else np.array([], dtype=np.int32)
+    with open(ENGINE_MYC_BIN, "wb") as fmy:
+        fmy.write(struct.pack("<4sI", b"SMH1", int(top_n)))
+        for ki in top_idx:
+            p0s, p1s = mp0[int(ki)], mp1[int(ki)]
+            # Convert sim (x, y, z) -> CybrVybe Y-up world (x, z, -y)
+            fmy.write(struct.pack(
+                "<fffffffI",
+                float(p0s[0]), float(p0s[2]), float(-p0s[1]),
+                float(p1s[0]), float(p1s[2]), float(-p1s[1]),
+                float(flux_tot[int(ki)]), int(mg[int(ki)]),
+            ))
+    print(f"  [CybrVybe Sidecars] Exported {len(all_ordered)} tree records -> {ENGINE_META_BIN.name}, {top_n} pulse highways -> {ENGINE_MYC_BIN.name}")
 
     print(
         f"[Simulature v18 Unified Ecosystem + Mycelium] DONE in {time.perf_counter()-t0:.2f}s -> {OUT_NPZ}\n"

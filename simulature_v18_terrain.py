@@ -59,18 +59,28 @@ def trail_center_x_vec(y_sim: np.ndarray) -> np.ndarray:
     return np.where(y_sim <= -15.0, v1, np.where(y_sim <= 2.0, v2, v3)).astype(np.float32)
 
 
+def cascade_step_sim(x: float) -> float:
+    """Natural 1.35m Yosemite granite-ledge alpine waterfall & rapids step upstream at x ~ -16 m (flows -X -> +X)."""
+    return 1.35 * 0.5 * (1.0 - math.tanh((x + 16.0) / 1.55))
+
+
+def cascade_step_vec(x: np.ndarray) -> np.ndarray:
+    return (1.35 * 0.5 * (1.0 - np.tanh((x + 16.0) / 1.55))).astype(np.float32)
+
+
 def base_valley_height_sim(x: float, y: float) -> float:
     """Base Yosemite valley topography before creek carve and biomechanical root uplift."""
-    # Gentle natural downstream valley slope (+x higher in east foothills -> west-flowing mountain creek!)
     z = (
         0.55 * math.sin(x * 0.024) * math.cos(y * 0.022)
         + 0.32 * math.sin(x * 0.065 + 0.4) * math.cos(y * 0.055 - 0.2)
         + 0.14 * math.sin(x * 0.18 - y * 0.15 + 0.9)
         + 0.055 * math.sin(x * 0.42 + y * 0.37) * math.cos(x * 0.29 - y * 0.48)
+        + cascade_step_sim(x)
     )
     if y > 34.0:
         dy = y - 34.0
-        z += 0.115 * (dy ** 1.18) + 2.35 * math.sin(x * 0.038 + 0.7) * math.cos(y * 0.032)
+        blend = min(1.0, dy / 16.0)
+        z += 0.115 * (dy ** 1.18) + 2.35 * blend * math.sin(x * 0.038 + 0.7) * math.cos(y * 0.032)
     return z
 
 
@@ -80,9 +90,11 @@ def base_valley_height_vec(x: np.ndarray, y: np.ndarray) -> np.ndarray:
         + 0.32 * np.sin(x * 0.065 + 0.4) * np.cos(y * 0.055 - 0.2)
         + 0.14 * np.sin(x * 0.18 - y * 0.15 + 0.9)
         + 0.055 * np.sin(x * 0.42 + y * 0.37) * np.cos(x * 0.29 - y * 0.48)
+        + cascade_step_vec(x)
     )
     dy = np.maximum(0.0, y - 34.0)
-    z = z + np.where(y > 34.0, 0.115 * (dy ** 1.18) + 2.35 * np.sin(x * 0.038 + 0.7) * np.cos(y * 0.032), 0.0)
+    blend = np.minimum(1.0, dy / 16.0)
+    z = z + np.where(y > 34.0, 0.115 * (dy ** 1.18) + 2.35 * blend * np.sin(x * 0.038 + 0.7) * np.cos(y * 0.032), 0.0)
     return z.astype(np.float32)
 
 
@@ -110,9 +122,9 @@ def terrain_height_no_roots(x: float, y: float) -> float:
     if dt < 3.4 and -40.0 <= y <= 72.0:
         tr = math.exp(-((dt / 2.15) ** 2.4))
         rut = math.exp(-(((abs(dt - 0.80)) / 0.34) ** 2))
-        # Fade trail ruts smoothly at bridge deck approaches
+        # Fade trail ruts smoothly at bridge deck approaches; subtle realistic 5.2cm twin tire ruts!
         c_fade = 1.0 - math.exp(-((dc / 3.8) ** 3.0))
-        z -= 0.026 * tr * rut * c_fade
+        z -= 0.052 * tr * rut * c_fade
     return z
 
 
@@ -136,7 +148,7 @@ def terrain_height_no_roots_vec(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     rut = np.exp(-(((np.abs(dt - 0.80)) / 0.34) ** 2))
     c_fade = 1.0 - np.exp(-((dc / 3.8) ** 3.0))
     in_tr = (dt < 3.4) & (y >= -40.0) & (y <= 72.0)
-    z = z - np.where(in_tr, 0.026 * tr * rut * c_fade, 0.0)
+    z = z - np.where(in_tr, 0.052 * tr * rut * c_fade, 0.0)
     return z.astype(np.float32)
 
 
