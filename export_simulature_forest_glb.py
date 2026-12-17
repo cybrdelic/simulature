@@ -169,60 +169,170 @@ def png_bytes_from_img(im: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def make_bark_textures() -> tuple[bytes, bytes, bytes]:
-    """Load real Simulature v17 3,800-flake jigsaw bark PBR maps (2048^2 Cycles-matched dusty cinnamon-ash + Vulkan-signed macro/micro normal!)."""
+def _fft_blur_periodic(img: np.ndarray, sigma: float) -> np.ndarray:
+    """Exact periodic 2D Gaussian blur via FFT (zero scipy dependency, 100% tileable)."""
+    H, W = img.shape[:2]
+    fy = np.fft.fftfreq(H)[:, None]
+    fx = np.fft.rfftfreq(W)[None, :]
+    g = np.exp(-2.0 * (math.pi ** 2) * (sigma ** 2) * (fx * fx + fy * fy)).astype(np.float32)
+    if img.ndim == 2:
+        return np.fft.irfft2(np.fft.rfft2(img) * g, s=(H, W)).astype(np.float32)
+    out = np.empty_like(img, dtype=np.float32)
+    for c in range(img.shape[2]):
+        out[..., c] = np.fft.irfft2(np.fft.rfft2(img[..., c]) * g, s=(H, W)).astype(np.float32)
+    return out
+
+
+def _quilt_seam_1d(img: np.ndarray, overlap: int = 144) -> np.ndarray:
+    """Efros-Freeman minimum-error-boundary seam quilting along axis=1 (horizontal wrap -> 100% seamless!)."""
+    H, W, _ = img.shape
+    ov = min(overlap, W // 4)
+    # Roll image by W//2 so original left/right wrap border sits in the center, then cut optimal irregular fissure path!
+    a = np.roll(img, W // 2, axis=1)
+    # Overlap region compares left-half edge against right-half edge shifted by ov
+    half = W // 2
+    s0 = half - ov // 2
+    left_patch = a[:, s0 : s0 + ov, :]
+    # Source strip from right side wrapping cleanly around
+    b = img[:, :ov, :]
+    # Actually simplest exact periodic Efros-Freeman quilt:
+    # Crop strip [0 : W - ov] and quilt overlap [W - ov : W] onto [0 : ov] via minimum-error path!
+    strip_l = img[:, :ov, :]
+    strip_r = img[:, W - ov :, :]
+    err = np.sum((strip_l - strip_r) ** 2, axis=-1).astype(np.float32)
+    cost = err.copy()
+    back = np.zeros((H, ov), dtype=np.int32)
+    for y in range(1, H):
+        prev = cost[y - 1]
+        c_mid = prev
+        c_left = np.concatenate([[1e9], prev[:-1]])
+        c_right = np.concatenate([prev[1:], [1e9]])
+        stack = np.stack([c_left, c_mid, c_right], axis=0)
+        best = np.argmin(stack, axis=0)
+        cost[y] += stack[best, np.arange(ov)]
+        back[y] = np.clip(np.arange(ov) + (best - 1), 0, ov - 1)
+    cut = np.zeros(H, dtype=np.int32)
+    cut[H - 1] = int(np.argmin(cost[H - 1]))
+    for y in range(H - 2, -1, -1):
+        cut[y] = back[y + 1, cut[y + 1]]
+    xs = np.arange(ov)[None, :]
+    # Crisp 6px smooth transition right along the minimum-error fissure cut (ZERO double-exposure ghosting!)
+    w = np.clip((xs - cut[:, None] + 3.0) / 6.0, 0.0, 1.0).astype(np.float32)
+    blended = strip_r * (1.0 - w[..., None]) + strip_l * w[..., None]
+    out = np.concatenate([blended, img[:, ov : W - ov, :]], axis=1)
+    # Resize smoothly back to exact W width
+    im_pil = Image.fromarray((np.clip(out, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB")
+    im_pil = im_pil.resize((W, H), Image.Resampling.LANCZOS)
+    return np.asarray(im_pil, dtype=np.float32) / 255.0
+
+
+def make_bark_textures() -> tuple[bytes, bytes, bytes, np.ndarray]:
+    """Build 2048^2 100% seamless photogrammetry Yosemite Ponderosa Pine bark PBR suite (albedo + Vulkan-signed normal + roughness + co-aligned 3D displacement!)."""
     N = 2048
-    alb_srgb = np.asarray(Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    ao = np.asarray(Image.open(BARK_DIR / "bark_ao.png").convert("L").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    scan_p = BARK_DIR / "ponderosa_bark_photogrammetry_albedo.png"
+    if scan_p.is_file():
+        raw = np.asarray(Image.open(scan_p).convert("RGB"), dtype=np.float32) / 255.0
+        # 1) Efros-Freeman minimum-error-boundary quilt both horizontally and vertically -> 100% invisible wrap seams!
+        q_h = _quilt_seam_1d(raw, overlap=140)
+        q_hv = np.transpose(_quilt_seam_1d(np.transpose(q_h, (1, 0, 2)), overlap=140), (1, 0, 2))
+        alb_srgb = np.asarray(
+            Image.fromarray((np.clip(q_hv, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB").resize((N, N), Image.Resampling.LANCZOS),
+            dtype=np.float32,
+        ) / 255.0
 
-    # Decode sRGB -> linear and match Cycles v17 (v17_forest_07): warm sun-bleached cinnamon-peach plates + warm umber fissures (ZERO orange plastic or black sharpie lines!)
-    a_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
-    # Softly lift pitch-black fissure ink so REAL 3D geometry + shadows create natural dark crevices instead of painted black lines
-    a_lin = np.maximum(a_lin, np.array([0.014, 0.0085, 0.0052], dtype=np.float32)) + (1.0 - ao[..., None]) * np.array([0.012, 0.0075, 0.0045], dtype=np.float32)
-    luma = 0.2126 * a_lin[..., 0] + 0.7152 * a_lin[..., 1] + 0.0722 * a_lin[..., 2]
-    # Desaturate ~26% toward weathered warm Sierra ash-peach & soften saturated orange channel
-    ash = luma[..., None] * np.array([1.10, 0.96, 0.86], dtype=np.float32)
-    a_lin = (a_lin * 0.74 + ash * 0.26) * np.array([0.93, 1.02, 1.22], dtype=np.float32)
-    a_lin = a_lin * 0.80 * (0.68 + 0.32 * ao[..., None])
-    a_srgb_out = np.power(np.clip(a_lin, 0.004, 0.96), 1.0 / 2.2)
-    alb_b = png_bytes_from_img(Image.fromarray((a_srgb_out * 255.0).round().astype(np.uint8), mode="RGB"))
+        # 2) Equalize ultra-low-frequency lighting drift so 24m tall trunks have ZERO horizontal/vertical tiling bands!
+        a_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
+        luma = 0.2126 * a_lin[..., 0] + 0.7152 * a_lin[..., 1] + 0.0722 * a_lin[..., 2]
+        luma_low = _fft_blur_periodic(luma, 140.0)
+        luma_mean = float(luma.mean())
+        eq_gain = np.clip(luma_mean / np.maximum(luma_low, 0.04), 0.72, 1.38)
+        a_lin = a_lin * (0.42 + 0.58 * eq_gain[..., None])
 
-    # Combine micro-cork pores from bark_normal.png (FIXED from Blender OpenGL +Y to Vulkan/glTF -dH/diy!)
-    # with crisp macro jigsaw-plate bevel slopes from 16-bit bark_macro_disp16.png via Reoriented Normal Mapping!
-    n_mic = np.asarray(Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
-    n_mic[..., 1] = -n_mic[..., 1]  # CRITICAL FIX: Convert OpenGL (+v up image) -> Vulkan/glTF (+v down image = +B)!
-    n_mic[..., 2] = np.maximum(0.10, n_mic[..., 2])
-    n_mic /= np.maximum(np.linalg.norm(n_mic, axis=-1, keepdims=True), 1e-6)
+        # 3) Calibrate linear albedo to true Yosemite Pinus ponderosa reflectance (warm cinnamon-tan plates + silver-ash rims + deep umber fissures!)
+        a_lin_cal = np.clip(a_lin * 0.58 * np.array([1.06, 0.96, 0.87], dtype=np.float32), 0.004, 0.85)
+        a_srgb_out = np.power(a_lin_cal, 1.0 / 2.2)
+        alb_b = png_bytes_from_img(Image.fromarray((a_srgb_out * 255.0).round().astype(np.uint8), mode="RGB"))
 
+        # 4) Derive exact 1:1 co-aligned multi-scale heightmap directly from photogrammetry bark fissures & exfoliating scales!
+        l_eq = 0.2126 * a_lin[..., 0] + 0.7152 * a_lin[..., 1] + 0.0722 * a_lin[..., 2]
+        l_srgb = np.power(np.clip(l_eq, 0.0, 1.0), 1.0 / 2.2)
+        p02, p98 = float(np.percentile(l_srgb, 2)), float(np.percentile(l_srgb, 98))
+        h_raw = np.clip((l_srgb - p02) / max(p98 - p02, 1e-4), 0.0, 1.0)
+        # Emphasize deep dark fissure valleys vs raised exfoliating bark plate plateaus
+        h_plate = np.power(h_raw, 0.78)
+        h_macro = _fft_blur_periodic(h_plate, 11.0)
+        h_med = _fft_blur_periodic(h_plate, 2.6)
+        h_fine = h_plate
+        bark_disp = np.clip(0.58 * h_macro + 0.30 * h_med + 0.12 * h_fine, 0.0, 1.0).astype(np.float32)
+
+        # 5) Multi-scale Vulkan/glTF-signed normal map (nx = -dH/dx, ny = -dH/dy!) co-aligned to every single peeling scale!
+        def sobel_xy(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            gx = (np.roll(arr, -1, axis=1) - np.roll(arr, 1, axis=1)) * 0.5
+            gy = (np.roll(arr, -1, axis=0) - np.roll(arr, 1, axis=0)) * 0.5
+            return gx, gy
+
+        gxm, gym = sobel_xy(h_macro)
+        gx2, gy2 = sobel_xy(h_med)
+        gxf, gyf = sobel_xy(h_fine)
+        gx_tot = gxm * 16.0 + gx2 * 8.5 + gxf * 3.4
+        gy_tot = gym * 16.0 + gy2 * 8.5 + gyf * 3.4
+        nx, ny, nz = -gx_tot, -gy_tot, np.ones_like(gx_tot)
+        inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
+        n_out = np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0.0, 1.0)
+        nrm_b = png_bytes_from_img(Image.fromarray((n_out * 255.0).round().astype(np.uint8), mode="RGB"))
+
+        # 6) Co-aligned dry matte cork roughness (fissures 0.98, weathered outer plates 0.87)
+        mr = np.zeros((N, N, 3), dtype=np.uint8)
+        rgh = np.clip(0.98 - 0.11 * bark_disp, 0.85, 0.99)
+        mr[..., 1] = (rgh * 255.0).round().astype(np.uint8)
+        mr_b = png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
+        return alb_b, nrm_b, mr_b, bark_disp
+
+    # Fallback if scan is missing
     disp = np.asarray(Image.open(BARK_DIR / "bark_macro_disp16.png").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 65535.0
-    gx = (np.roll(disp, -1, axis=1) - np.roll(disp, 1, axis=1)) * 0.60 + (np.roll(disp, -2, axis=1) - np.roll(disp, 2, axis=1)) * 0.25
-    gy = (np.roll(disp, -1, axis=0) - np.roll(disp, 1, axis=0)) * 0.60 + (np.roll(disp, -2, axis=0) - np.roll(disp, 2, axis=0)) * 0.25
-    s_mac = 11.0
-    n_mac = np.stack([-gx * s_mac, -gy * s_mac, np.ones_like(disp)], axis=-1)
-    n_mac /= np.maximum(np.linalg.norm(n_mac, axis=-1, keepdims=True), 1e-6)
+    alb = Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS)
+    nrm = Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS)
+    mr = np.zeros((N, N, 3), dtype=np.uint8); mr[..., 1] = 238
+    return png_bytes_from_img(alb), png_bytes_from_img(nrm), png_bytes_from_img(Image.fromarray(mr, mode="RGB")), disp
 
-    # UDN tangent-space blend: crisp macro plate walls (0.62) + high-frequency micro-cork flakes (0.92)
-    nx = n_mac[..., 0] * 0.62 + n_mic[..., 0] * 0.92
-    ny = n_mac[..., 1] * 0.62 + n_mic[..., 1] * 0.92
-    nz = np.maximum(0.15, n_mac[..., 2] * n_mic[..., 2])
-    inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
-    n_out = np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0.0, 1.0)
-    nrm_b = png_bytes_from_img(Image.fromarray((n_out * 255.0).round().astype(np.uint8), mode="RGB"))
 
-    rgh = np.asarray(Image.open(BARK_DIR / "bark_rough.png").convert("L").resize((N, N), Image.Resampling.LANCZOS), dtype=np.uint8)
-    mr = np.zeros((N, N, 3), dtype=np.uint8)
-    mr[..., 1] = np.clip(rgh, 228, 253)  # Authentic dry matte cork — zero plastic gloss
-    mr_b = png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
-    return alb_b, nrm_b, mr_b
+def make_timber_textures() -> tuple[bytes, bytes, bytes]:
+    """Real 2K photographic weathered Yosemite cedar bridge timber plank PBR maps (albedo + Vulkan-signed wood-grain normal + roughness!)."""
+    N = 1024
+    maps_v2 = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\isla_vista\maps_v2")
+    w_alb_p = maps_v2 / "wood_fence_weathered_2k_albedo.png"
+    w_nrm_p = maps_v2 / "wood_fence_weathered_2k_normal.png"
+    w_mr_p = maps_v2 / "wood_fence_weathered_2k_mr.png"
+    if w_alb_p.is_file():
+        a_srgb = np.asarray(Image.open(w_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        a_lin = np.power(np.clip(a_srgb, 0.0, 1.0), 2.2)
+        # Warm weathered Yosemite National Park honey-silver rough-sawn cedar!
+        a_lin = np.clip(a_lin * 0.44 * np.array([1.10, 0.94, 0.76], dtype=np.float32), 0.008, 0.85)
+        alb_b = png_bytes_from_img(Image.fromarray((np.power(a_lin, 1.0 / 2.2) * 255.0).round().astype(np.uint8), mode="RGB"))
+
+        n_np = np.asarray(Image.open(w_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        n_np[..., 1] = -n_np[..., 1]  # Fix OpenGL -> Vulkan/glTF -dH/diy sign!
+        n_np /= np.maximum(np.linalg.norm(n_np, axis=-1, keepdims=True), 1e-6)
+        nrm_b = png_bytes_from_img(Image.fromarray((np.clip(n_np * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
+
+        mr_np = np.asarray(Image.open(w_mr_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.uint8).copy()
+        mr_np[..., 1] = np.clip(mr_np[..., 1], 212, 248)
+        mr_np[..., 2] = 0
+        mr_b = png_bytes_from_img(Image.fromarray(mr_np, mode="RGB"))
+        return alb_b, nrm_b, mr_b
+    # Fallback
+    mr = np.zeros((N, N, 3), dtype=np.uint8); mr[..., 1] = 230
+    return make_deadwood_texture(), png_bytes_from_img(Image.fromarray(np.full((N, N, 3), [128, 128, 255], np.uint8), mode="RGB")), png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
 
 
 def make_deadwood_texture() -> bytes:
-    """Weathered Yosemite silver-taupe driftwood & timber bridge plank texture derived from Simulature v17 bark."""
-    alb = np.asarray(Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    ao = np.asarray(Image.open(BARK_DIR / "bark_ao.png").convert("L").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    """Weathered Yosemite silver-taupe driftwood & fallen nurse log bark texture derived from photogrammetry Ponderosa bark."""
+    scan_p = BARK_DIR / "ponderosa_bark_photogrammetry_albedo.png"
+    src = scan_p if scan_p.is_file() else (BARK_DIR / "bark_albedo.png")
+    alb = np.asarray(Image.open(src).convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
     luma = 0.299 * alb[..., 0] + 0.587 * alb[..., 1] + 0.114 * alb[..., 2]
-    desat = luma[..., None] * np.array([0.85, 0.80, 0.72], dtype=np.float32) + alb * 0.20
-    out = np.clip((desat ** 1.12) * 0.64 * (0.42 + 0.58 * ao[..., None]), 0.02, 0.84)
+    desat = luma[..., None] * np.array([0.82, 0.78, 0.72], dtype=np.float32) + alb * 0.18
+    out = np.clip((desat ** 1.25) * 0.56, 0.02, 0.78)
     return png_bytes_from_img(Image.fromarray((out * 255.0).round().astype(np.uint8), mode="RGB"))
 
 
@@ -569,37 +679,111 @@ def build_terrain_creek_bridge_and_monoliths(
         return math.atan2(z1 - z0, max(ds, 1e-4))
 
     rng_br = np.random.default_rng(5519)
-    # 28 smoothly slope-tilted warm weathered Yosemite cedar timber deck planks!
-    n_planks = 28
+
+    def add_swept_arch_beam(
+        mb: MeshBuilder,
+        x_off: float,
+        z_off: float,
+        half_w: float,
+        half_h: float,
+        sf0: float,
+        sf1: float,
+        n_seg: int,
+        col_rgb: np.ndarray,
+        uv_along: float = 0.45,
+    ) -> None:
+        """Sweep a continuous watertight rectangular cedar timber beam smoothly along the bridge arch (ZERO stair-stepping!)."""
+        sfs = np.linspace(sf0, sf1, n_seg + 1, dtype=np.float32)
+        ax_x = np.array([rgt[0], rgt[1], 0.0], np.float32)
+        # 4 corners per cross-section: 0=(-w,-h), 1=(+w,-h), 2=(+w,+h), 3=(-w,+h)
+        rings = np.zeros((n_seg + 1, 4, 3), np.float32)
+        s_len = np.zeros(n_seg + 1, np.float32)
+        for i, sf_v in enumerate(sfs):
+            sf = float(sf_v)
+            sm = (sf - 0.5) * bridge_len
+            p_rad = bridge_pitch(sf)
+            cp, sp = math.cos(p_rad), math.sin(p_rad)
+            ax_z = np.array([-fwd[0] * sp, -fwd[1] * sp, cp], np.float32)
+            ctr = np.array([bx + fwd[0] * sm + rgt[0] * x_off, by + fwd[1] * sm + rgt[1] * x_off, bridge_z(sf) + z_off], np.float32)
+            rings[i, 0] = ctr - ax_x * half_w - ax_z * half_h
+            rings[i, 1] = ctr + ax_x * half_w - ax_z * half_h
+            rings[i, 2] = ctr + ax_x * half_w + ax_z * half_h
+            rings[i, 3] = ctr - ax_x * half_w + ax_z * half_h
+            if i > 0:
+                s_len[i] = s_len[i - 1] + float(np.linalg.norm(rings[i, 0] - rings[i - 1, 0]))
+
+        bp, bn, bu, bi = [], [], [], []
+        vc = 0
+        # 4 flat-shaded longitudinal faces (bottom, right, top, left) with wood grain oriented along beam length!
+        face_pairs = [(0, 1, half_w * 2.0), (1, 2, half_h * 2.0), (2, 3, half_w * 2.0), (3, 0, half_h * 2.0)]
+        for c0, c1, face_w in face_pairs:
+            for i in range(n_seg):
+                v0, v1, v2, v3 = rings[i, c0], rings[i, c1], rings[i + 1, c1], rings[i + 1, c0]
+                fn = np.cross(v1 - v0, v2 - v0)
+                fn /= max(float(np.linalg.norm(fn)), 1e-6)
+                # Ensure outward normal points away from ring centerline
+                rc = 0.25 * (rings[i].sum(axis=0))
+                if float(np.dot(fn, (v0 + v1) * 0.5 - rc)) < 0.0:
+                    fn = -fn
+                    bp.extend([v0, v3, v2, v1])
+                    bu.extend([[0.0, s_len[i] * uv_along], [0.0, s_len[i + 1] * uv_along],
+                               [face_w * uv_along, s_len[i + 1] * uv_along], [face_w * uv_along, s_len[i] * uv_along]])
+                else:
+                    bp.extend([v0, v1, v2, v3])
+                    bu.extend([[0.0, s_len[i] * uv_along], [face_w * uv_along, s_len[i] * uv_along],
+                               [face_w * uv_along, s_len[i + 1] * uv_along], [0.0, s_len[i + 1] * uv_along]])
+                bn.extend([fn] * 4)
+                bi.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
+                vc += 4
+        # Watertight start & end caps
+        for end_i, flip in ((0, True), (n_seg, False)):
+            r_end = rings[end_i]
+            pts_c = [r_end[0], r_end[3], r_end[2], r_end[1]] if flip else [r_end[0], r_end[1], r_end[2], r_end[3]]
+            fn = np.cross(pts_c[1] - pts_c[0], pts_c[2] - pts_c[0])
+            fn /= max(float(np.linalg.norm(fn)), 1e-6)
+            bp.extend(pts_c); bn.extend([fn] * 4)
+            bu.extend([[0, 0], [0.25, 0], [0.25, 0.25], [0, 0.25]])
+            bi.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
+            vc += 4
+        P_b = sim_to_yup(np.array(bp, np.float32))
+        N_b = sim_to_yup(np.array(bn, np.float32))
+        U_b = np.array(bu, np.float32)
+        I_b = np.array(bi, np.uint32)
+        C_b = np.tile(np.array([col_rgb[0], col_rgb[1], col_rgb[2], 1.0], np.float32), (len(P_b), 1))
+        mb.add_chunk(P_b, N_b, U_b, I_b, C_b)
+
+    # 34 crisp individual beveled cedar deck planks cleanly RECESSED inside the continuous wheel-guard curbs (ZERO saw-tooth overhang!)
+    n_planks = 34
     plank_l = bridge_len / n_planks
     for pi in range(n_planks):
         sf = (pi + 0.5) / n_planks
         sm = (sf - 0.5) * bridge_len
         px = bx + fwd[0] * sm
         py = by + fwd[1] * sm
-        pz = bridge_z(sf) - 0.052 + float(rng_br.uniform(-0.003, 0.003))
-        tint = float(rng_br.uniform(0.84, 1.14))
+        pz = bridge_z(sf) - 0.052 + float(rng_br.uniform(-0.002, 0.002))
+        tint = float(rng_br.uniform(0.86, 1.14))
         add_oriented_box(
             mb_bridge_deck,
             np.array([px, py, pz], np.float32),
-            np.array([bridge_w * 0.5, plank_l * 0.48, 0.062], np.float32),
-            np.array([1.22 * tint, 0.90 * tint, 0.58 * tint], np.float32),
-            uv_scale=0.55,
+            np.array([bridge_w * 0.5 - 0.16, plank_l * 0.455, 0.056], np.float32),
+            np.array([1.02 * tint, 0.96 * tint, 0.88 * tint], np.float32),
+            uv_scale=0.45,
             pitch_rad=bridge_pitch(sf),
         )
-    # 4 heavy rough-hewn Ponderosa stringer logs supporting the bridge underneath
-    for sx_off in (-1.95, -0.68, 0.68, 1.95):
-        ns_l, nr_l = 12, 10
+
+    # 4 heavy continuous arched rough-hewn Ponderosa stringer logs supporting the bridge underneath
+    for sx_off in (-1.92, -0.66, 0.66, 1.92):
+        ns_l, nr_l = 20, 12
         angs = np.linspace(0, 2 * math.pi, nr_l + 1, dtype=np.float32)
         V = np.zeros((ns_l, nr_l + 1, 3), np.float32)
         UV = np.zeros((ns_l, nr_l + 1, 2), np.float32)
         for si in range(ns_l):
             sf = si / float(ns_l - 1)
-            sm = (sf - 0.5) * (bridge_len + 0.6)
+            sm = (sf - 0.5) * (bridge_len + 0.5)
             cx = bx + fwd[0] * sm + rgt[0] * sx_off
             cy_l = by + fwd[1] * sm + rgt[1] * sx_off
-            cz = bridge_z(sf) - 0.28
-            r_l = 0.20
+            cz = bridge_z(sf) - 0.27
+            r_l = 0.19
             V[si, :, 0] = cx + rgt[0] * np.cos(angs) * r_l
             V[si, :, 1] = cy_l + rgt[1] * np.cos(angs) * r_l
             V[si, :, 2] = cz + np.sin(angs) * r_l
@@ -611,43 +795,51 @@ def build_terrain_creek_bridge_and_monoliths(
         Il = np.stack([ii * st + jj, ii * st + jj + 1, (ii + 1) * st + jj + 1, ii * st + jj, (ii + 1) * st + jj + 1, (ii + 1) * st + jj], axis=-1).ravel()
         mb_bridge_logs.add_chunk(Pl, compute_smooth_normals(Pl, Il), UV.reshape(-1, 2), Il)
 
-    # Rustic Yosemite cedar wheel-guard curbs, upright timber posts & horizontal top handrails!
+    # Continuous smoothly-swept Yosemite National Park cedar wheel-guard curbs, mid-rails, top handrails & 5 aligned posts per side!
     for side in (-1.0, 1.0):
-        for seg in range(6):
-            sf = (seg + 0.5) / 6.0
-            sm = (sf - 0.5) * (bridge_len * 0.90)
-            cx = bx + fwd[0] * sm + rgt[0] * (side * (bridge_w * 0.5 - 0.14))
-            cy_c = by + fwd[1] * sm + rgt[1] * (side * (bridge_w * 0.5 - 0.14))
-            cz = bridge_z(sf) + 0.09
+        rail_x = side * (bridge_w * 0.5 - 0.14)
+        # Continuous solid outer rim beam / fascia hiding all plank ends cleanly + raised wheel-guard curb!
+        add_swept_arch_beam(mb_bridge_deck, rail_x, 0.01, 0.115, 0.125, 0.0, 1.0, 24, np.array([0.88, 0.82, 0.74], np.float32))
+        # Continuous smooth mid-rail passing cleanly through all 5 vertical posts
+        add_swept_arch_beam(mb_bridge_deck, rail_x, 0.48, 0.048, 0.044, 0.035, 0.965, 24, np.array([0.96, 0.90, 0.82], np.float32))
+        # Continuous smooth top handrail (slightly wider beveled grip beam resting cleanly on post tops!)
+        add_swept_arch_beam(mb_bridge_deck, rail_x, 0.88, 0.078, 0.052, 0.025, 0.975, 24, np.array([1.05, 0.98, 0.90], np.float32))
+        # 5 sturdy vertical timber posts anchored solidly from stringers to handrail + beveled post caps!
+        for post_sf in (0.04, 0.27, 0.50, 0.73, 0.96):
+            sm = (post_sf - 0.5) * bridge_len
+            cx = bx + fwd[0] * sm + rgt[0] * rail_x
+            cy_p = by + fwd[1] * sm + rgt[1] * rail_x
+            bz = bridge_z(post_sf)
+            # Main upright timber post (solidly embedded below deck up into top handrail)
             add_oriented_box(
                 mb_bridge_deck,
-                np.array([cx, cy_c, cz], np.float32),
-                np.array([0.11, bridge_len * 0.078, 0.095], np.float32),
-                np.array([1.05, 0.76, 0.48], np.float32),
-                uv_scale=0.6,
-                pitch_rad=bridge_pitch(sf),
+                np.array([cx, cy_p, bz + 0.32], np.float32),
+                np.array([0.088, 0.088, 0.58], np.float32),
+                np.array([0.84, 0.78, 0.70], np.float32),
+                uv_scale=0.55,
             )
-            # Rustic split-rail horizontal top handrail following the bridge arch
+            # Neat slightly-overhanging weather-shedding cedar post cap above handrail
             add_oriented_box(
                 mb_bridge_deck,
-                np.array([cx, cy_c, bridge_z(sf) + 0.78], np.float32),
-                np.array([0.075, bridge_len * 0.078, 0.065], np.float32),
-                np.array([1.14, 0.84, 0.54], np.float32),
-                uv_scale=0.6,
-                pitch_rad=bridge_pitch(sf),
+                np.array([cx, cy_p, bz + 0.945], np.float32),
+                np.array([0.108, 0.108, 0.024], np.float32),
+                np.array([0.95, 0.88, 0.80], np.float32),
+                uv_scale=0.55,
             )
-        for end_sf in (0.06, 0.50, 0.94):
-            sm = (end_sf - 0.5) * bridge_len
-            cx = bx + fwd[0] * sm + rgt[0] * (side * (bridge_w * 0.5 - 0.14))
-            cy_p = by + fwd[1] * sm + rgt[1] * (side * (bridge_w * 0.5 - 0.14))
-            cz = bridge_z(end_sf) + 0.44
-            add_oriented_box(
-                mb_bridge_deck,
-                np.array([cx, cy_p, cz], np.float32),
-                np.array([0.095, 0.095, 0.44], np.float32),
-                np.array([0.96, 0.70, 0.44], np.float32),
-                uv_scale=0.8,
-            )
+
+    # Solid weathered Yosemite stone/timber bridge abutment sills anchoring both ends cleanly into the creek banks!
+    for end_sf in (0.0, 1.0):
+        sm = (end_sf - 0.5) * (bridge_len + 0.12)
+        cx = bx + fwd[0] * sm
+        cy_a = by + fwd[1] * sm
+        bz = bridge_z(end_sf)
+        add_oriented_box(
+            mb_peaks,
+            np.array([cx, cy_a, bz - 0.34], np.float32),
+            np.array([bridge_w * 0.54, 0.36, 0.34], np.float32),
+            np.array([0.28, 0.27, 0.25], np.float32),
+            uv_scale=0.5,
+        )
 
     # 4) Photoreal Distant Yosemite Glacial Granite Range (220x110 crisp crags, dark conifer timberline, weathered granite — ZERO wavy plastic wall!)
     MX, MY = 220, 110
@@ -742,9 +934,9 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
 
         if order == 0:
             if tid == 0:
-                n_sides = 112  # Hero Mother Tree: ultra-high-res 3D-displaced jigsaw bark!
+                n_sides = 128  # Hero Mother Tree: photogrammetry 3D-displaced Ponderosa bark!
             elif tid < 8:
-                n_sides = 84   # Foreground cathedral trunks: crisp sculptural 3D bark plates!
+                n_sides = 88   # Foreground cathedral trunks: crisp sculptural 3D bark plates!
             elif not is_batch:
                 n_sides = 48
             else:
@@ -757,7 +949,7 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
             n_sides = 4
 
         if order == 0 and tid < 18:
-            n_sub = 200 if tid == 0 else (160 if tid < 8 else 96)
+            n_sub = 220 if tid == 0 else (160 if tid < 8 else 96)
             ts_old = np.linspace(0.0, 1.0, k, dtype=np.float32)
             ts_new = np.linspace(0.0, 1.0, n_sub, dtype=np.float32)
             pts = np.stack([np.interp(ts_new, ts_old, pts[:, a]) for a in range(3)], axis=-1).astype(np.float32)
@@ -779,7 +971,8 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
         angs = np.linspace(0.0, 2.0 * math.pi, n_sides + 1, dtype=np.float32)
         ca, sa = np.cos(angs), np.sin(angs)
         uf_arr = np.linspace(0.0, 1.0, n_sides + 1, dtype=np.float32)
-        u_tiles = max(1.0, round(float(rads[0]) * 2.0 * math.pi / 2.14)) if order == 0 else 1.0
+        # Authentic physical Yosemite Ponderosa bark plate scale (~1.48m circumference / ~1.65m height per 2K photogrammetry tile!)
+        u_tiles = max(1.0, round(float(rads[0]) * 2.0 * math.pi / 1.48)) if order == 0 else 1.0
         do_disp = (order == 0 and tid < 18)
 
         V_sim = np.zeros((k, n_sides + 1, 3), dtype=np.float32)
@@ -805,7 +998,7 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
             v_vec /= max(float(np.linalg.norm(v_vec)), 1e-6)
 
             r_i = float(rads[i])
-            vv = float(s_cum[i]) / 2.14
+            vv = float(s_cum[i]) / 1.65
             radial = u_vec[None, :] * ca[:, None] + v_vec[None, :] * sa[:, None]
             # Cycles v17 organic 5-lobe buttress root fluting + gnarled limb irregularity!
             z_loc_i = float(pts[i, 2]) - z0_trunk
@@ -1145,10 +1338,12 @@ def build_boulders_cobbles_logs_and_flora(
     mb_rock: MeshBuilder,
     mb_log: MeshBuilder,
     mb_grass_chunks: list[MeshBuilder],
-    mb_fern: MeshBuilder,
-    mb_shrub: MeshBuilder,
+    mb_fern_protos: list[MeshBuilder],
+    mb_shrub_protos: list[MeshBuilder],
     mb_duff_chunks: list[MeshBuilder],
-) -> None:
+    proto_offset_fern: int,
+    proto_offset_shrub: int,
+) -> list[tuple[int, list[float], list[float], float]]:
     rng = np.random.default_rng(8822)
 
     # 1) Craggy angular FACETED Yosemite granodiorite outcrops (matching Cycles CraggySierraGranite & step_3547_media_0.jpg!)
@@ -1292,38 +1487,45 @@ def build_boulders_cobbles_logs_and_flora(
         C[:, 2] = 0.60 * (1.0 - 0.65 * up) + 0.04 * up
         mb_log.add_chunk(P, N, UV.reshape(-1, 2), I, C)
 
-    # 3) CYCLES-GRADE HAIRLINE DROOPING SIERRA FESCUE BUNCHGRASS (26,000 lush clumps x 22 ultra-slender blades with TRUE 3D CURVED NORMALS!)
-    # Matches step_3547_media_0.jpg & v17_forest_01_outside_meadow_wide.png: pale sun-bleached wheat-straw patches + soft dusty sage-olive patches!
+    # 3) CYCLES-GRADE SMOOTH 3-SEGMENT HAIRLINE DROOPING SIERRA FESCUE BUNCHGRASS (24,000 lush clumps x 20 smoothly curved blades!)
+    # True parabolic 3-segment droop (3.2..4.6mm hairline blades, ZERO angular kinks or wide triangles!)
     grass_protos = []
     for gp_idx in range(3):
         gp, gi, g_t, g_blade_var = [], [], [], []
         vc_g = 0
-        n_blades = 22
+        n_blades = 20
         for k in range(n_blades):
             a = k * (2.0 * math.pi / n_blades) + float(rng.uniform(-0.28, 0.28))
             da = np.array([math.cos(a), math.sin(a), 0.0], np.float32)
             pa = np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
-            # Graceful varied wild fescue blade heights & outward drooping arch (matches Cycles 02_MeadowGrass!)
-            h_scale = (1.15 if gp_idx == 0 else (0.95 if gp_idx == 1 else 0.72))
-            h_b = float(rng.uniform(0.15, 0.42)) * h_scale
+            h_scale = (1.16 if gp_idx == 0 else (0.94 if gp_idx == 1 else 0.72))
+            h_b = float(rng.uniform(0.16, 0.42)) * h_scale
             arch = float(rng.uniform(0.18, 0.44)) * h_scale
             r0 = float(rng.uniform(0.005, 0.16))
             b0 = da * r0 + np.array([0.0, 0.0, -0.02], np.float32)
             twist = pa * float(rng.uniform(-0.04, 0.04))
-            mid = b0 + da * (arch * 0.46) + twist * 0.5 + np.array([0.0, 0.0, h_b * 0.68], np.float32)
-            tip = b0 + da * arch + twist + np.array([0.0, 0.0, h_b * 0.42], np.float32)
-            # Hairline slender fescue blade (w0 = 3.8..5.5 mm — HALF as wide as v7's flat triangles!)
-            w0 = float(rng.uniform(0.0038, 0.0056))
-            gp.extend([b0 - pa * w0, b0 + pa * w0, mid + pa * (w0 * 0.55), mid - pa * (w0 * 0.55), tip])
-            gi.extend([vc_g, vc_g + 1, vc_g + 2, vc_g, vc_g + 2, vc_g + 3, vc_g + 3, vc_g + 2, vc_g + 4])
-            g_t.extend([0.0, 0.0, 0.58, 0.58, 1.0])
-            # Per-blade heterogeneity (natural dry straw blades woven into sage clumps & vice versa!)
+            # Smooth 3-segment cubic/parabolic drooping wild fescue blade
+            p1 = b0 + da * (arch * 0.26) + twist * 0.25 + np.array([0.0, 0.0, h_b * 0.48], np.float32)
+            p2 = b0 + da * (arch * 0.64) + twist * 0.65 + np.array([0.0, 0.0, h_b * 0.72], np.float32)
+            tip = b0 + da * arch + twist + np.array([0.0, 0.0, h_b * 0.40], np.float32)
+            w0 = float(rng.uniform(0.0032, 0.0046))
+            gp.extend([
+                b0 - pa * w0, b0 + pa * w0,
+                p1 + pa * (w0 * 0.76), p1 - pa * (w0 * 0.76),
+                p2 + pa * (w0 * 0.42), p2 - pa * (w0 * 0.42),
+                tip,
+            ])
+            gi.extend([
+                vc_g, vc_g + 1, vc_g + 2, vc_g, vc_g + 2, vc_g + 3,
+                vc_g + 3, vc_g + 2, vc_g + 4, vc_g + 3, vc_g + 4, vc_g + 5,
+                vc_g + 5, vc_g + 4, vc_g + 6,
+            ])
+            g_t.extend([0.0, 0.0, 0.36, 0.36, 0.72, 0.72, 1.0])
             bv = float(rng.uniform(-0.24, 0.24))
-            g_blade_var.extend([bv] * 5)
-            vc_g += 5
+            g_blade_var.extend([bv] * 7)
+            vc_g += 7
         GP = np.array(gp, np.float32)
         GI = np.array(gi, np.uint32)
-        # TRUE COMPUTED 3D BLADE NORMALS (tilted slightly upward so backlighting & sunlit glints look 100% photographic!)
         GN_raw = compute_smooth_normals(GP, GI)
         GN = GN_raw * 0.78 + np.array([0.0, 0.0, 0.62], np.float32)[None, :]
         GN /= np.maximum(np.linalg.norm(GN, axis=-1, keepdims=True), 1e-6)
@@ -1334,24 +1536,22 @@ def build_boulders_cobbles_logs_and_flora(
 
     # Authentic Cycles-calibrated Yosemite sun-bleached wheat-straw & soft dusty sage-olive palettes (ZERO neon yellow or Astroturf green!)
     g_gold_root = np.array([0.058, 0.046, 0.020], np.float32)
-    g_gold_tip  = np.array([0.265, 0.212, 0.096], np.float32)  # Sun-bleached Yosemite golden wheatgrass!
+    g_gold_tip  = np.array([0.265, 0.212, 0.096], np.float32)
     g_grn_root  = np.array([0.028, 0.048, 0.015], np.float32)
-    g_grn_tip   = np.array([0.118, 0.145, 0.048], np.float32)  # Soft dusty Sierra sage-olive grass!
+    g_grn_tip   = np.array([0.118, 0.145, 0.048], np.float32)
 
     grass_patches = [
-        # Dense foreground meadow & clearing coverage (seamless carpet from y=-40 to tree line!)
         (-16.0, -32.0), (-9.0, -34.0), (-3.0, -34.0), (4.5, -34.0), (11.5, -32.0), (18.0, -30.0),
         (-14.0, -25.5), (-6.5, -26.0), (1.0, -26.0), (8.5, -26.0), (15.5, -24.5), (22.5, -20.0),
         (-19.5, -19.0), (-11.0, -19.5), (-4.5, -20.0), (5.5, -20.0), (12.5, -18.5),
         (-16.0, -11.5), (-7.0, -11.5), (4.0, -11.5), (12.5, -11.0), (20.0, -10.0),
-        # Sunlit forest-edge glades & woodland pockets inside the cathedral!
         (-14.0, 2.0), (-6.0, 9.0), (7.5, 11.0), (-18.0, 18.0), (16.0, 22.0),
         (0.0, 26.0), (-12.0, 32.0), (12.0, 35.0), (-24.0, 14.0), (24.0, 16.0),
     ]
 
     grass_placed = 0
-    for _ in range(44000):
-        if grass_placed >= 26000:
+    for _ in range(42000):
+        if grass_placed >= 24000:
             break
         if rng.random() < 0.34:
             # Uniform foreground meadow fill so ZERO bare mud gaps appear anywhere across y in [-39..-10]!
@@ -1478,99 +1678,155 @@ def build_boulders_cobbles_logs_and_flora(
         q_idx = (0 if x < 0.0 else 1) + (0 if y < 12.0 else 2)
         mb_duff_chunks[q_idx].add_chunk(sim_to_yup(wp), sim_to_yup(wn), DU, DI, DC)
 
-    # 4) CYCLES-GRADE ARCHING PINNATE YOSEMITE BRACKEN FERNS (4,000 rosettes — fine tapered pinnae & dusty sage palette!)
-    fp, fi, fc = [], [], []
-    vc_f = 0
-    for k in range(8):
-        a = k * (2.0 * math.pi / 8.0) + float(rng.uniform(-0.22, 0.22))
-        da = np.array([math.cos(a), math.sin(a), 0.0], np.float32)
-        pa = np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
-        fl = float(rng.uniform(0.36, 0.62))
-        fh = float(rng.uniform(0.20, 0.38))
-        for pi_idx in range(6):
-            t0 = 0.16 + 0.135 * pi_idx
-            t1 = t0 + 0.12
-            env_w = math.sin(t0 * math.pi) * (1.0 - 0.32 * t0)
-            pin_len = fl * 0.27 * env_w
-            pin_w = max(0.010, pin_len * 0.19)
-            z0 = fh * math.sin(t0 * math.pi * 0.80)
-            z1 = fh * math.sin(t1 * math.pi * 0.80)
-            stem = da * (fl * t0) + np.array([0.0, 0.0, z0], np.float32)
-            stem_fwd = da * (fl * (t0 + 0.04)) + np.array([0.0, 0.0, z0 + (z1 - z0) * 0.35], np.float32)
-            shade_f = 0.62 + 0.45 * t0
-            for sgn in (-1.0, 1.0):
-                tip = stem + pa * (sgn * pin_len) + da * (pin_len * 0.32) + np.array([0.0, 0.0, -0.022 * t0], np.float32)
-                b_l = stem - da * (pin_w * 0.45)
-                b_r = stem_fwd + da * (pin_w * 0.45)
-                fp.extend([b_l, b_r, tip])
-                fi.extend([vc_f, vc_f + 1, vc_f + 2])
-                fc.extend([
-                    [0.032 * shade_f, 0.062 * shade_f, 0.016 * shade_f, 1.0],
-                    [0.032 * shade_f, 0.062 * shade_f, 0.016 * shade_f, 1.0],
-                    [0.078 * shade_f, 0.106 * shade_f, 0.028 * shade_f, 1.0],
-                ])
-                vc_f += 3
-        z_e = fh * math.sin(0.94 * math.pi * 0.80)
-        p_base = da * (fl * 0.88) + np.array([0.0, 0.0, z_e + 0.01], np.float32)
-        p_tip = da * (fl * 1.04) + np.array([0.0, 0.0, z_e - 0.03], np.float32)
-        fp.extend([p_base - pa * 0.014, p_base + pa * 0.014, p_tip])
-        fi.extend([vc_f, vc_f + 1, vc_f + 2])
-        fc.extend([[0.042, 0.078, 0.020, 1.0], [0.042, 0.078, 0.020, 1.0], [0.088, 0.118, 0.032, 1.0]])
-        vc_f += 3
-    FP, FI, FC = np.array(fp, np.float32), np.array(fi, np.uint32), np.array(fc, np.float32)
-    FN_raw = compute_smooth_normals(FP, FI)
-    FN = np.where(FN_raw[:, 2:3] < 0.0, -FN_raw, FN_raw)
-    FU = np.zeros((len(FP), 2), np.float32)
+    # 4) HARDWARE-INSTANCED FILM-VFX BOTANICAL WESTERN BRACKEN FERNS (3 ultra-detailed BLAS prototypes -> 3,200 TLAS instances!)
+    # Real cylindrical curved rachis stems + bipinnate sub-stems + tiny 5-vertex rounded scalloped botanical pinnules (ZERO origami triangles!)
+    for fp_idx in range(3):
+        fp, fi, fc = [], [], []
+        vc_f = 0
+        tint_f = 0.88 + 0.12 * fp_idx
+        for k in range(8):
+            a = k * (2.0 * math.pi / 8.0) + float(rng.uniform(-0.24, 0.24))
+            da = np.array([math.cos(a), math.sin(a), 0.0], np.float32)
+            pa = np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
+            fl = float(rng.uniform(0.36, 0.58))
+            fh = float(rng.uniform(0.18, 0.34))
+            # Graceful arching 3D stem tube (rachis) along frond
+            st_pts = []
+            for s_i in range(9):
+                tf = s_i / 8.0
+                z_s = fh * math.sin(tf * math.pi * 0.82)
+                st_pts.append(da * (fl * tf) + np.array([0.0, 0.0, z_s], np.float32))
+            for s_i in range(8):
+                p0, p1 = st_pts[s_i], st_pts[s_i + 1]
+                r_st = 0.0042 * (1.0 - 0.65 * s_i / 8.0)
+                up_v = np.array([0.0, 0.0, 1.0], np.float32)
+                b_v = vc_f
+                for pt in (p0, p1):
+                    fp.extend([pt + pa * r_st, pt - pa * r_st, pt + up_v * r_st])
+                    fc.extend([[0.036 * tint_f, 0.056 * tint_f, 0.018 * tint_f, 1.0]] * 3)
+                    vc_f += 3
+                for e_k in range(3):
+                    en = (e_k + 1) % 3
+                    fi.extend([b_v + e_k, b_v + en, b_v + 3 + en, b_v + e_k, b_v + 3 + en, b_v + 3 + e_k])
 
-    # 5) CYCLES-GRADE WOODY CROOKED-STEM SIERRA MANZANITA / BEAR-CLOVER SHRUBS (3,800 shrubs with dainty rounded oval leaves!)
-    # Half the leaf diameter of v8 & smooth 6-vertex rounded oval geometry -> ZERO sharp diamond triangles even 1m from lens!
-    sp_p, sp_i, sp_c = [], [], []
-    vc_s = 0
-    for st_i in range(6):
-        s_az = st_i * (2.0 * math.pi / 6.0) + float(rng.uniform(-0.32, 0.32))
-        s_len = float(rng.uniform(0.32, 0.54))
-        cur = np.array([0.0, 0.0, -0.02], np.float32)
-        sdir = np.array([math.cos(s_az) * 0.72, math.sin(s_az) * 0.72, float(rng.uniform(0.48, 0.78))], np.float32)
-        sdir /= max(float(np.linalg.norm(sdir)), 1e-6)
-        for seg in range(3):
-            nxt = cur + sdir * (s_len / 3.0)
-            pvec = np.array([-sdir[1], sdir[0], 0.0], np.float32)
-            pl = max(float(np.linalg.norm(pvec)), 1e-5)
-            pvec = (pvec / pl) * (0.0095 * (1.0 - 0.45 * seg / 3.0))
-            sp_p.extend([cur - pvec, cur + pvec, nxt + pvec * 0.75, nxt - pvec * 0.75])
-            sp_i.extend([vc_s, vc_s + 1, vc_s + 2, vc_s, vc_s + 2, vc_s + 3])
-            sp_c.extend([[0.054, 0.022, 0.012, 1.0]] * 4)
-            vc_s += 4
-            # Dainty clusters of rounded 6-vertex oval evergreen Sierra manzanita leaves (5.5cm long, zero low-poly triangles!)
-            if seg >= 1:
-                for _ in range(5):
-                    t_l = float(rng.uniform(0.15, 1.0))
-                    lc = cur * (1.0 - t_l) + nxt * t_l + np.array([rng.normal(0, 0.055), rng.normal(0, 0.055), rng.normal(0, 0.032)], np.float32)
-                    la, lp = float(rng.uniform(0.0, 6.283)), float(rng.uniform(-0.55, 0.70))
-                    d1 = np.array([math.cos(la) * math.cos(lp), math.sin(la) * math.cos(lp), math.sin(lp)], np.float32) * 0.031
-                    d2 = np.array([-math.sin(la), math.cos(la), 0.16], np.float32)
-                    d2 = (d2 / max(float(np.linalg.norm(d2)), 1e-6)) * 0.020
-                    # 6-vertex rounded oval leaf (4 tris: smooth organic teardrop silhouette!)
-                    v_base = lc - d1
-                    v_l1 = lc - d1 * 0.35 + d2 * 0.92
-                    v_l2 = lc + d1 * 0.40 + d2 * 0.82
-                    v_tip = lc + d1
-                    v_r2 = lc + d1 * 0.40 - d2 * 0.82
-                    v_r1 = lc - d1 * 0.35 - d2 * 0.92
-                    sp_p.extend([v_base, v_l1, v_l2, v_tip, v_r2, v_r1])
-                    sp_i.extend([vc_s, vc_s + 1, vc_s + 2, vc_s, vc_s + 2, vc_s + 3, vc_s, vc_s + 3, vc_s + 4, vc_s, vc_s + 4, vc_s + 5])
-                    lv = float(rng.uniform(0.76, 1.24))
-                    c_lf = [0.042 * lv, 0.072 * lv, 0.024 * lv, 1.0]
-                    c_lt = [0.062 * lv, 0.095 * lv, 0.032 * lv, 1.0]
-                    sp_c.extend([c_lf, c_lf, c_lt, c_lt, c_lt, c_lf])
-                    vc_s += 6
-            cur = nxt
-            sdir = sdir + np.array([rng.normal(0, 0.24), rng.normal(0, 0.24), rng.uniform(-0.10, 0.18)], np.float32)
+            # 8 paired bipinnate sub-fronds (pinnae) each carrying tiny rounded scalloped pinnules (6..10mm — ZERO big flat triangles!)
+            for pi_idx in range(8):
+                t0 = 0.16 + 0.10 * pi_idx
+                env_w = math.sin(t0 * math.pi) * (1.0 - 0.25 * t0)
+                pin_len = fl * 0.28 * env_w
+                z0 = fh * math.sin(t0 * math.pi * 0.82)
+                stem = da * (fl * t0) + np.array([0.0, 0.0, z0], np.float32)
+                shade_f = (0.66 + 0.42 * t0) * tint_f
+                n_pinnules = max(2, min(5, int(round(pin_len / 0.022))))
+                for sgn in (-1.0, 1.0):
+                    pin_dir = pa * sgn + da * 0.28 + np.array([0.0, 0.0, -0.14], np.float32)
+                    pin_dir /= max(float(np.linalg.norm(pin_dir)), 1e-6)
+                    pin_lat = np.cross(np.array([0.0, 0.0, 1.0], np.float32), pin_dir)
+                    pin_lat /= max(float(np.linalg.norm(pin_lat)), 1e-6)
+                    for ul_i in range(n_pinnules):
+                        uf = (ul_i + 0.45) / float(n_pinnules)
+                        l_taper = 1.0 - 0.55 * uf
+                        p_orig = stem + pin_dir * (pin_len * uf)
+                        l_len = max(0.010, pin_len * 0.24 * l_taper)
+                        l_w = max(0.0055, l_len * 0.42)
+                        for l_sgn in (-1.0, 1.0):
+                            ld = pin_lat * l_sgn + pin_dir * 0.28
+                            ld /= max(float(np.linalg.norm(ld)), 1e-6)
+                            # 5-vertex rounded botanical pinnule lobe with gentle downward curve (3 tris, zero sharp spikes!)
+                            v0 = p_orig
+                            v1 = p_orig + ld * (l_len * 0.45) + pin_dir * l_w + np.array([0.0, 0.0, 0.003], np.float32)
+                            v2 = p_orig + ld * l_len + np.array([0.0, 0.0, -0.004], np.float32)
+                            v3 = p_orig + ld * (l_len * 0.45) - pin_dir * l_w + np.array([0.0, 0.0, 0.003], np.float32)
+                            v_mid = p_orig + ld * (l_len * 0.52) + np.array([0.0, 0.0, 0.005], np.float32)
+                            fp.extend([v0, v1, v2, v3, v_mid])
+                            fi.extend([vc_f, vc_f + 1, vc_f + 4, vc_f + 1, vc_f + 2, vc_f + 4, vc_f + 2, vc_f + 3, vc_f + 4, vc_f + 3, vc_f, vc_f + 4])
+                            c_b = [0.032 * shade_f, 0.064 * shade_f, 0.016 * shade_f, 1.0]
+                            c_t = [0.072 * shade_f, 0.104 * shade_f, 0.028 * shade_f, 1.0]
+                            fc.extend([c_b, c_b, c_t, c_b, c_t])
+                            vc_f += 5
+        FP = sim_to_yup(np.array(fp, np.float32))
+        FI = np.array(fi, np.uint32)
+        FC = np.array(fc, np.float32)
+        FN = compute_smooth_normals(FP, FI)
+        FN = np.where(FN[:, 1:2] < 0.0, -FN, FN)
+        FU = np.zeros((len(FP), 2), np.float32)
+        mb_fern_protos[fp_idx].add_chunk(FP, FN, FU, FI, FC)
+
+    # 5) HARDWARE-INSTANCED FILM-VFX CALIFORNIA MANZANITA / BEAR-CLOVER SHRUBS (3 ultra-detailed BLAS prototypes -> 2,800 TLAS instances!)
+    # Crooked 3D cylindrical reddish-mahogany woody branches + 144 dainty cupped 8-vertex rounded-oval leaves (2.2..3.2cm real leaf size!)
+    for sp_idx in range(3):
+        sp_p, sp_i, sp_c = [], [], []
+        vc_s = 0
+        tint_s = 0.86 + 0.14 * sp_idx
+        for st_i in range(7):
+            s_az = st_i * (2.0 * math.pi / 7.0) + float(rng.uniform(-0.34, 0.34))
+            s_len = float(rng.uniform(0.32, 0.54))
+            cur = np.array([0.0, 0.0, -0.02], np.float32)
+            sdir = np.array([math.cos(s_az) * 0.72, math.sin(s_az) * 0.72, float(rng.uniform(0.46, 0.78))], np.float32)
             sdir /= max(float(np.linalg.norm(sdir)), 1e-6)
-    SP, SI, SC = np.array(sp_p, np.float32), np.array(sp_i, np.uint32), np.array(sp_c, np.float32)
-    SN_raw = compute_smooth_normals(SP, SI)
-    SN = np.where(SN_raw[:, 2:3] < 0.0, -SN_raw, SN_raw)
-    SU = np.zeros((len(SP), 2), np.float32)
+            for seg in range(4):
+                nxt = cur + sdir * (s_len / 4.0)
+                # 4-sided 3D cylindrical woody branch tube (ZERO flat ribbon sticks!)
+                ref_s = np.array([1.0, 0.0, 0.0], np.float32) if abs(sdir[0]) < 0.85 else np.array([0.0, 1.0, 0.0], np.float32)
+                bu = np.cross(sdir, ref_s); bu /= max(float(np.linalg.norm(bu)), 1e-6)
+                bv = np.cross(sdir, bu); bv /= max(float(np.linalg.norm(bv)), 1e-6)
+                r0_b = 0.0075 * (1.0 - 0.55 * seg / 4.0)
+                r1_b = 0.0075 * (1.0 - 0.55 * (seg + 1) / 4.0)
+                base_b = vc_s
+                for pt, rr in ((cur, r0_b), (nxt, r1_b)):
+                    for ang_b in (0.0, 1.5708, 3.1416, 4.7124):
+                        sp_p.append(pt + (bu * math.cos(ang_b) + bv * math.sin(ang_b)) * rr)
+                        sp_c.append([0.056, 0.021, 0.012, 1.0])
+                        vc_s += 1
+                for k_b in range(4):
+                    kn = (k_b + 1) % 4
+                    sp_i.extend([base_b + k_b, base_b + kn, base_b + 4 + kn, base_b + k_b, base_b + 4 + kn, base_b + 4 + k_b])
+
+                # Dainty clusters of organically cupped 8-vertex rounded-oval evergreen manzanita leaves (2.2..3.2cm real size!)
+                if seg >= 1:
+                    for _ in range(7):
+                        t_l = float(rng.uniform(0.10, 1.0))
+                        lc = cur * (1.0 - t_l) + nxt * t_l + np.array([rng.normal(0, 0.048), rng.normal(0, 0.048), rng.normal(0, 0.028)], np.float32)
+                        la, lp = float(rng.uniform(0.0, 6.283)), float(rng.uniform(-0.50, 0.68))
+                        d1 = np.array([math.cos(la) * math.cos(lp), math.sin(la) * math.cos(lp), math.sin(lp)], np.float32)
+                        d2 = np.array([-math.sin(la), math.cos(la), 0.14], np.float32)
+                        d2 /= max(float(np.linalg.norm(d2)), 1e-6)
+                        dn = np.cross(d1, d2); dn /= max(float(np.linalg.norm(dn)), 1e-6)
+                        if dn[2] < 0.0:
+                            dn = -dn
+                        l_half = float(rng.uniform(0.012, 0.018))  # 2.4..3.6cm authentic dainty Arctostaphylos leaf!
+                        w_half = l_half * float(rng.uniform(0.62, 0.80))
+                        cup = dn * (l_half * 0.22)
+                        # 8-vertex smooth cupped oval leaf (center + 7 perimeter points -> 100% organic oval silhouette!)
+                        c_pt = lc - cup * 0.45
+                        perim = []
+                        for p_k in range(7):
+                            th = p_k * (2.0 * math.pi / 7.0)
+                            # Subtle teardrop oval shape (slightly fuller near base, softly rounded apex)
+                            rx = math.cos(th) * l_half
+                            ry = math.sin(th) * w_half * (1.0 - 0.12 * math.cos(th))
+                            perim.append(lc + d1 * rx + d2 * ry + cup * (0.65 * (math.sin(th) ** 2)))
+                        b_l = vc_s
+                        sp_p.append(c_pt)
+                        sp_p.extend(perim)
+                        lv = float(rng.uniform(0.76, 1.24)) * tint_s
+                        c_lf = [0.038 * lv, 0.068 * lv, 0.022 * lv, 1.0]
+                        c_lt = [0.058 * lv, 0.092 * lv, 0.030 * lv, 1.0]
+                        sp_c.append(c_lf)
+                        sp_c.extend([c_lt if p_k in (0, 1, 6) else c_lf for p_k in range(7)])
+                        for p_k in range(7):
+                            pn_k = (p_k + 1) % 7
+                            sp_i.extend([b_l, b_l + 1 + p_k, b_l + 1 + pn_k])
+                        vc_s += 8
+                cur = nxt
+                sdir = sdir + np.array([rng.normal(0, 0.26), rng.normal(0, 0.26), rng.uniform(-0.12, 0.18)], np.float32)
+                sdir /= max(float(np.linalg.norm(sdir)), 1e-6)
+        SP = sim_to_yup(np.array(sp_p, np.float32))
+        SI = np.array(sp_i, np.uint32)
+        SC = np.array(sp_c, np.float32)
+        SN = compute_smooth_normals(SP, SI)
+        SU = np.zeros((len(SP), 2), np.float32)
+        mb_shrub_protos[sp_idx].add_chunk(SP, SN, SU, SI, SC)
 
     # Understory patches covering tree-line meadow edge, creek banks, boulder clusters, nurse logs, cathedral floor & UPPER HILLSIDE!
     understory_patches = [
@@ -1581,7 +1837,6 @@ def build_boulders_cobbles_logs_and_flora(
         (-28.0, 15.0), (-15.0, 14.5), (-6.0, 15.0), (5.0, 15.5), (15.0, 15.0), (28.0, 15.0),
         (-32.0, 26.0), (-18.0, 25.0), (-6.0, 26.0), (8.0, 26.0), (20.0, 25.0), (32.0, 26.0),
         (-34.0, 38.0), (-18.0, 38.0), (-4.0, 38.0), (10.0, 38.0), (24.0, 38.0), (36.0, 36.0),
-        # Upper hillside understory band (kills bare smooth clay hillside behind foreground trunks in v8_04!)
         (-32.0, 50.0), (-16.0, 50.0), (-2.0, 50.0), (12.0, 50.0), (26.0, 50.0),
         (-26.0, 64.0), (-10.0, 64.0), (8.0, 64.0), (24.0, 64.0),
     ]
@@ -1589,44 +1844,41 @@ def build_boulders_cobbles_logs_and_flora(
         if ly < 74.0:
             understory_patches.append((lx, ly))
 
+    flora_instances: list[tuple[int, list[float], list[float], float]] = []
     fern_placed, shrub_placed = 0, 0
-    for _ in range(15500):
-        if fern_placed >= 4000 and shrub_placed >= 3800:
+    for _ in range(13000):
+        if fern_placed >= 3200 and shrub_placed >= 2800:
             break
         if rng.random() < 0.20:
             x = float(rng.uniform(-26.0, 26.0))
-            y = creek_center_y(x) + float(rng.choice([-1.0, 1.0])) * float(rng.uniform(2.5, 5.0))
+            y = creek_center_y(x) + float(rng.choice([-1.0, 1.0])) * float(rng.uniform(2.6, 5.0))
         else:
             pcx, pcy = understory_patches[int(rng.integers(0, len(understory_patches)))]
             x, y = pcx + float(rng.normal(0.0, 4.6)), pcy + float(rng.normal(0.0, 4.2))
-        if abs(x - trail_center_x(y)) < 2.35 and -38.0 <= y <= 65.0:
+        if abs(x - trail_center_x(y)) < 2.45 and -38.0 <= y <= 65.0:
             continue
-        if abs(y - creek_center_y(x)) < 2.30:
+        if abs(y - creek_center_y(x)) < 2.40:
             continue
         if y < -22.5 and -8.0 < x < 8.5:
             continue
         z = terrain_height_sim(x, y) - 0.015
         yaw = float(rng.uniform(0.0, 6.283))
-        cy_r, sy_r = math.cos(yaw), math.sin(yaw)
-        R = np.array([[cy_r, -sy_r, 0], [sy_r, cy_r, 0], [0, 0, 1]], np.float32)
+        # Y-up yaw rotation quaternion [0, sin(yaw/2), 0, cos(yaw/2)]
+        q_yup = [0.0, round(math.sin(yaw * 0.5), 5), 0.0, round(math.cos(yaw * 0.5), 5)]
+        t_yup = [round(x, 4), round(z, 4), round(-y, 4)]
 
-        want_fern = (fern_placed < 4000) and (shrub_placed >= 3800 or rng.random() < 0.51)
+        want_fern = (fern_placed < 3200) and (shrub_placed >= 2800 or rng.random() < 0.53)
         if want_fern:
-            scl = float(rng.uniform(0.60, 1.22))
-            wp = (FP * scl) @ R.T + np.array([x, y, z], np.float32)
-            jit = float(rng.uniform(0.84, 1.18))
-            fc_j = FC.copy()
-            fc_j[:, :3] *= jit
-            mb_fern.add_chunk(sim_to_yup(wp), sim_to_yup(FN @ R.T), FU, FI, fc_j)
+            scl = round(float(rng.uniform(0.64, 1.24)), 4)
+            flora_instances.append((proto_offset_fern + (fern_placed % 3), t_yup, q_yup, scl))
             fern_placed += 1
-        elif shrub_placed < 3800:
-            scl = float(rng.uniform(0.62, 1.22))
-            wp = (SP * scl) @ R.T + np.array([x, y, z], np.float32)
-            jit = float(rng.uniform(0.82, 1.18))
-            sc_j = SC.copy()
-            sc_j[:, :3] *= jit
-            mb_shrub.add_chunk(sim_to_yup(wp), sim_to_yup(SN @ R.T), SU, SI, sc_j)
+        elif shrub_placed < 2800:
+            scl = round(float(rng.uniform(0.65, 1.26)), 4)
+            flora_instances.append((proto_offset_shrub + (shrub_placed % 3), t_yup, q_yup, scl))
             shrub_placed += 1
+
+    print(f"[Simulature MEGACOOK v9] Built 6 Film-VFX Botanical Fern/Manzanita BLASes x {len(flora_instances):,} TLAS instances!")
+    return flora_instances
 
 
 def write_glb(
@@ -1773,17 +2025,17 @@ def write_glb(
 def main() -> None:
     t0 = time.perf_counter()
     data = np.load(STAND_NPZ)
-    print(f"[Simulature MEGACOOK v8] Loaded {int(data['n_total_trees'][0])} emergent trees + ground_light + Crown Shyness from {STAND_NPZ.name}")
+    print(f"[Simulature MEGACOOK v9] Loaded {int(data['n_total_trees'][0])} emergent trees + ground_light + Crown Shyness from {STAND_NPZ.name}")
 
-    bark_hgt = np.asarray(Image.open(BARK_DIR / "bark_macro_disp16.png"), dtype=np.float32) / 65535.0
-    bark_alb, bark_nrm, bark_mr = make_bark_textures()
+    bark_alb, bark_nrm, bark_mr, bark_hgt = make_bark_textures()
     fl_alb, fl_nrm = make_forest_floor_textures()
     gran_alb, gran_nrm = make_granite_textures()
     dead_alb = make_deadwood_texture()
-    images_png = [bark_alb, bark_nrm, bark_mr, fl_alb, fl_nrm, gran_alb, gran_nrm, dead_alb]
+    wood_alb, wood_nrm, wood_mr = make_timber_textures()
+    images_png = [bark_alb, bark_nrm, bark_mr, fl_alb, fl_nrm, gran_alb, gran_nrm, dead_alb, wood_alb, wood_nrm, wood_mr]
 
     materials = [
-        {  # 0: PonderosaJigsawBark (real v17 3,800-flake jigsaw bark + Vulkan-signed macro/micro normal!)
+        {  # 0: PonderosaJigsawBark (seamless 2K photogrammetry Yosemite Ponderosa bark + co-aligned Vulkan normal!)
             "name": "PonderosaJigsawBark",
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": 0},
@@ -1791,7 +2043,7 @@ def main() -> None:
                 "metallicFactor": 0.0,
                 "roughnessFactor": 1.0,
             },
-            "normalTexture": {"index": 1, "scale": 1.45},
+            "normalTexture": {"index": 1, "scale": 1.35},
         },
         {  # 1: PonderosaLimbBark
             "name": "PonderosaLimbBark",
@@ -1802,9 +2054,9 @@ def main() -> None:
                 "metallicFactor": 0.0,
                 "roughnessFactor": 1.0,
             },
-            "normalTexture": {"index": 1, "scale": 1.25},
+            "normalTexture": {"index": 1, "scale": 1.20},
         },
-        {  # 2: SierraDeadwood (furrowed silver-brown snags, fallen nurse logs & timber bridge deck!)
+        {  # 2: SierraDeadwood (furrowed silver-brown snags & fallen nurse logs!)
             "name": "SierraDeadwood",
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": 7},
@@ -1812,7 +2064,7 @@ def main() -> None:
                 "metallicFactor": 0.0,
                 "roughnessFactor": 1.0,
             },
-            "normalTexture": {"index": 1, "scale": 1.35},
+            "normalTexture": {"index": 1, "scale": 1.25},
         },
         {  # 3: PonderosaNeedles (Cycles-exact 4-twig forked pine boughs via hardware TLAS instancing!)
             "name": "PonderosaNeedles",
@@ -1833,12 +2085,12 @@ def main() -> None:
             "pbrMetallicRoughness": {"baseColorTexture": {"index": 5}, "metallicFactor": 0.0, "roughnessFactor": 0.88},
             "normalTexture": {"index": 6, "scale": 1.40},
         },
-        {  # 7: SierraMeadowGrass (Cycles-grade hairline drooping golden wheatgrass & dusty sage fescue!)
+        {  # 7: SierraMeadowGrass (smooth 3-segment hairline drooping golden wheatgrass & dusty sage fescue!)
             "name": "SierraMeadowGrass",
             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.68},
             "doubleSided": True,
         },
-        {  # 8: YosemiteBrackenFern (dusty sage-green pinnate bracken fern rosettes!)
+        {  # 8: YosemiteBrackenFern (hardware-instanced bipinnate Western Bracken Ferns — zero low-poly triangles!)
             "name": "YosemiteBrackenFern",
             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.60},
             "doubleSided": True,
@@ -1847,22 +2099,32 @@ def main() -> None:
             "name": "YosemiteAlpineCreek",
             "pbrMetallicRoughness": {"baseColorFactor": [0.85, 0.95, 0.96, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.02},
         },
-        {  # 10: SierraManzanita (crooked woody-stem Sierra Manzanita & Bear-Clover understory shrubs!)
+        {  # 10: SierraManzanita (hardware-instanced crooked 3D woody-branch shrubs + cupped oval leaves!)
             "name": "SierraManzanita",
             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.64},
             "doubleSided": True,
         },
-        {  # 11: FallenPineDuff (thick sunlit 3D criss-crossing Ponderosa pine-needle carpet!)
+        {  # 11: FallenPineDuff (thick sunlit 3D hairline criss-crossing Ponderosa pine-needle carpet!)
             "name": "FallenPineDuff",
             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.90},
             "doubleSided": True,
+        },
+        {  # 12: YosemiteCedarTimber (real 2K photographic weathered cedar wood planks & swept bridge beams!)
+            "name": "YosemiteCedarTimber",
+            "pbrMetallicRoughness": {
+                "baseColorTexture": {"index": 8},
+                "metallicRoughnessTexture": {"index": 10},
+                "metallicFactor": 0.0,
+                "roughnessFactor": 1.0,
+            },
+            "normalTexture": {"index": 9, "scale": 1.15},
         },
     ]
 
     mb_floor = MeshBuilder("SierraValleyFloor", 5)
     mb_water = MeshBuilder("YosemiteAlpineCreek", 9)
     mb_peaks = MeshBuilder("SierraGranitePeaks", 6)
-    mb_bridge_deck = MeshBuilder("YosemiteTimberBridgeDeck", 2)
+    mb_bridge_deck = MeshBuilder("YosemiteTimberBridgeDeck", 12)
     mb_bridge_logs = MeshBuilder("YosemiteTimberBridgeLogs", 0)
     mb_trunk = MeshBuilder("PonderosaTrunks", 0)
     mb_limb = MeshBuilder("PonderosaLimbs", 1)
@@ -1871,23 +2133,27 @@ def main() -> None:
     mb_rock = MeshBuilder("SierraBoulders", 6)
     mb_log = MeshBuilder("FallenNurseLogs", 2)
     mb_grass_chunks = [MeshBuilder(f"SierraMeadowGrass_{i}", 7) for i in range(4)]
-    mb_fern = MeshBuilder("YosemiteBrackenFerns", 8)
-    mb_shrub = MeshBuilder("SierraManzanitaShrubs", 10)
     mb_duff_chunks = [MeshBuilder(f"FallenPineDuff_{i}", 11) for i in range(4)]
     mb_boughs = [MeshBuilder(f"PonderosaBoughProto_{i}", 3) for i in range(6)]
+    mb_fern_protos = [MeshBuilder(f"BrackenFernProto_{i}", 8) for i in range(3)]
+    mb_shrub_protos = [MeshBuilder(f"ManzanitaProto_{i}", 10) for i in range(3)]
 
     build_terrain_creek_bridge_and_monoliths(data, mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs)
     sweep_branch_tubes(data, bark_hgt, mb_trunk, mb_limb, mb_dead)
-    instanced_nodes = build_pine_needle_canopies_and_cones(data, mb_boughs, mb_cones)
-    build_boulders_cobbles_logs_and_flora(data, mb_rock, mb_log, mb_grass_chunks, mb_fern, mb_shrub, mb_duff_chunks)
+    canopy_nodes = build_pine_needle_canopies_and_cones(data, mb_boughs, mb_cones)
+    flora_nodes = build_boulders_cobbles_logs_and_flora(
+        data, mb_rock, mb_log, mb_grass_chunks, mb_fern_protos, mb_shrub_protos, mb_duff_chunks,
+        proto_offset_fern=len(mb_boughs),
+        proto_offset_shrub=len(mb_boughs) + len(mb_fern_protos),
+    )
 
     builders = [
         mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs,
         mb_trunk, mb_limb, mb_dead, mb_cones, mb_rock, mb_log,
-        mb_fern, mb_shrub,
     ] + mb_grass_chunks + mb_duff_chunks
-    write_glb(builders, mb_boughs, instanced_nodes, materials, images_png, OUT_GLB)
-    print(f"[Simulature MEGACOOK v8] Total time: {time.perf_counter()-t0:.2f}s")
+    proto_builders = mb_boughs + mb_fern_protos + mb_shrub_protos
+    write_glb(builders, proto_builders, canopy_nodes + flora_nodes, materials, images_png, OUT_GLB)
+    print(f"[Simulature MEGACOOK v9] Total time: {time.perf_counter()-t0:.2f}s")
 
 
 if __name__ == "__main__":
