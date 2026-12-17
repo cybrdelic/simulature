@@ -1,0 +1,64 @@
+"""Assemble crisp 3x3 CinemaScope 9-Angle Ecological Forest Portfolio Sheet (Python 3.12 + PIL)."""
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\simulature")
+OUT_DIR = ROOT / "out" / "simulature_v10_micro" / "forest_gallery_v16"
+QA_DIR = Path(r"C:\Users\alexf\.gemini\antigravity\brain\3995dd2c-3925-4cb1-9b93-0be63586c48a\qa_proofs")
+
+SHOTS = [
+    ("forest_01_outside_meadow_wide", "01  OUTSIDE WIDE  |  Yosemite Meadow Clearing & 253-Tree Emergent Stand"),
+    ("forest_02_mid_east_mother_tree", "02  MID-DISTANCE EAST  |  Sunlit 28m Mother Tree & Multi-Age Clearing Edge"),
+    ("forest_03_mid_west_backlit_glade", "03  MID-DISTANCE WEST  |  Cross-Lit Canopy Tiers, Boulders & Ferns"),
+    ("forest_04_inside_cathedral_floor", "04  INSIDE FOREST (FLOOR)  |  Patchy Ferns, Sun-Dappled Trunks & CMN Saplings"),
+    ("forest_05_inside_deep_grove", "05  DEEP INSIDE GROVE  |  Interior Cathedral Corridor & Shaded Understory"),
+    ("forest_06_inside_looking_up", "06  INSIDE LOOKING UP  |  Self-Pruned Limbs & Competitive Canopy Sky Gaps"),
+    ("forest_07_close_trunk_roots", "07  CLOSE DISTANCE (TRUNK)  |  Furrowed Ponderosa Bark, Root Flare & Duff"),
+    ("forest_08_close_cones_macro", "08  CLOSE MACRO (CANOPY)  |  88-Scale Woody Pine Cones, Scaly Twigs & Needles"),
+    ("forest_09_elevated_canopy_overlook", "09  ELEVATED OVERVIEW  |  Undulating Multi-Age Canopy Sea & Light Gaps"),
+]
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    for p in (
+        r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
+    ):
+        if Path(p).is_file():
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def main() -> None:
+    tw, th = 960, 408
+    pad, gap, hdr = 28, 18, 94
+    W = 2 * pad + 3 * tw + 2 * gap
+    H = hdr + 3 * (th + 34) + 2 * gap + pad
+    canvas = Image.new("RGB", (W, H), (14, 15, 18))
+    dr = ImageDraw.Draw(canvas)
+
+    dr.rectangle([0, 0, W, hdr - 6], fill=(20, 22, 27))
+    dr.text((pad, 14), "SIMULATURE v16 — 180-YEAR ECOLOGICAL YOSEMITE FOREST (9-ANGLE PORTFOLIO)", fill=(242, 244, 248), font=load_font(34, True))
+    dr.text((pad, 56), "253 emergent trees  |  722 mycorrhizal CMN links  |  Beer-Lambert light + Soil N/P PDE  |  88-scale woody cones  |  Cycles OptiX", fill=(172, 184, 202), font=load_font(18, False))
+
+    f_c = load_font(16, True)
+    for idx, (slug, label) in enumerate(SHOTS):
+        r, c = idx // 3, idx % 3
+        x0 = pad + c * (tw + gap)
+        y0 = hdr + r * (th + 34 + gap)
+        dr.rounded_rectangle([x0 - 2, y0 - 2, x0 + tw + 2, y0 + th + 30], radius=6, fill=(22, 24, 30), outline=(52, 58, 70), width=1)
+        im = Image.open(OUT_DIR / f"{slug}.png").convert("RGB").resize((tw, th), Image.Resampling.LANCZOS)
+        canvas.paste(im, (x0, y0))
+        dr.text((x0 + 10, y0 + th + 6), label, fill=(224, 232, 244), font=f_c)
+
+    out_sheet = ROOT / "out" / "simulature_v10_micro" / "SIMULATURE_V16_FOREST_9ANGLES_PORTFOLIO.png"
+    canvas.save(out_sheet, compress_level=3)
+    shutil.copy2(out_sheet, QA_DIR / "v16_forest_9angles_portfolio.png")
+    print(f"Saved: {out_sheet}")
+
+
+if __name__ == "__main__":
+    main()

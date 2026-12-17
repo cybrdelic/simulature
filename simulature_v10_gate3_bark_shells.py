@@ -174,35 +174,29 @@ def propagate_orthotropic_bark_cracks(H: int, W: int, device: torch.device, seed
         p_dn = trace_crack(cx, sy, -math.pi * 0.5 + rng.uniform(-0.16, 0.16), 860, mask0, 1, 1.45, -math.pi * 0.5, 0.40, 20, 4.0, 2)
         primary_pts.extend(p_up[16::24]); primary_pts.extend(p_dn[16::24])
 
-    # 22 anastomosing Y-canyon forks (broad interlocking ponderosa jigsaw plates!)
+    # 22 steep anastomosing vertical Y-canyon forks (broad interlocking ponderosa jigsaw plates — ZERO horizontal cross-slashes!)
     for _ in range(22):
         bx, by = primary_pts[int(rng.integers(0, len(primary_pts)))]
         side, vdir = float(rng.choice([-1.0, 1.0])), float(rng.choice([-1.0, 1.0]))
-        ang_b = math.atan2(vdir * rng.uniform(1.3, 2.2), side * rng.uniform(0.40, 0.78))
-        trace_crack(bx + math.cos(ang_b) * 20.0, by + math.sin(ang_b) * 20.0, ang_b, 240, mask0, 1, 1.40, ang_b, 0.40, 6, 4.0, 2)
+        ang_b = math.atan2(vdir * rng.uniform(1.85, 2.85), side * rng.uniform(0.32, 0.56))
+        trace_crack(bx + math.cos(ang_b) * 20.0, by + math.sin(ang_b) * 20.0, ang_b, 230, mask0, 1, 1.35, ang_b, 0.30, 6, 4.0, 2)
 
-    # 38 curved oblique plate-splitting fissures (Gen 1)
-    for _ in range(38):
-        bx, by = primary_pts[int(rng.integers(0, len(primary_pts)))]
-        side = float(rng.choice([-1.0, 1.0]))
-        ang_s = math.atan2(rng.uniform(-0.55, 0.55), side * rng.uniform(0.85, 1.30))
-        trace_crack(bx + math.cos(ang_s) * 18.0, by + math.sin(ang_s) * 18.0, ang_s, 115, mask1, 2, 1.45, ang_s, 0.46, 5, 3.5, 1)
-
-    for _ in range(18):
+    # 30 steep longitudinal secondary ridge-splitting fissures (Gen 1 — strictly vertical grain-aligned, ZERO horizontal box-cutter lines!)
+    for _ in range(30):
         sx, sy = rng.uniform(0, W), rng.uniform(0, H)
         if occ[int(sy) % H, int(sx) % W] > 0:
             continue
-        ang_s = math.pi * 0.5 + rng.uniform(-0.24, 0.24)
-        trace_crack(sx, sy, ang_s, 105, mask1, 2, 1.35, ang_s, 0.38, 6, 3.5, 1)
-        trace_crack(sx, sy, ang_s + math.pi, 105, mask1, 2, 1.35, ang_s + math.pi, 0.38, 6, 3.5, 1)
+        ang_s = math.pi * 0.5 + rng.uniform(-0.18, 0.18)
+        trace_crack(sx, sy, ang_s, 115, mask1, 2, 1.30, ang_s, 0.28, 6, 3.5, 1)
+        trace_crack(sx, sy, ang_s + math.pi, 115, mask1, 2, 1.30, ang_s + math.pi, 0.28, 6, 3.5, 1)
 
-    # 64 fine transverse/oblique dry-plate stress checks (Gen 2)
-    for _ in range(64):
+    # 44 fine longitudinal dry-plate grain checks (Gen 2 — strictly grain-aligned vertical checks, ZERO cross-slashes!)
+    for _ in range(44):
         sx, sy = rng.uniform(0, W), rng.uniform(0, H)
         if occ[int(sy) % H, int(sx) % W] > 0:
             continue
-        ang_c = math.pi * 0.5 + rng.uniform(-0.42, 0.42)
-        trace_crack(sx, sy, ang_c, 55, mask2, 3, 1.25, ang_c, 0.44, 5, 3.0, 1)
+        ang_c = math.pi * 0.5 + rng.uniform(-0.20, 0.20)
+        trace_crack(sx, sy, ang_c, 52, mask2, 3, 1.15, ang_c, 0.26, 5, 3.0, 1)
 
     d0 = jump_flood_periodic_edt(torch.from_numpy(mask0).to(device))
     d1 = jump_flood_periodic_edt(torch.from_numpy(mask1).to(device))

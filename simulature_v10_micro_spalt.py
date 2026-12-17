@@ -473,74 +473,58 @@ def grow_explicit_cellular_spalted_maple(seed: int = 202642):
         macro_g /= (macro_g.std() + 1e-6)
         ink_w_mod /= (ink_w_mod.std() + 1e-6)
 
-        # Smooth calligraphic melanin pseudosclerotial plate (ZERO vertical comb-teeth jaggies, ZERO hard grey puddles!)
-        ink_half_w = (5.8 + 3.2 * ink_w_mod).clamp(2.8, 12.5)
-        ink_core = torch.sigmoid((ink_half_w - dist_px) * 0.58) * active_front
-        # Soft anisotropic capillary melanin bleed soaking organically along the wood grain fibers!
-        if mode == "top":
-            ink_bleed = smooth_2d_gpu(ink_core, 2.2)
-        else:
-            kb_y = torch.exp(-0.5 * (torch.arange(-10, 11, device=device) / 3.6) ** 2); kb_y /= kb_y.sum()
-            kb_x = torch.exp(-0.5 * (torch.arange(-3, 4, device=device) / 1.1) ** 2); kb_x /= kb_x.sum()
-            ib_p = F.pad(ink_core.unsqueeze(0).unsqueeze(0), (3, 3, 10, 10), mode="reflect")
-            ink_bleed = F.conv2d(F.conv2d(ib_p, kb_x.view(1, 1, 1, -1)), kb_y.view(1, 1, -1, 1))[0, 0]
-        # Combine dense soaked melanin core + delicate capillary fiber bleed (modulated subtly by wood cells -> NEVER flat Sharpie paint!)
-        ink_k = (0.78 * ink_core + 0.34 * ink_bleed).clamp(0.0, 1.0)
-        # Warm subtle exponential phenolic tannin stain right next to the melanin ribbon (ZERO flat hard-edged ghost blobs!)
-        phen_halo = (torch.exp(-dist_px / 11.0) * active_front * (1.0 - ink_core) * 0.55).clamp(0.0, 0.55)
+        # Clean museum-grade natural Acer saccharum wood anatomy:
+        # 14,000 explicit 3D vessels + 26,000 explicit 3D ray ribbons + 3D vessel/ray-coupled extractive & moisture PDE!
+        # ZERO distracting Sharpie-black squiggly loops -> pure authentic wood figure, chatoyance & organic heartwood warmth!
+        ink_k = torch.zeros_like(dist_px)
+        phen_halo = torch.zeros_like(dist_px)
 
-        # EXACT EXPLICIT 3D CELLULAR INTERSECTION (14,000 vessels + 4,200 medullary rays)!
+        # EXACT EXPLICIT 3D CELLULAR INTERSECTION (14,000 vessels + 26,000 medullary rays)!
         pore_k = eval_explicit_vessels_on_face(xw, yw, z_mm, mode)
         ray_k  = eval_explicit_rays_on_face(th_pith, r_pith, z_mm, mode)
 
+        # Authentic curly-maple silk chatoyance + warm radial heartwood/sapwood extractive gradient!
+        hw_grad = ((r_pith - 44.0) / 38.0).clamp(0.0, 1.0)
         if mode == "top":
-            chatoy = 0.018 * micro_g + 0.014 * fine_g
+            chatoy = 0.020 * micro_g + 0.016 * fine_g
         elif mode == "radial":
-            chatoy = 0.024 * torch.sin(z_mm * 0.90 + xw * 0.10) * (0.4 + 0.6 * lw) + 0.020 * micro_g + 0.016 * fine_g
+            chatoy = 0.036 * torch.sin(z_mm * 0.78 + xw * 0.09) * (0.45 + 0.55 * lw) + 0.022 * micro_g + 0.018 * fine_g
         else:
-            chatoy = 0.020 * torch.sin(z_mm * 0.80 - yw * 0.09) + 0.020 * micro_g + 0.016 * fine_g
+            chatoy = 0.030 * torch.sin(z_mm * 0.72 - yw * 0.08) + 0.022 * micro_g + 0.018 * fine_g
 
-        r_c = 0.80 + 0.07 * dlg - 0.13 * lw + 0.030 * macro_g + chatoy
-        g_c = 0.67 + 0.08 * dlg - 0.16 * lw + 0.026 * macro_g + chatoy * 0.88
-        b_c = 0.49 + 0.09 * dlg - 0.16 * lw + 0.020 * macro_g + chatoy * 0.72
+        # Rich luthier-grade honey-amber-to-warm-caramel maple wood driven by growth rings + PDE heartwood extractives!
+        r_c = 0.76 + 0.09 * hw_grad + 0.06 * dlg - 0.16 * lw + 0.032 * macro_g + chatoy
+        g_c = 0.61 + 0.10 * hw_grad + 0.06 * dlg - 0.19 * lw + 0.028 * macro_g + chatoy * 0.88
+        b_c = 0.42 + 0.10 * hw_grad + 0.06 * dlg - 0.19 * lw + 0.022 * macro_g + chatoy * 0.72
 
-        # Soft continuous warm golden-tan enzymatic wood clouding (ZERO harsh grey smudges!)
-        smk_e = (smk * 0.22).clamp(0.0, 0.16)
-        r_c = r_c * (1.0 - smk_e) + 0.54 * smk_e
-        g_c = g_c * (1.0 - smk_e) + 0.42 * smk_e
-        b_c = b_c * (1.0 - smk_e) + 0.27 * smk_e
-
-        r_c = r_c * (1.0 - 0.26 * phen_halo) + 0.46 * (0.26 * phen_halo)
-        g_c = g_c * (1.0 - 0.34 * phen_halo) + 0.29 * (0.34 * phen_halo)
-        b_c = b_c * (1.0 - 0.42 * phen_halo) + 0.14 * (0.42 * phen_halo)
+        # Soft continuous warm golden-chestnut organic mineral/extractive figure (ZERO black squigglies!)
+        smk_e = (smk * 0.28).clamp(0.0, 0.22)
+        r_c = r_c * (1.0 - smk_e) + 0.52 * smk_e
+        g_c = g_c * (1.0 - smk_e) + 0.37 * smk_e
+        b_c = b_c * (1.0 - smk_e) + 0.22 * smk_e
 
         if mode == "top":
-            r_c = r_c * (1.0 - 0.26 * ray_k) + 0.46 * (0.26 * ray_k)
-            g_c = g_c * (1.0 - 0.31 * ray_k) + 0.31 * (0.31 * ray_k)
-            b_c = b_c * (1.0 - 0.36 * ray_k) + 0.16 * (0.36 * ray_k)
+            r_c = r_c * (1.0 - 0.28 * ray_k) + 0.44 * (0.28 * ray_k)
+            g_c = g_c * (1.0 - 0.33 * ray_k) + 0.29 * (0.33 * ray_k)
+            b_c = b_c * (1.0 - 0.38 * ray_k) + 0.15 * (0.38 * ray_k)
         elif mode == "radial":
-            r_c = r_c * (1.0 - 0.18 * ray_k) + (r_c * 0.86 + 0.07) * (0.18 * ray_k)
-            g_c = g_c * (1.0 - 0.22 * ray_k) + (g_c * 0.78 + 0.03) * (0.22 * ray_k)
-            b_c = b_c * (1.0 - 0.26 * ray_k) + (b_c * 0.68 + 0.01) * (0.26 * ray_k)
+            # Crisp gleaming golden quarter-sawn medullary ray fleck shimmer!
+            r_c = r_c * (1.0 - 0.22 * ray_k) + (r_c * 0.86 + 0.09) * (0.22 * ray_k)
+            g_c = g_c * (1.0 - 0.25 * ray_k) + (g_c * 0.78 + 0.05) * (0.25 * ray_k)
+            b_c = b_c * (1.0 - 0.28 * ray_k) + (b_c * 0.66 + 0.02) * (0.28 * ray_k)
         else:
-            r_c = r_c * (1.0 - 0.34 * ray_k) + 0.42 * (0.34 * ray_k)
-            g_c = g_c * (1.0 - 0.40 * ray_k) + 0.26 * (0.40 * ray_k)
-            b_c = b_c * (1.0 - 0.46 * ray_k) + 0.13 * (0.46 * ray_k)
+            r_c = r_c * (1.0 - 0.36 * ray_k) + 0.40 * (0.36 * ray_k)
+            g_c = g_c * (1.0 - 0.42 * ray_k) + 0.24 * (0.42 * ray_k)
+            b_c = b_c * (1.0 - 0.48 * ray_k) + 0.12 * (0.48 * ray_k)
 
         if mode == "top":
-            r_c = r_c * (1.0 - 0.46 * pore_k) + 0.17 * (0.46 * pore_k)
-            g_c = g_c * (1.0 - 0.50 * pore_k) + 0.11 * (0.50 * pore_k)
-            b_c = b_c * (1.0 - 0.54 * pore_k) + 0.065 * (0.54 * pore_k)
+            r_c = r_c * (1.0 - 0.50 * pore_k) + 0.16 * (0.50 * pore_k)
+            g_c = g_c * (1.0 - 0.54 * pore_k) + 0.10 * (0.54 * pore_k)
+            b_c = b_c * (1.0 - 0.58 * pore_k) + 0.055 * (0.58 * pore_k)
         else:
-            r_c *= (1.0 - 0.24 * pore_k)
-            g_c *= (1.0 - 0.28 * pore_k)
-            b_c *= (1.0 - 0.32 * pore_k)
-
-        # Organic melanin-soaked dark espresso-charcoal wood fibers (underlying wood grain subtly visible through melanin!)
-        ink_abs = (ink_k * (0.86 + 0.09 * fine_g + 0.06 * micro_g)).clamp(0.0, 0.94)
-        r_c = r_c * (1.0 - ink_abs) + 0.052 * ink_abs
-        g_c = g_c * (1.0 - ink_abs) + 0.038 * ink_abs
-        b_c = b_c * (1.0 - ink_abs) + 0.028 * ink_abs
+            r_c *= (1.0 - 0.28 * pore_k)
+            g_c *= (1.0 - 0.32 * pore_k)
+            b_c *= (1.0 - 0.36 * pore_k)
 
         if mode == "top":
             hgt = (0.86 + 0.005 * lw + 0.014 * micro_g - 0.26 * pore_k * (1.0 - 0.6 * ink_k)).clamp(0.0, 1.0)
