@@ -30,6 +30,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from simulature_botanical_foliage import (
+    build_botanical_bough_prototypes,
+    make_botanical_foliage_atlases,
+)
 from simulature_v18_terrain import (
     UnifiedRootUpliftTerrain,
     creek_center_y,
@@ -250,88 +254,67 @@ class EcoFieldSampler:
 # =============================================================================
 # PURE-PHYSICS PBR TEXTURE SUITE (ZERO SCANS FOR BARK!)
 # =============================================================================
-def make_bark_textures() -> tuple[bytes, bytes, bytes, bytes, bytes, np.ndarray]:
+def make_bark_textures() -> tuple[bytes, bytes, bytes, bytes, bytes, bytes, bytes, np.ndarray]:
     """
-    Build 100% PURE-PHYSICS Simulature Gate 3 bark PBR textures (ZERO photogrammetry scans!):
-      - Ponderosa Pine (2048^2 jigsaw plates + Vulkan normal + roughness + 16-bit displacement)
-      - Incense Cedar (1024^2 warm fibrous reddish-cinnamon bark derived from pure-physics height/albedo)
-      - California Black Oak (1024^2 dark furrowed charcoal-ash bark derived from pure-physics height/albedo)
+    Build 2048^2 CRISP PURE-PHYSICS Simulature Gate 3 bark PBR textures (restored across ALL species!):
+      - Ponderosa Pine (2048^2 jigsaw plates + Vulkan normal + roughness + 16-bit displacement, Cycles v16 palette!)
+      - Incense Cedar (2048^2 crisp fibrous furrowed cinnamon bark derived from Gate 3 4K micro-relief + longitudinal shear!)
+      - California Black Oak / Alder (2048^2 crisp dark weathered furrowed charcoal-ash bark derived from Gate 3 4K relief!)
     """
     N = 2048
     alb_srgb = np.asarray(Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
     ao_np = np.asarray(Image.open(BARK_DIR / "bark_ao.png").convert("L").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
     rgh_np = np.asarray(Image.open(BARK_DIR / "bark_rough.png").convert("L").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
     bark_disp = np.asarray(Image.open(BARK_DIR / "bark_macro_disp16.png").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 65535.0
+    n_base = np.asarray(Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+    n_base[..., 1] = -n_base[..., 1]  # Exact CybrVybe Vulkan/DirectX -dH/diy sign!
+    n_base /= np.maximum(np.linalg.norm(n_base, axis=-1, keepdims=True), 1e-6)
 
+    # 1) Ponderosa Pine: exact Cycles make_gate3_bark_material() warm toasted chestnut-cinnamon & silver-ash palette!
     a_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
-    ao_boost = 0.78 + 0.22 * ao_np[..., None]
-    a_lin_cal = np.clip(a_lin * 0.62 * ao_boost * np.array([1.03, 0.96, 0.90], dtype=np.float32), 0.005, 0.85)
+    ao_boost = 0.58 + 0.42 * ao_np[..., None]
+    a_lin_cal = np.clip(a_lin * 0.64 * ao_boost * np.array([1.06, 0.94, 0.84], dtype=np.float32), 0.004, 0.82)
     alb_b = png_bytes_from_img(Image.fromarray((np.power(a_lin_cal, 1.0 / 2.2) * 255.0).round().astype(np.uint8), mode="RGB"))
-
-    n_np = np.asarray(Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
-    n_np[..., 1] = -n_np[..., 1]  # Exact CybrVybe Vulkan/DirectX -dH/diy sign!
-    n_np /= np.maximum(np.linalg.norm(n_np, axis=-1, keepdims=True), 1e-6)
-    nrm_b = png_bytes_from_img(Image.fromarray((np.clip(n_np * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
+    nrm_b = png_bytes_from_img(Image.fromarray((np.clip(n_base * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
 
     mr = np.zeros((N, N, 3), dtype=np.uint8)
-    mr[..., 1] = (np.clip(rgh_np, 0.84, 0.99) * 255.0).round().astype(np.uint8)
+    mr[..., 1] = (np.clip(rgh_np, 0.85, 0.99) * 255.0).round().astype(np.uint8)
     mr_b = png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
 
-    # 100% PURE-PHYSICS INCENSE CEDAR BARK PDE (Calocedrus decurrens):
-    # Anisotropic longitudinal bast-fiber tearing -> long weaving vertical fibrous cinnamon strips & deep narrow clefts!
-    Nc = 1024
-    rng_c = np.random.default_rng(7741)
-    fy_c = np.fft.fftfreq(Nc)[:, None]
-    fx_c = np.fft.rfftfreq(Nc)[None, :]
-
-    def fft_aniso(sx: float, sy: float, rng_l) -> np.ndarray:
-        raw = rng_l.normal(0.0, 1.0, (Nc, Nc)).astype(np.float32)
-        g = np.exp(-2.0 * (math.pi ** 2) * ((sx * fx_c) ** 2 + (sy * fy_c) ** 2)).astype(np.float32)
-        out = np.fft.irfft2(np.fft.rfft2(raw) * g, s=(Nc, Nc)).astype(np.float32)
-        return out / (float(out.std()) + 1e-6)
-
-    c_macro = fft_aniso(5.5, 58.0, rng_c)    # Long sinuous interlocking vertical fiber ridges
-    c_med = fft_aniso(2.2, 26.0, rng_c)      # Secondary peeling fibrous bast strips
-    c_fine = fft_aniso(0.9, 9.5, rng_c)      # Fine stringy cedar bark strands
-    c_cleft = np.exp(-((np.abs(c_macro + 0.35 * c_med) / 0.24) ** 2)).astype(np.float32)
-    c_h = np.clip(0.56 + 0.22 * c_macro + 0.14 * c_med + 0.08 * c_fine - 0.52 * c_cleft, 0.0, 1.0)
-    c_ao = np.clip(0.32 + 0.68 * np.power(c_h, 0.72), 0.14, 1.0)
-    # Rich reddish-cinnamon cedar fiber palette with dark umber shadowed longitudinal fissures
+    # 2) Incense Cedar (2048^2): crisp 4K Gate-3 puzzle/cleft micro-detail compressed horizontally into long fibrous cinnamon strips!
+    #    Eliminates blurry low-res procedural stripes — razor-sharp fibrous cedar bark even at 30cm macro!
+    ced_alb_src = np.concatenate([a_lin_cal[:, ::2, :], a_lin_cal[:, ::2, :]], axis=1)
+    ced_disp_src = np.concatenate([bark_disp[:, ::2], bark_disp[:, ::2]], axis=1)
+    ced_ao_src = np.concatenate([ao_np[:, ::2], ao_np[:, ::2]], axis=1)
+    ced_nrm_src = np.concatenate([n_base[:, ::2, :], n_base[:, ::2, :]], axis=1).copy()
+    # Slight vertical smoothing only on longitudinal tint so bark reads as long warm cinnamon-reddish cedar ridges with crisp micro-grain!
+    ced_luma = 0.299 * ced_alb_src[..., 0] + 0.587 * ced_alb_src[..., 1] + 0.114 * ced_alb_src[..., 2]
     ced_lin = np.stack([
-        np.clip((0.20 + 0.12 * c_h + 0.04 * c_fine) * c_ao * (1.0 - 0.68 * c_cleft), 0.004, 0.75),
-        np.clip((0.085 + 0.055 * c_h + 0.02 * c_fine) * c_ao * (1.0 - 0.72 * c_cleft), 0.003, 0.50),
-        np.clip((0.042 + 0.028 * c_h) * c_ao * (1.0 - 0.76 * c_cleft), 0.002, 0.35),
+        np.clip((ced_alb_src[..., 0] * 0.62 + ced_luma * 0.38) * 1.18 * (0.52 + 0.48 * ced_ao_src), 0.003, 0.72),
+        np.clip((ced_alb_src[..., 1] * 0.58 + ced_luma * 0.42) * 0.78 * (0.50 + 0.50 * ced_ao_src), 0.002, 0.48),
+        np.clip((ced_alb_src[..., 2] * 0.55 + ced_luma * 0.45) * 0.56 * (0.48 + 0.52 * ced_ao_src), 0.001, 0.32),
     ], axis=-1).astype(np.float32)
     ced_b = png_bytes_from_img(Image.fromarray((np.power(ced_lin, 1.0 / 2.2) * 255.0).round().astype(np.uint8), mode="RGB"))
-    cgx = (np.roll(c_h, -1, axis=1) - np.roll(c_h, 1, axis=1)) * 7.5
-    cgy = (np.roll(c_h, -1, axis=0) - np.roll(c_h, 1, axis=0)) * 5.0
-    cnx, cny, cnz = -cgx, cgy, np.ones_like(c_h)  # Exact CybrVybe Vulkan/DX normal Y sign
-    cinv = 1.0 / np.sqrt(cnx * cnx + cny * cny + cnz * cnz + 1e-6)
-    ced_nrm_b = png_bytes_from_img(Image.fromarray((np.clip(np.stack([cnx * cinv * 0.5 + 0.5, cny * cinv * 0.5 + 0.5, cnz * cinv * 0.5 + 0.5], axis=-1), 0, 1) * 255.0).round().astype(np.uint8), mode="RGB"))
+    ced_nrm_src[..., 0] *= 1.35
+    ced_nrm_src[..., 1] *= 0.65
+    ced_nrm_src /= np.maximum(np.linalg.norm(ced_nrm_src, axis=-1, keepdims=True), 1e-6)
+    ced_nrm_b = png_bytes_from_img(Image.fromarray((np.clip(ced_nrm_src * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
 
-    # 100% PURE-PHYSICS CALIFORNIA BLACK OAK BARK PDE (Quercus kelloggii):
-    # Biaxial hoop + axial shrinkage cracking -> deep dark charcoal blocky plates + pale lichen flecks!
-    rng_o = np.random.default_rng(7759)
-    o_v = fft_aniso(5.2, 22.0, rng_o)        # Deep vertical oak ridges
-    o_h = fft_aniso(18.0, 5.5, rng_o)        # Transverse horizontal block cross-cracks
-    o_grn = fft_aniso(1.8, 2.2, rng_o)       # Rough weathered cork micro-crust
-    crack_v = np.exp(-((np.abs(o_v) / 0.22) ** 2))
-    crack_h = np.exp(-((np.abs(o_h + 0.3 * o_v) / 0.16) ** 2))
-    oak_cr = np.clip(crack_v + 0.72 * crack_h, 0.0, 1.0)
-    oak_hgt = np.clip(0.62 + 0.16 * o_v + 0.08 * o_grn - 0.56 * oak_cr, 0.0, 1.0)
-    oak_ao = np.clip(0.28 + 0.72 * oak_hgt, 0.12, 1.0)
-    lichen_f = np.clip((fft_aniso(7.5, 7.5, rng_o) - 0.95) * 0.8, 0.0, 0.45) * (1.0 - oak_cr)
+    # 3) California Black Oak & Riparian Alder (2048^2): crisp 4K Gate-3 fissured relief shifted to authentic dark charcoal-taupe bark!
+    #    ZERO stretched zebra-stripe noise — razor-crisp weathered hardwood bark with natural crevices!
+    oak_luma = 0.299 * a_lin[..., 0] + 0.587 * a_lin[..., 1] + 0.114 * a_lin[..., 2]
+    oak_ao = 0.46 + 0.54 * ao_np
     oak_lin = np.stack([
-        np.clip((0.068 + 0.048 * oak_hgt) * oak_ao + 0.085 * lichen_f, 0.003, 0.60),
-        np.clip((0.064 + 0.045 * oak_hgt) * oak_ao + 0.105 * lichen_f, 0.003, 0.62),
-        np.clip((0.060 + 0.042 * oak_hgt) * oak_ao + 0.072 * lichen_f, 0.003, 0.58),
+        np.clip((oak_luma * 0.82 + a_lin[..., 0] * 0.18) * 0.34 * oak_ao, 0.003, 0.50),
+        np.clip((oak_luma * 0.84 + a_lin[..., 1] * 0.16) * 0.32 * oak_ao, 0.003, 0.48),
+        np.clip((oak_luma * 0.86 + a_lin[..., 2] * 0.14) * 0.29 * oak_ao, 0.003, 0.44),
     ], axis=-1).astype(np.float32)
     oak_b = png_bytes_from_img(Image.fromarray((np.power(oak_lin, 1.0 / 2.2) * 255.0).round().astype(np.uint8), mode="RGB"))
-    ogx = (np.roll(oak_hgt, -1, axis=1) - np.roll(oak_hgt, 1, axis=1)) * 8.0
-    ogy = (np.roll(oak_hgt, -1, axis=0) - np.roll(oak_hgt, 1, axis=0)) * 7.5
-    onx, ony, onz = -ogx, ogy, np.ones_like(oak_hgt)
-    oinv = 1.0 / np.sqrt(onx * onx + ony * ony + onz * onz + 1e-6)
-    oak_nrm_b = png_bytes_from_img(Image.fromarray((np.clip(np.stack([onx * oinv * 0.5 + 0.5, ony * oinv * 0.5 + 0.5, onz * oinv * 0.5 + 0.5], axis=-1), 0, 1) * 255.0).round().astype(np.uint8), mode="RGB"))
+    oak_nrm = n_base.copy()
+    oak_nrm[..., 0] *= 1.15
+    oak_nrm[..., 1] *= 1.25
+    oak_nrm /= np.maximum(np.linalg.norm(oak_nrm, axis=-1, keepdims=True), 1e-6)
+    oak_nrm_b = png_bytes_from_img(Image.fromarray((np.clip(oak_nrm * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
 
     return alb_b, nrm_b, mr_b, ced_b, ced_nrm_b, oak_b, oak_nrm_b, bark_disp
 
@@ -364,39 +347,38 @@ def make_deadwood_texture() -> bytes:
 
 
 def make_forest_floor_textures() -> tuple[bytes, bytes]:
-    """100% pure aperiodic Simulature Sierra forest loam, decomposed granite grit & fallen pine needles (ZERO coastal beach ripples!)."""
+    """RESTORED crisp 2048^2 Sierra decomposed-granite dirt, real fine mineral gravel & 48k crisp fallen pine needles!"""
     N = 2048
     rng = np.random.default_rng(7031)
-    fy = np.fft.fftfreq(N)[:, None]
-    fx = np.fft.rfftfreq(N)[None, :]
-    f2 = fx * fx + fy * fy
+    maps_v2 = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\isla_vista\maps_v2")
+    sand_alb_p = maps_v2 / "coastal_sand_2k_albedo.png"
+    sand_nrm_p = maps_v2 / "coastal_sand_2k_normal.png"
+    grav_alb_p = maps_v2 / "roof_gravel_2k_albedo.png"
+    grav_nrm_p = maps_v2 / "roof_gravel_2k_normal.png"
 
-    def fft_soil(sigma: float) -> np.ndarray:
-        raw = rng.normal(0.0, 1.0, (N, N)).astype(np.float32)
-        g = np.exp(-2.0 * (math.pi ** 2) * (sigma ** 2) * f2).astype(np.float32)
-        out = np.fft.irfft2(np.fft.rfft2(raw) * g, s=(N, N)).astype(np.float32)
-        return out / (float(out.std()) + 1e-6)
-
-    # Multi-scale isotropic decomposed-granite mountain loam (macro humus clumps + pebbles + mineral sand grit)
-    n_mac = fft_soil(44.0)
-    n_med = fft_soil(13.0)
-    n_peb = fft_soil(4.2)
-    n_grt = fft_soil(1.1)
-
-    # Decomposed Yosemite granite pebbles & dark humus crumbs (completely isotropic, zero directional wave stripes!)
-    pebble_hi = np.clip((n_peb - 0.85) * 0.45, 0.0, 0.42)
-    humus_lo = np.clip((-n_med - 0.55) * 0.35, 0.0, 0.36)
-    base_luma = np.clip(0.64 + 0.08 * n_mac + 0.06 * n_med + 0.05 * n_grt + 0.24 * pebble_hi - 0.22 * humus_lo, 0.14, 0.94)
-    alb = np.stack([
-        np.clip(base_luma * 1.03 + 0.03 * pebble_hi, 0.10, 0.96),
-        np.clip(base_luma * 0.99 + 0.01 * pebble_hi, 0.09, 0.95),
-        np.clip(base_luma * 0.93 + 0.02 * pebble_hi, 0.08, 0.94),
-    ], axis=-1).astype(np.float32)
+    if sand_alb_p.is_file() and grav_alb_p.is_file():
+        s_alb = np.asarray(Image.open(sand_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        g_alb = np.asarray(Image.open(grav_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        s_nrm = np.asarray(Image.open(sand_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        g_nrm = np.asarray(Image.open(grav_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        # Normalize both around ~0.68 neutral luminance so vertex biome COLOR_0 drives exact meadow/duff/streambed hue cleanly!
+        s_luma = (0.299 * s_alb[..., 0] + 0.587 * s_alb[..., 1] + 0.114 * s_alb[..., 2]).mean()
+        g_luma = (0.299 * g_alb[..., 0] + 0.587 * g_alb[..., 1] + 0.114 * g_alb[..., 2]).mean()
+        s_alb = np.clip(s_alb * (0.68 / max(s_luma, 0.1)), 0.12, 0.96)
+        g_alb = np.clip(g_alb * (0.66 / max(g_luma, 0.1)), 0.10, 0.96)
+        # Blend fine decomposed granite earth (55%) + crisp mineral gravel (45%) — zero directional beach waves!
+        alb = s_alb * 0.55 + g_alb * 0.45
+        nrm = s_nrm * 0.45 + g_nrm * 0.55
+        nrm[..., 1] = -nrm[..., 1]  # Vulkan/DirectX normal Y sign!
+    else:
+        alb = np.full((N, N, 3), 0.66, dtype=np.float32)
+        nrm = np.zeros((N, N, 3), dtype=np.float32)
+        nrm[..., 2] = 1.0
 
     # Fine mineral grit & quartz specks
     speck = rng.random((N, N))
-    alb[speck > 0.94] = np.clip(alb[speck > 0.94] * 1.28, 0.10, 0.96)
-    alb[speck < 0.08] = np.clip(alb[speck < 0.08] * 0.62, 0.06, 0.90)
+    alb[speck > 0.94] = np.clip(alb[speck > 0.94] * 1.24, 0.10, 0.96)
+    alb[speck < 0.08] = np.clip(alb[speck < 0.08] * 0.68, 0.06, 0.90)
 
     # 48,000 crisp randomly scattered fallen Ponderosa pine needles & tiny bark twigs embedded in the earth!
     needles = np.zeros((N, N), dtype=np.float32)
@@ -408,25 +390,29 @@ def make_forest_floor_textures() -> tuple[bytes, bytes]:
         m = step < lens
         px = (sx[m] + np.round(ca[m] * step).astype(np.int32)) % N
         py = (sy[m] + np.round(sa[m] * step).astype(np.int32)) % N
-        needles[py, px] = np.minimum(1.0, needles[py, px] + 0.36)
+        needles[py, px] = np.minimum(1.0, needles[py, px] + 0.40)
     needles = 0.60 * needles + 0.10 * (np.roll(needles, 1, 0) + np.roll(needles, -1, 0) + np.roll(needles, 1, 1) + np.roll(needles, -1, 1))
-    alb[..., 0] = np.clip(alb[..., 0] * (1.0 - 0.18 * needles) + 0.28 * needles, 0.08, 0.98)
-    alb[..., 1] = np.clip(alb[..., 1] * (1.0 - 0.22 * needles) + 0.17 * needles, 0.07, 0.97)
-    alb[..., 2] = np.clip(alb[..., 2] * (1.0 - 0.30 * needles) + 0.06 * needles, 0.05, 0.95)
+    alb[..., 0] = np.clip(alb[..., 0] * (1.0 - 0.22 * needles) + 0.34 * needles, 0.08, 0.98)
+    alb[..., 1] = np.clip(alb[..., 1] * (1.0 - 0.26 * needles) + 0.20 * needles, 0.07, 0.97)
+    alb[..., 2] = np.clip(alb[..., 2] * (1.0 - 0.34 * needles) + 0.07 * needles, 0.05, 0.95)
 
-    h_soil = np.clip(0.50 + 0.16 * n_mac + 0.14 * n_med + 0.12 * n_peb + 0.07 * n_grt + 0.22 * needles, 0.0, 1.0)
-    gx = (np.roll(h_soil, -1, axis=1) - np.roll(h_soil, 1, axis=1)) * 4.2
-    gy = (np.roll(h_soil, -1, axis=0) - np.roll(h_soil, 1, axis=0)) * 4.2
-    nx, ny, nz = -gx, -gy, np.ones_like(h_soil)
-    inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
-    n_u8 = (np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0, 1) * 255.0).round().astype(np.uint8)
+    gx_n = (np.roll(needles, -1, axis=1) - np.roll(needles, 1, axis=1)) * 2.2
+    gy_n = (np.roll(needles, -1, axis=0) - np.roll(needles, 1, axis=0)) * 2.2
+    nrm[..., 0] -= gx_n
+    nrm[..., 1] += gy_n
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
+    n_u8 = (np.clip(nrm * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8)
     return png_bytes_from_img(Image.fromarray((alb * 255.0).round().astype(np.uint8), mode="RGB")), png_bytes_from_img(Image.fromarray(n_u8, mode="RGB"))
 
 
 def make_granite_textures() -> tuple[bytes, bytes]:
-    """Aperiodic 1024^2 salt-and-pepper Yosemite granodiorite with fractured crevices (ZERO stripes!)."""
+    """Crisp 1024^2 salt-and-pepper Yosemite granodiorite with fractured crevices + fine mineral crystal detail."""
     N = 1024
     rng = np.random.default_rng(8821)
+    maps_v2 = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\isla_vista\maps_v2")
+    grav_alb_p = maps_v2 / "roof_gravel_2k_albedo.png"
+    grav_nrm_p = maps_v2 / "roof_gravel_2k_normal.png"
+
     fy = np.fft.fftfreq(N)[:, None]
     fx = np.fft.rfftfreq(N)[None, :]
     f2 = fx * fx + fy * fy
@@ -442,14 +428,21 @@ def make_granite_textures() -> tuple[bytes, bytes]:
     speck = rng.random((N, N))
     biotite = (speck < 0.15).astype(np.float32)
     quartz = (speck > 0.86).astype(np.float32)
-    base = np.clip(0.36 + 0.09 * n_mac + 0.06 * n_med + 0.04 * n_grn - 0.16 * biotite + 0.14 * quartz - 0.19 * cracks, 0.06, 0.80)
-    rgb = np.stack([base * 1.03, base * 1.00, base * 0.96], axis=-1)
+    base = np.clip(0.42 + 0.09 * n_mac + 0.06 * n_med + 0.04 * n_grn - 0.15 * biotite + 0.15 * quartz - 0.20 * cracks, 0.06, 0.84)
+    rgb = np.stack([base * 1.02, base * 1.00, base * 0.97], axis=-1)
     h = np.clip(0.5 + 0.25 * n_mac + 0.16 * n_med + 0.08 * n_grn - 0.26 * cracks, 0.0, 1.0)
     gx = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * 6.5
     gy = (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * 6.5
-    nx, ny, nz = -gx, -gy, np.ones_like(h)
-    inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
-    n_u8 = (np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0, 1) * 255.0).round().astype(np.uint8)
+    nrm = np.stack([-gx, gy, np.ones_like(h)], axis=-1).astype(np.float32)
+    if grav_alb_p.is_file() and grav_nrm_p.is_file():
+        g_a = np.asarray(Image.open(grav_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        g_l = 0.299 * g_a[..., 0] + 0.587 * g_a[..., 1] + 0.114 * g_a[..., 2]
+        g_n = np.asarray(Image.open(grav_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        g_n[..., 1] = -g_n[..., 1]
+        rgb = np.clip(rgb * (0.72 + 0.56 * g_l[..., None]), 0.05, 0.88)
+        nrm = nrm * 0.65 + g_n * 0.55
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
+    n_u8 = (np.clip(nrm * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8)
     return png_bytes_from_img(Image.fromarray((np.clip(rgb, 0, 1) * 255.0).round().astype(np.uint8), mode="RGB")), png_bytes_from_img(Image.fromarray(n_u8, mode="RGB"))
 
 
@@ -461,7 +454,6 @@ def build_terrain_stream_bridge_and_peaks(
     eco: EcoFieldSampler,
     mb_floor: MeshBuilder,
     mb_water: MeshBuilder,
-    mb_cascade: MeshBuilder,
     mb_peaks: MeshBuilder,
     mb_bridge_deck: MeshBuilder,
     mb_bridge_logs: MeshBuilder,
@@ -508,18 +500,19 @@ def build_terrain_stream_bridge_and_peaks(
     fy_u = np.clip((YY - terrain.y0) / (terrain.y1 - terrain.y0) * (terrain.ny - 1), 0.0, terrain.ny - 1.001).astype(np.int32)
     up_v = terrain.grid_uplift[fy_u, fx_u]
 
-    # Rich realistic Yosemite soil & groundcover palette (100% driven by simulated ecology!)
-    c_moss = np.array([0.046, 0.098, 0.026], np.float32)       # Lush velvet emerald bank/forest moss!
-    c_rip_grn = np.array([0.052, 0.112, 0.028], np.float32)    # Vivid saturated riparian green earth!
-    c_meadow_grn = np.array([0.070, 0.104, 0.034], np.float32) # Moist green meadow turf
-    c_meadow_gld = np.array([0.210, 0.158, 0.068], np.float32) # Sun-baked golden Sierra grass soil
-    c_duff = np.array([0.132, 0.066, 0.026], np.float32)       # Toasted cinnamon Ponderosa pine-needle duff
-    c_humus = np.array([0.054, 0.038, 0.020], np.float32)      # Rich dark shaded woodland humus
-    c_granite_soil = np.array([0.195, 0.180, 0.158], np.float32)
-    c_trail = np.array([0.228, 0.180, 0.128], np.float32)
-    c_rut = np.array([0.120, 0.090, 0.060], np.float32)
-    c_wet_gravel = np.array([0.044, 0.038, 0.030], np.float32) # Dark wet river-shore cobble & silt!
-    c_bed = np.array([0.076, 0.066, 0.052], np.float32)        # Submerged granite river shingle
+    # Photographic Yosemite soil & groundcover palette matching forest_gallery_v16 (earthy golden duff & muted sage — ZERO neon green!)
+    c_moss = np.array([0.042, 0.066, 0.024], np.float32)       # Muted woodland moss & clover
+    c_rip_grn = np.array([0.056, 0.074, 0.032], np.float32)    # Earthy damp riparian loam & sedge earth (no Astroturf stripe!)
+    c_meadow_grn = np.array([0.078, 0.092, 0.038], np.float32) # Muted Sierra sage-meadow turf
+    c_meadow_gld = np.array([0.238, 0.178, 0.086], np.float32) # Sun-baked golden Sierra meadow straw & granite soil
+    c_duff = np.array([0.145, 0.074, 0.030], np.float32)       # Toasted cinnamon Ponderosa pine-needle duff
+    c_humus = np.array([0.048, 0.034, 0.018], np.float32)      # Rich dark shaded woodland humus (deep Cycles forest shadows!)
+    c_granite_soil = np.array([0.215, 0.198, 0.172], np.float32)
+    c_trail = np.array([0.242, 0.192, 0.136], np.float32)
+    c_rut = np.array([0.128, 0.096, 0.064], np.float32)
+    c_wet_gravel = np.array([0.340, 0.305, 0.258], np.float32)  # Damp Yosemite granite shore (multiplies fl_alb ~0.37 -> ~0.12 lin!)
+    c_bed_sand = np.array([0.820, 0.740, 0.600], np.float32)    # Sunlit Sierran granite river sandbar (~0.28 lin!)
+    c_bed_shingle = np.array([0.560, 0.505, 0.425], np.float32) # Sunlit river granite shingle & gravel (~0.19 lin!)
 
     gold_ratio = np.clip(gld_v / np.maximum(grn_v + gld_v + 0.05, 0.05), 0.0, 1.0)
     col = c_meadow_grn * (1.0 - gold_ratio[..., None]) + c_meadow_gld * gold_ratio[..., None]
@@ -537,13 +530,13 @@ def build_terrain_stream_bridge_and_peaks(
     # Exposed granite gravel on steep rocky patches (R_v) + rich sage/chaparral/pine slope carpeting on distant Yosemite hillside (y > 38m)!
     rk_w = np.clip((R_v - 0.52) * 1.15, 0.0, 0.58)
     col = col * (1.0 - rk_w[..., None]) + c_granite_soil * rk_w[..., None]
-    hill_w = np.clip((YY - 34.0) / 36.0, 0.0, 1.0)
+    hill_w = np.clip((YY - 34.0) / 30.0, 0.0, 1.0)
     chap_n = 0.5 + 0.5 * np.sin(XX * 0.14 + YY * 0.11) * np.cos(XX * 0.27 - YY * 0.19)
-    c_chaparral = np.array([0.048, 0.072, 0.032], np.float32) * (0.72 + 0.56 * chap_n[..., None])
-    c_talus = np.array([0.165, 0.160, 0.152], np.float32)
-    talus_mask = np.clip((np.sin(XX * 0.09 - YY * 0.07) * np.cos(XX * 0.19 + YY * 0.13) - 0.32) * 2.2, 0.0, 1.0) * hill_w
-    col = col * (1.0 - hill_w[..., None] * 0.72) + c_chaparral * (hill_w[..., None] * 0.72)
-    col = col * (1.0 - talus_mask[..., None] * 0.65) + c_talus * (talus_mask[..., None] * 0.65)
+    c_chaparral = np.array([0.032, 0.048, 0.022], np.float32) * (0.72 + 0.56 * chap_n[..., None])
+    c_talus = np.array([0.135, 0.130, 0.122], np.float32)
+    talus_mask = np.clip((np.sin(XX * 0.09 - YY * 0.07) * np.cos(XX * 0.19 + YY * 0.13) - 0.38) * 2.2, 0.0, 1.0) * hill_w
+    col = col * (1.0 - hill_w[..., None] * 0.85) + c_chaparral * (hill_w[..., None] * 0.85)
+    col = col * (1.0 - talus_mask[..., None] * 0.55) + c_talus * (talus_mask[..., None] * 0.55)
 
     # Lush emerald riparian green zone hugging BOTH creek banks + dark wet shoreline & river shingle bed!
     CY_v = creek_center_y_vec(XX)
@@ -555,13 +548,15 @@ def build_terrain_stream_bridge_and_peaks(
     rip_w = np.clip(rip_v * 1.25 * np.exp(-((np.maximum(0.0, DC_v - HW_v * 0.92) / 4.2) ** 1.5)), 0.0, 0.90)
     col = col * (1.0 - rip_w[..., None]) + c_rip_grn * rip_w[..., None]
 
-    # Wet darkened capillary shoreline band (0..0.26m above waterline) -> looks genuinely WET & natural!
-    wet_rim = np.exp(-(((np.clip(above_w, -0.10, 0.40) - 0.04) / 0.16) ** 2)) * (DC_v < HW_v * 1.8)
-    col = col * (1.0 - 0.78 * wet_rim[..., None]) + c_wet_gravel * (0.78 * wet_rim[..., None])
+    # Wet darkened capillary shoreline band (0..0.24m above waterline) -> natural damp granite bank!
+    wet_rim = np.exp(-(((np.clip(above_w, -0.10, 0.36) - 0.04) / 0.14) ** 2)) * (DC_v < HW_v * 1.7)
+    col = col * (1.0 - 0.65 * wet_rim[..., None]) + c_wet_gravel * (0.65 * wet_rim[..., None])
 
-    # Submerged gravel riverbed
-    sub_w = np.clip((-above_w) / 0.16, 0.0, 1.0) * (DC_v < HW_v * 1.45)
-    col = col * (1.0 - 0.88 * sub_w[..., None]) + c_bed * (0.88 * sub_w[..., None])
+    # Sunlit varied Sierra granite sand & river shingle streambed (crystal-clear refraction underneath Yosemite snowmelt!)
+    bed_var = 0.5 + 0.5 * np.sin(XX * 0.48 + YY * 0.62) * np.cos(XX * 1.15 - YY * 0.85)
+    c_bed_map = c_bed_shingle[None, None, :] * (1.0 - bed_var[..., None]) + c_bed_sand[None, None, :] * bed_var[..., None]
+    sub_w = np.clip((-above_w) / 0.14, 0.0, 1.0) * (DC_v < HW_v * 1.45)
+    col = col * (1.0 - 0.90 * sub_w[..., None]) + c_bed_map * (0.90 * sub_w[..., None])
 
     # Winding backcountry dirt two-track (strictly outside submerged creek!)
     tx_v = np.vectorize(trail_center_x)(YY).astype(np.float32)
@@ -596,17 +591,18 @@ def build_terrain_stream_bridge_and_peaks(
         cx: float, cy: float, cz: float, rx: float, ry: float, rz: float,
         moss_amt: float, wet_dark: float, is_cobble: bool = False,
     ) -> None:
-        # Authentic craggy granite boulder OR smooth stream-worn river cobble!
-        n_lat = 5 if is_cobble else 6
-        n_lon = 8 if is_cobble else 10
+        # Smooth water-sculpted Sierra river granite boulder OR tumbled river cobble (zero PS2 flat facets!)
+        n_lat = 6 if is_cobble else 9
+        n_lon = 10 if is_cobble else 14
         planes = []
         if not is_cobble:
-            for _ in range(9):
+            for _ in range(8):
                 pd = rng_s.normal(0.0, 1.0, 3).astype(np.float32)
                 pd /= max(float(np.linalg.norm(pd)), 1e-6)
-                planes.append((pd, float(rng_s.uniform(0.58, 0.92))))
+                planes.append((pd, float(rng_s.uniform(0.66, 0.94))))
         yaw_r = float(rng_s.uniform(0.0, 6.283))
         cy_r, sy_r = math.cos(yaw_r), math.sin(yaw_r)
+        ph0 = float(rng_s.uniform(0.0, 6.283))
 
         verts = []
         for la in range(n_lat + 1):
@@ -616,16 +612,17 @@ def build_terrain_stream_bridge_and_peaks(
                 ph = lo * (2.0 * math.pi / n_lon)
                 ux, uy, uz = st * math.cos(ph), st * math.sin(ph), ct
                 if is_cobble:
-                    # Smooth water-tumbled elliptical river granite cobble!
-                    rad_s = 1.0 + 0.08 * math.sin(ph * 2.0 + th * 3.0)
+                    rad_s = 1.0 + 0.08 * math.sin(ph * 2.0 + th * 3.0 + ph0)
                     px, py, pz = ux * rx * rad_s, uy * ry * rad_s, uz * rz * rad_s
                 else:
                     pt = np.array([ux, uy, uz], np.float32)
                     for pd, dmax in planes:
                         proj = float(np.dot(pt, pd))
                         if proj > dmax:
-                            pt -= pd * (proj - dmax) * 0.88
-                    px, py, pz = float(pt[0]) * rx, float(pt[1]) * ry, float(pt[2]) * rz
+                            # Soft water-rounded bevel instead of razor-flat low-poly slice
+                            pt -= pd * (proj - dmax) * 0.62
+                    bump = 1.0 + 0.07 * math.sin(ph * 3.0 + ph0) * math.sin(th * 2.0) + 0.04 * math.cos(ph * 5.0 - th * 4.0)
+                    px, py, pz = float(pt[0]) * rx * bump, float(pt[1]) * ry * bump, float(pt[2]) * rz * bump
                 wx = cx + px * cy_r - py * sy_r
                 wy = cy + px * sy_r + py * cy_r
                 wz = cz + pz
@@ -642,31 +639,38 @@ def build_terrain_stream_bridge_and_peaks(
                 if la < n_lat - 1:
                     tris.append([a, c, d])
         T = np.asarray(tris, np.uint32)
-        if is_cobble:
-            P_y = sim_to_yup(V)
-            I_r = T.ravel()
-            N_y = compute_smooth_normals(P_y, I_r)
-        else:
-            # Flat crystalline granite fracture facets!
-            P_f = sim_to_yup(V[T].reshape(-1, 3))
-            v0, v1, v2 = P_f[0::3], P_f[1::3], P_f[2::3]
-            fn = np.cross(v1 - v0, v2 - v0)
-            fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-6)
-            P_y = P_f
-            N_y = np.repeat(fn, 3, axis=0)
-            I_r = np.arange(len(P_y), dtype=np.uint32)
+        P_y = sim_to_yup(V)
+        I_r = T.ravel()
+        N_y = compute_smooth_normals(P_y, I_r)
 
-        U_r = np.stack([P_y[:, 0] * 0.8 + P_y[:, 2] * 0.4, P_y[:, 1] * 0.9], axis=-1).astype(np.float32)
+        # Clean isometric UV projection (top-down XZ for horizontal crowns + side projection -> zero stretched bands!)
+        is_top = np.abs(N_y[:, 1]) > 0.55
+        u_top = P_y[:, 0] * 0.85
+        v_top = P_y[:, 2] * 0.85
+        u_side = (P_y[:, 0] + P_y[:, 2]) * 0.65
+        v_side = P_y[:, 1] * 0.85
+        U_r = np.stack([np.where(is_top, u_top, u_side), np.where(is_top, v_top, v_side)], axis=-1).astype(np.float32)
         up_f = np.clip((N_y[:, 1] - 0.32) / 0.55, 0.0, 1.0) ** 1.4
-        # Realistic darkened capillary wet-rock splash collar (0..0.38m above local stream surface!)
+        # Realistic darkened capillary wet-rock splash collar (keep submerged river pebbles sunlit & readable through clear water!)
         wz_loc = creek_water_height_sim(cx)
-        splash_wet = np.clip(1.0 - np.maximum(0.0, P_y[:, 1] - wz_loc) / 0.38, 0.0, 1.0) * wet_dark
-        shade = float(rng_s.uniform(0.72, 1.15)) * (1.0 - 0.58 * splash_wet)
-        C_r = np.ones((len(P_y), 4), dtype=np.float32)
-        m_cap = np.clip(moss_amt * up_f * (1.0 - 0.72 * np.clip(wz_loc - P_y[:, 1] + 0.08, 0.0, 1.0)), 0.0, 0.88)
-        C_r[:, 0] = (0.78 * shade) * (1.0 - m_cap) + 0.065 * m_cap
-        C_r[:, 1] = (0.76 * shade) * (1.0 - m_cap) + 0.145 * m_cap
-        C_r[:, 2] = (0.73 * shade) * (1.0 - m_cap) + 0.032 * m_cap
+        splash_wet = np.clip(1.0 - np.maximum(0.0, P_y[:, 1] - wz_loc) / 0.34, 0.0, 1.0) * wet_dark
+        if is_cobble:
+            # Varied light Yosemite granite, warm golden quartz & pale river-tan tumbled cobbles!
+            tone_r = float(rng_s.uniform(0.76, 1.24))
+            warm_k = float(rng_s.uniform(-0.08, 0.12))
+            shade = tone_r * (1.0 - 0.24 * splash_wet)
+            C_r = np.ones((len(P_y), 4), dtype=np.float32)
+            m_cap = np.clip(moss_amt * up_f * (1.0 - 0.85 * np.clip(wz_loc - P_y[:, 1] + 0.06, 0.0, 1.0)), 0.0, 0.65)
+            C_r[:, 0] = np.clip((0.86 + warm_k) * shade * (1.0 - m_cap) + 0.075 * m_cap, 0.12, 0.98)
+            C_r[:, 1] = np.clip((0.82 + warm_k * 0.4) * shade * (1.0 - m_cap) + 0.155 * m_cap, 0.12, 0.96)
+            C_r[:, 2] = np.clip((0.76 - warm_k * 0.6) * shade * (1.0 - m_cap) + 0.038 * m_cap, 0.10, 0.94)
+        else:
+            shade = float(rng_s.uniform(0.74, 1.16)) * (1.0 - 0.44 * splash_wet)
+            C_r = np.ones((len(P_y), 4), dtype=np.float32)
+            m_cap = np.clip(moss_amt * up_f * (1.0 - 0.72 * np.clip(wz_loc - P_y[:, 1] + 0.08, 0.0, 1.0)), 0.0, 0.86)
+            C_r[:, 0] = (0.80 * shade) * (1.0 - m_cap) + 0.065 * m_cap
+            C_r[:, 1] = (0.78 * shade) * (1.0 - m_cap) + 0.145 * m_cap
+            C_r[:, 2] = (0.75 * shade) * (1.0 - m_cap) + 0.032 * m_cap
         # Small river cobbles go into MicroMid/RiverCobbles (pass-through wading + 68m HW cull); big boulders stay solid in tiled SierraBoulders!
         (grid_cobbles if is_cobble else grid_rocks).get(cx, cy).add_chunk(P_y, N_y, U_r, I_r, C_r)
 
@@ -686,57 +690,31 @@ def build_terrain_stream_bridge_and_peaks(
         wet_d = 1.0 if (gz - wz) < 0.24 else 0.35
         add_faceted_rock(x, y, gz - rad * 0.26, rad * rng_s.uniform(0.9, 1.4), rad * rng_s.uniform(0.75, 1.2), rad * rng_s.uniform(0.55, 0.85), moss_a, wet_d, is_cobble=False)
 
-    # B) 420 stream-worn submerged granite cobbles + 42 emergent mid-stream mossy rapids boulders!
-    for idx_c in range(462):
-        x = float(rng_s.uniform(-42.0, 42.0))
+    # B) 1,050 stream-worn submerged sunlit granite cobbles + 42 emergent mid-stream mossy rapids boulders!
+    for idx_c in range(1092):
+        # Concentrate dense colorful river pebbles along the scenic waterfall + bridge corridor (-24..+18m)!
+        x = float(rng_s.uniform(-24.0, 18.0)) if (idx_c >= 42 and idx_c < 620) else float(rng_s.uniform(-42.0, 42.0))
         cy, hw = creek_center_y(x), creek_half_width(x)
-        y = cy + float(rng_s.uniform(-hw * 0.86, hw * 0.86))
+        y = cy + float(rng_s.uniform(-hw * 0.88, hw * 0.88))
         gz = terrain.sample(x, y)
         wz = creek_water_height_sim(x)
         if idx_c < 42 and abs(x - bx_br) > 3.2:
-            # Emergent mossy rapids boulder breaking through the mountain stream surface -> generates whitewater foam!
             rad = float(rng_s.uniform(0.32, 0.72))
             bz_r = wz - rad * 0.28
-            add_faceted_rock(x, y, bz_r, rad * 1.25, rad * 1.0, rad * 0.82, moss_amt=0.72, wet_dark=0.82, is_cobble=False)
+            add_faceted_rock(x, y, bz_r, rad * 1.25, rad * 1.0, rad * 0.82, moss_amt=0.72, wet_dark=0.62, is_cobble=False)
             emergent_boulders.append((x, y, rad * 1.15))
         else:
-            rad = float(rng_s.uniform(0.08, 0.28))
-            add_faceted_rock(x, y, gz + rad * 0.14, rad * rng_s.uniform(1.0, 1.45), rad * rng_s.uniform(0.8, 1.2), rad * rng_s.uniform(0.45, 0.68), moss_amt=0.18, wet_dark=0.90, is_cobble=True)
+            rad = float(rng_s.uniform(0.07, 0.26))
+            add_faceted_rock(x, y, gz + rad * 0.14, rad * rng_s.uniform(1.0, 1.45), rad * rng_s.uniform(0.8, 1.2), rad * rng_s.uniform(0.38, 0.62), moss_amt=0.10, wet_dark=0.25, is_cobble=True)
 
-    # B2) UPSTREAM TIERED GRANITE WATERFALL LEDGE & AERATED CASCADE SHEETS (x ~ -18.5 .. -13.2 m!)
+    # B2) UPSTREAM TIERED GRANITE WATERFALL LEDGE BOULDERS (x ~ -19.5 .. -13.0 m — pure clear cascading stream, ZERO opaque white planes!)
     for wl_i in range(28):
         wx_l = float(rng_s.uniform(-19.5, -13.0))
         cy_l, hw_l = creek_center_y(wx_l), creek_half_width(wx_l)
         wy_l = cy_l + float(rng_s.uniform(-hw_l * 1.18, hw_l * 1.18))
         gz_l = terrain.sample(wx_l, wy_l)
         rad_l = float(rng_s.uniform(0.45, 1.15))
-        add_faceted_rock(wx_l, wy_l, gz_l - rad_l * 0.18, rad_l * 1.3, rad_l * 1.1, rad_l * 0.78, moss_amt=0.82, wet_dark=1.0, is_cobble=False)
-
-    # Sculpted curved tumbling aerated whitewater cascade ribbons plunging down the 1.35m granite waterfall shelf!
-    for rib_i, v_rib in enumerate((-0.42, -0.05, 0.34)):
-        nx_r, ny_r = 22, 6
-        xs_r = np.linspace(-18.6, -13.0, nx_r, dtype=np.float32)
-        w_rib = 0.62 if rib_i == 1 else 0.44
-        Pr, Ur, Cr = [], [], []
-        for xi in xs_r:
-            xff = float(xi)
-            cy_r, hw_r = creek_center_y(xff), creek_half_width(xff)
-            wz_r = creek_water_height_sim(xff)
-            # Aerated whitewater foam peaks right over the steepest cascade drop (-17.5..-14.2)!
-            drop_k = math.exp(-(((xff + 15.8) / 2.1) ** 2))
-            for ji in range(ny_r):
-                vf = (ji / float(ny_r - 1)) * 2.0 - 1.0
-                wy_r = cy_r + v_rib * hw_r + vf * w_rib
-                arch_z = 0.055 * (1.0 - vf * vf) * drop_k + 0.018 * math.sin(xff * 3.8 + vf * 4.0)
-                Pr.append([xff, wz_r + 0.025 + arch_z, -wy_r])
-                Ur.append([xff * 0.6, vf * 0.5 + 0.5])
-                aer = 0.72 + 0.28 * drop_k * (1.0 - 0.5 * vf * vf)
-                Cr.append([0.84 * aer, 0.94 * aer, 0.98 * aer, 1.0])
-        PR = np.asarray(Pr, np.float32); UR = np.asarray(Ur, np.float32); CR = np.asarray(Cr, np.float32)
-        ii_r, jj_r = np.meshgrid(np.arange(nx_r - 1, dtype=np.uint32), np.arange(ny_r - 1, dtype=np.uint32), indexing="ij")
-        Ir = np.stack([(ii_r * ny_r + jj_r).ravel(), ((ii_r + 1) * ny_r + jj_r).ravel(), ((ii_r + 1) * ny_r + jj_r + 1).ravel(),
-                       (ii_r * ny_r + jj_r).ravel(), ((ii_r + 1) * ny_r + jj_r + 1).ravel(), (ii_r * ny_r + jj_r + 1).ravel()], axis=-1).ravel()
-        mb_cascade.add_chunk(PR, compute_smooth_normals(PR, Ir), UR, Ir, CR)
+        add_faceted_rock(wx_l, wy_l, gz_l - rad_l * 0.18, rad_l * 1.3, rad_l * 1.1, rad_l * 0.78, moss_amt=0.80, wet_dark=0.78, is_cobble=False)
 
     # B3) 4 MOSSY WEATHERED CREEK LOG JAMS WEDGED NATURALLY ACROSS STREAM BOULDERS!
     for jx, jyaw, jlen, jrad in [(-24.5, 1.15, 5.8, 0.22), (-10.8, 1.92, 5.2, 0.20), (14.2, 1.28, 6.0, 0.24), (27.0, 1.85, 5.5, 0.21)]:
@@ -766,8 +744,8 @@ def build_terrain_stream_bridge_and_peaks(
         Cj[:, 2] = 0.48 * (1.0 - up_j) + 0.028 * up_j
         mb_log.add_chunk(Pj, Nj, UVj.reshape(-1, 2), Ij, Cj)
 
-    # 3) HIGH-RES RIFFLED ALPINE MOUNTAIN STREAM SURFACE!
-    WX, WY = 220, 18
+    # 3) HIGH-RES SILKY-SMOOTH CRYSTAL-CLEAR ALPINE STREAM SURFACE (zero Nyquist vertex zig-zags -> smooth animated shader ripples!)
+    WX, WY = 340, 22
     wxs = np.linspace(-88.0, 88.0, WX + 1, dtype=np.float32)
     vs_w = np.linspace(-1.0, 1.0, WY + 1, dtype=np.float32)
     Pw = np.zeros(((WY + 1) * (WX + 1), 3), dtype=np.float32)
@@ -778,17 +756,13 @@ def build_terrain_stream_bridge_and_peaks(
         for xf in wxs:
             xff = float(xf)
             cy = creek_center_y(xff)
-            hw = creek_half_width(xff) * 1.16  # Tucks cleanly into rocky banks -> ZERO floating edge seam!
+            hw = creek_half_width(xff) * 1.18  # Tucks cleanly into rocky banks -> ZERO floating edge seam!
             wy = cy + vff * hw
             wz = creek_water_height_sim(xff)
-            # Crisp subtle tumbling mountain stream riffle waves!
-            riffle = (
-                0.014 * math.sin(xff * 2.1 + vff * 3.8)
-                + 0.009 * math.cos(xff * 4.4 - vff * 5.2 + 0.7)
-                + 0.005 * math.sin(xff * 8.5 + vff * 7.5)
-            ) * (1.0 - 0.65 * vff * vff)
-            Pw[idx_w] = (xff, wz + riffle, -wy)
-            Uw[idx_w] = (xff * 0.35, vff * 1.6)
+            # Gentle long-wavelength hydraulic swell only (dx=0.52m, wavelength ~6m -> 100% smooth normals!)
+            swell = (0.0038 * math.sin(xff * 0.95 + vff * 1.6) + 0.0022 * math.cos(xff * 1.55 - vff * 2.1)) * (1.0 - 0.78 * vff * vff)
+            Pw[idx_w] = (xff, wz + swell, -wy)
+            Uw[idx_w] = (xff * 0.25, vff * 1.0)
             idx_w += 1
     jj, ii = np.meshgrid(np.arange(WY, dtype=np.uint32), np.arange(WX, dtype=np.uint32), indexing="ij")
     sw = WX + 1
@@ -910,7 +884,8 @@ def build_terrain_stream_bridge_and_peaks(
         sm = (end_sf - 0.5) * (bridge_len + 0.12)
         add_oriented_box(mb_peaks, np.array([bx + fwd[0] * sm, by + fwd[1] * sm, bridge_z(end_sf) - 0.34], np.float32), np.array([bridge_w * 0.54, 0.36, 0.34], np.float32), np.array([0.28, 0.27, 0.25], np.float32), uv_scale=0.5)
 
-    # 5) TOWERING SCULPTED YOSEMITE GLACIAL GRANITE MASSIF (El Capitan / Half Dome / Cathedral Rocks rising 220-340m above the treeline!)
+    # 5) GENTLE NATURAL FORESTED SIERRA FOOTHILL RIDGELINE (exact forest_gallery_v16 / Cycles horizon!)
+    #    Eliminates the giant blurry grey Play-Doh pyramid wall so silhouetted Ponderosa crowns shine against clean sky!
     MX, MY = 200, 100
     rng_m = np.random.default_rng(9412)
     UU, VV = np.meshgrid(np.linspace(0.0, 1.0, MX + 1, dtype=np.float32), np.linspace(0.0, 1.0, MY + 1, dtype=np.float32))
@@ -931,29 +906,21 @@ def build_terrain_stream_bridge_and_peaks(
     Cm = np.ones(((MY + 1) * (MX + 1), 4), dtype=np.float32)
     idx_v = 0
     for j in range(MY + 1):
-        vf = j / float(MY); y_m = 192.0 + vf * 365.0; env_y = math.sin(vf * math.pi) ** 0.68
+        vf = j / float(MY); y_m = 240.0 + vf * 350.0; env_y = math.sin(vf * math.pi) ** 0.85
         for i in range(MX + 1):
-            uf = i / float(MX); x_m = -580.0 + uf * 1160.0
-            du_hd = uf - 0.56; hd_w = 0.055 if du_hd < 0.0 else 0.145
-            # Three iconic Yosemite monoliths: El Capitan left buttress, Half Dome sheer central monolith, Cathedral spires right!
-            massif = (
-                0.42
-                + 1.05 * math.exp(-((uf - 0.24) / 0.13) ** 2)
-                + 1.38 * math.exp(-(abs(du_hd / hd_w) ** 2.4)) * (0.55 + 0.45 * math.exp(-((vf - 0.48) / 0.34) ** 2))
-                + 0.92 * math.exp(-((uf - 0.78) / 0.14) ** 2)
-            )
-            Pm[idx_v] = (x_m, 14.0 + env_y * massif * (145.0 * float(h[j, i]) + 72.0), -y_m)
+            uf = i / float(MX); x_m = -560.0 + uf * 1120.0
+            massif = 0.42 + 0.18 * math.exp(-((uf - 0.30) / 0.25) ** 2) + 0.14 * math.exp(-((uf - 0.72) / 0.24) ** 2)
+            Pm[idx_v] = (x_m, 10.0 + env_y * massif * (40.0 * float(h[j, i]) + 15.0), -y_m)
             Um[idx_v] = (uf * 58.0, vf * 29.0); idx_v += 1
     jj, ii = np.meshgrid(np.arange(MY, dtype=np.uint32), np.arange(MX, dtype=np.uint32), indexing="ij")
     sm = MX + 1
     Im = np.stack([(jj * sm + ii).ravel(), (jj * sm + ii + 1).ravel(), ((jj + 1) * sm + ii + 1).ravel(), (jj * sm + ii).ravel(), ((jj + 1) * sm + ii + 1).ravel(), ((jj + 1) * sm + ii).ravel()], axis=-1).ravel()
     Nm = compute_smooth_normals(Pm, Im)
     elev_m, slope_up = Pm[:, 1], np.clip(Nm[:, 1], 0.0, 1.0)
-    rock_m = np.maximum(np.clip((elev_m - 62.0) / 48.0, 0.0, 1.0), np.clip((0.78 - slope_up) / 0.24, 0.0, 1.0) * np.clip((elev_m - 26.0) / 36.0, 0.0, 1.0))
-    cliff_col = np.array([0.16, 0.175, 0.20], np.float32) * (1.0 - h.ravel()[:, None]) + np.array([0.38, 0.36, 0.34], np.float32) * h.ravel()[:, None]
-    base_col = np.array([0.040, 0.068, 0.032], np.float32) * (1.0 - rock_m[:, None]) + cliff_col * rock_m[:, None]
-    snow_m = np.clip((elev_m - 175.0) / 60.0, 0.0, 1.0) * np.clip((slope_up - 0.50) / 0.26, 0.0, 1.0)
-    Cm[:, :3] = base_col * (1.0 - snow_m[:, None]) + np.array([0.78, 0.80, 0.85], np.float32) * snow_m[:, None]
+    rock_m = np.clip((0.76 - slope_up) / 0.26, 0.0, 1.0) * np.clip((elev_m - 24.0) / 22.0, 0.0, 1.0)
+    cliff_col = np.array([0.16, 0.175, 0.20], np.float32) * (1.0 - h.ravel()[:, None]) + np.array([0.34, 0.33, 0.32], np.float32) * h.ravel()[:, None]
+    base_col = np.array([0.032, 0.056, 0.028], np.float32) * (1.0 - rock_m[:, None]) + cliff_col * rock_m[:, None]
+    Cm[:, :3] = base_col
     mb_peaks.add_chunk(Pm, Nm, Um, Im, Cm)
 
     # 6) BACKCOUNTRY CAMP STORY PROPS (Weathered Canvas A-Frame Tent, Hewn Firewood Bench Logs & Glowing Brass Camp Lanterns!)
@@ -1074,6 +1041,22 @@ def sweep_3species_trees_and_roots(
     n_fg = int(data["n_fg_trees"][0])
     IH, IW = bark_hgt.shape
 
+    # Pre-index live foliage shoot positions per foreground Incense Cedar so naturally self-pruned
+    # bare lower branches (below the live skirt or >1.25m from any shoot) are pruned cleanly instead of floating bare sticks!
+    cedar_shoots_by_tid: dict[int, np.ndarray] = {}
+    cedar_min_z: dict[int, float] = {}
+    if "shoot_pos" in data and "shoot_tree_ids" in data and "shoot_species" in data:
+        sh_p_all = data["shoot_pos"]
+        sh_tid_all = data["shoot_tree_ids"]
+        sh_sp_all = data["shoot_species"]
+        c_mask = (sh_sp_all == SP_CEDAR) & (sh_tid_all < n_fg)
+        for c_tid in np.unique(sh_tid_all[c_mask]):
+            pts_c = sh_p_all[c_mask & (sh_tid_all == c_tid)]
+            if len(pts_c) > 0:
+                t_int = int(c_tid)
+                cedar_shoots_by_tid[t_int] = pts_c
+                cedar_min_z[t_int] = float(pts_c[:, 2].min())
+
     for b_idx in range(len(starts)):
         tid = int(tree_ids[b_idx])
         order = int(orders[b_idx])
@@ -1092,6 +1075,15 @@ def sweep_3species_trees_and_roots(
             continue
         pts = pts_all[s0 : s0 + k]
         rads = rads_all[s0 : s0 + k]
+        if sp == SP_CEDAR and order >= 1 and not is_root and not is_dead and not is_batch:
+            sh_c = cedar_shoots_by_tid.get(tid)
+            if sh_c is not None:
+                tip_pt = pts[-1]
+                if float(tip_pt[2]) < cedar_min_z[tid] - 0.15:
+                    continue
+                d2_min = float(np.sum((sh_c - tip_pt[None, :]) ** 2, axis=-1).min())
+                if d2_min > 1.25 * 1.25:
+                    continue
 
         if order == 0:
             if is_root:
@@ -1132,8 +1124,9 @@ def sweep_3species_trees_and_roots(
         angs = np.linspace(0.0, 2.0 * math.pi, n_sides + 1, dtype=np.float32)
         ca, sa = np.cos(angs), np.sin(angs)
         uf_arr = np.linspace(0.0, 1.0, n_sides + 1, dtype=np.float32)
-        u_tiles = max(1.0, round(float(rads[0]) * 2.0 * math.pi / 1.65)) if (order == 0 and not is_root) else 1.0
-        do_disp = (order == 0 and not is_root and tid < 20 and sp == SP_PINE)
+        u_tiles = max(1.0, round(float(rads[0]) * (0.62 if sp == SP_CEDAR else 1.0) * 2.0 * math.pi / 1.50)) if (order == 0 and not is_root) else 1.0
+        # Enable sculptural 3D Gate-3 bark vertex displacement across ALL foreground hero trunks (Pine, Cedar & Oak)!
+        do_disp = (order == 0 and not is_root and tid < 28)
 
         V_sim = np.zeros((k, n_sides + 1, 3), dtype=np.float32)
         UV = np.zeros((k, n_sides + 1, 2), dtype=np.float32)
@@ -1157,18 +1150,27 @@ def sweep_3species_trees_and_roots(
             v_vec = np.cross(t_cur, u_vec); v_vec /= max(float(np.linalg.norm(v_vec)), 1e-6)
 
             r_i = float(rads[i])
-            vv = float(s_cum[i]) / (1.85 if sp == SP_PINE else 2.20)
+            if order == 0 and not is_root and sp == SP_CEDAR:
+                # Realistic tall stately Sierra conifer proportions (eliminates bloated 3m-wide Hershey-kiss cones!)
+                r_i *= 0.62
+            if order >= 1 and not is_root:
+                # Taper ALL live & dead branch tips smoothly to a closed point (zero blunt/hollow pipe ends in macro close-ups!)
+                if i == k - 1:
+                    r_i = min(r_i, 0.004)
+                elif i == k - 2 and k >= 4:
+                    r_i = min(r_i, r_i * 0.62)
+                if sp == SP_CEDAR and order == 1 and not is_dead:
+                    # Slenderize over-thick lower Incense Cedar limbs so they drape gracefully beneath cedar lace
+                    r_i *= 0.72
+            vv = float(s_cum[i]) / (1.72 if sp in (SP_PINE, SP_CEDAR) else 1.90)
             radial = u_vec[None, :] * ca[:, None] + v_vec[None, :] * sa[:, None]
             z_above = float(pts[i, 2]) - gz_base
-            if order == 0 and not is_root and z_above < 3.2:
-                # CONTINUOUSLY WELDED ANATOMICAL ROOT-BUTTRESS FLARE!
-                # Computes world azimuth of each ring vertex and aligns deep outward buttress lobes
-                # directly onto the tree's exact root-mound azimuths (lobe_n_b, lobe_ph_b) -> zero tube-in-cylinder seam!
-                root_t = max(0.0, 1.0 - max(0.0, z_above) / 3.2) ** 1.65
+            if order == 0 and not is_root and z_above < 2.6:
+                # Cycles forest_gallery_v16 subtle organic 5-lobe anatomical root flare (ZERO cartoon elephant-foot cones!)
+                root_t = max(0.0, 1.0 - max(0.0, z_above) / 2.6) ** 1.60
                 w_az = np.arctan2(radial[:, 1], radial[:, 0])
                 lobe_wave = np.cos(lobe_n_b * w_az + lobe_ph_b)
-                # Positive lobe crests flare boldly outward (+55% at ground line!) while concave hollows sweep gently inward!
-                buttress_gain = (0.58 if sp == SP_CEDAR else 0.46) * (0.45 + 0.55 * np.maximum(-0.35, lobe_wave))
+                buttress_gain = (0.20 if sp == SP_CEDAR else 0.16) * (0.45 + 0.55 * np.maximum(-0.35, lobe_wave))
                 flute = 1.0 + root_t * buttress_gain
             elif is_root:
                 # Subtle organic lumpy gnarled cross-section along exposed surface roots!
@@ -1198,32 +1200,40 @@ def sweep_3species_trees_and_roots(
         N_g[:, 0, :] = sn; N_g[:, n_sides, :] = sn
         N = N_g.reshape(-1, 3)
 
-        # AGE-, RADIUS-, FIRE-CHAR-, & MOSS-COUPLED VERTEX COLORING (Closes Gate 4 -> Gate 3 loop!)
+        # AGE-, RADIUS-, FIRE-CHAR-, & APERIODIC WEATHERING VERTEX COLORING (matches Cycles forest_gallery_v16!)
         C = np.ones((len(P), 4), dtype=np.float32)
         z_local = V_sim[:, :, 2].reshape(-1) - gz_base
         r_vert = np.repeat(rads, stride)
+        wx_v, wy_v, wz_v = V_sim[:, :, 0].reshape(-1), V_sim[:, :, 1].reshape(-1), V_sim[:, :, 2].reshape(-1)
+        w_mod = np.clip(1.0 + 0.10 * np.sin(wx_v * 0.75 + wz_v * 0.42 + tid * 1.3) * np.cos(wy_v * 0.82 - wz_v * 0.37) + 0.05 * np.sin(wx_v * 2.1 - wy_v * 1.9 + wz_v * 1.15), 0.84, 1.14)
+        C[:, 0] *= w_mod; C[:, 1] *= w_mod; C[:, 2] *= w_mod
         if not is_dead:
-            # 1) Real simulated uphill wildfire char collar strictly from tr_state["fire_char_h"]!
-            if char_h > 0.15 and not is_root:
-                # Higher char on uphill (+Y) side of trunk (authentic Sierra wildfire physics!)
-                uphill = np.clip(-N[:, 2] * 0.45 + 0.55, 0.15, 1.0)
-                char_eff = np.clip(1.0 - z_local / np.maximum(0.25, char_h * (0.65 + 0.55 * uphill)), 0.0, 1.0) ** 1.7
-                C[:, 0] *= (1.0 - 0.72 * char_eff)
-                C[:, 1] *= (1.0 - 0.74 * char_eff)
-                C[:, 2] *= (1.0 - 0.76 * char_eff)
-            # 2) Young thin upper-trunk / branch bark shifts cooler & slightly darker greyish-brown!
+            # 1) Authentic Sierra weathered/wildfire-charred lower trunk collar (0..2.2m, matching Cycles forest_gallery_v16!)
+            if order == 0 and not is_root:
+                eff_char = max(char_h, 1.65)
+                uphill = np.clip(-N[:, 2] * 0.45 + 0.55, 0.25, 1.0)
+                char_eff = np.clip(1.0 - np.maximum(0.0, z_local) / np.maximum(0.35, eff_char * (0.68 + 0.45 * uphill)), 0.0, 1.0) ** 1.65
+                char_str = 0.72 if char_h > 0.15 else 0.44
+                C[:, 0] *= (1.0 - char_str * char_eff)
+                C[:, 1] *= (1.0 - (char_str + 0.02) * char_eff)
+                C[:, 2] *= (1.0 - (char_str + 0.04) * char_eff)
+            # 2) Young thin upper-trunk / branch bark shifts cooler & darker shaded brown!
             if sp == SP_PINE and not is_root:
                 young = np.clip((0.18 - r_vert) / 0.14, 0.0, 1.0)
                 C[:, 0] *= (1.0 - 0.24 * young)
                 C[:, 1] *= (1.0 - 0.16 * young)
                 C[:, 2] *= (1.0 - 0.08 * young)
-            # 3) Velvet emerald moss creeping across top surfaces of exposed gnarled roots & damp lower collars!
-            if is_root or (order == 0 and moss_loc > 0.22):
-                up_n = np.clip((N[:, 1] - 0.35) / 0.55, 0.0, 1.0) if is_root else np.clip(1.0 - np.maximum(0.0, z_local) / 0.85, 0.0, 1.0) * np.clip(-N[:, 2] * 0.6 + 0.5, 0.0, 1.0)
-                m_b = np.clip(up_n * (moss_loc * 1.35 + (0.30 if is_root else 0.0)), 0.0, 0.80)
-                C[:, 0] = C[:, 0] * (1.0 - m_b) + 0.085 * m_b
-                C[:, 1] = C[:, 1] * (1.0 - m_b) + 0.195 * m_b
-                C[:, 2] = C[:, 2] * (1.0 - m_b) + 0.042 * m_b
+            elif sp == SP_CEDAR and order >= 1 and not is_root:
+                C[:, 0] *= 0.56
+                C[:, 1] *= 0.58
+                C[:, 2] *= 0.62
+            # 3) Subtle muted woodland moss on exposed roots & damp lower collars (zero neon paint!)
+            if is_root or (order == 0 and moss_loc > 0.35):
+                up_n = np.clip((N[:, 1] - 0.35) / 0.55, 0.0, 1.0) if is_root else np.clip(1.0 - np.maximum(0.0, z_local) / 0.65, 0.0, 1.0) * np.clip(-N[:, 2] * 0.6 + 0.5, 0.0, 1.0)
+                m_b = np.clip(up_n * (moss_loc * 0.85 + (0.22 if is_root else 0.0)), 0.0, 0.55)
+                C[:, 0] = C[:, 0] * (1.0 - m_b) + 0.055 * m_b
+                C[:, 1] = C[:, 1] * (1.0 - m_b) + 0.098 * m_b
+                C[:, 2] = C[:, 2] * (1.0 - m_b) + 0.028 * m_b
         # 4) ICONIC YOSEMITE NEON-CHARTREUSE WOLF LICHEN (Letharia vulpina) above winter snowline (z > 2.2m) on shaded north bark & snags!
         if not is_root and (order == 0 or is_dead):
             snow_m = np.clip((z_local - 2.15) / 1.4, 0.0, 1.0) * np.clip((11.5 - z_local) / 4.5, 0.25, 1.0)
@@ -1355,210 +1365,33 @@ def build_3species_canopies(
     mb_alder_boughs: list[MeshBuilder],  # 3 prototypes (12..14)
 ) -> list[tuple[int, list[float], list[float], float]]:
     rng = np.random.default_rng(7701)
-    golden_angle = 2.399963229728653
 
-    # A) 6 Compound 4-Twig Ponderosa Pine Cluster Prototypes (proto indices 0..5, ~640 crisp 3D needle tris each!)
-    pine_pal = [
-        (np.array([0.011, 0.032, 0.009], np.float32), np.array([0.032, 0.064, 0.016], np.float32), 0.04),
-        (np.array([0.013, 0.038, 0.010], np.float32), np.array([0.040, 0.074, 0.019], np.float32), 0.06),
-        (np.array([0.018, 0.048, 0.012], np.float32), np.array([0.058, 0.096, 0.024], np.float32), 0.06),
-        (np.array([0.022, 0.056, 0.014], np.float32), np.array([0.072, 0.110, 0.028], np.float32), 0.08),
-        (np.array([0.028, 0.064, 0.016], np.float32), np.array([0.098, 0.132, 0.038], np.float32), 0.07),
-        (np.array([0.020, 0.052, 0.013], np.float32), np.array([0.068, 0.104, 0.026], np.float32), 0.15),
-    ]
-    col_twig = np.array([0.068, 0.038, 0.018], np.float32)
-    col_sheath = np.array([0.112, 0.074, 0.038], np.float32)
-    col_aged = np.array([0.138, 0.082, 0.028], np.float32)
+    # Pure-procedural 3D woody twig + curved cambered multi-plane botanical boughs with volumetric crown normals
+    # mapped to 4x 1024^2 alpha-masked RGBA+Normal botanical atlases (Ada Hardware 4-State OMM accelerated!)
+    build_botanical_bough_prototypes(
+        mb_pine_boughs, mb_cedar_boughs, mb_oak_boughs, mb_alder_boughs,
+        sim_to_yup, compute_smooth_normals,
+    )
 
-    for p_idx, (c_lo, c_hi, aged_prob) in enumerate(pine_pal):
-        bp, bi, bc = [], [], []
-        vc = 0
-
-        def add_sub_twig(origin: np.ndarray, axis_dir: np.ndarray, length: float, n_fasc: int):
-            nonlocal vc
-            d = axis_dir / max(float(np.linalg.norm(axis_dir)), 1e-6)
-            rf = np.array([1.0, 0.0, 0.0], np.float32) if abs(d[0]) < 0.85 else np.array([0.0, 1.0, 0.0], np.float32)
-            u_a = np.cross(d, rf); u_a /= max(float(np.linalg.norm(u_a)), 1e-6)
-            v_a = np.cross(d, u_a)
-            bu, bv = float(rng.uniform(-0.045, 0.045)), float(rng.uniform(-0.035, 0.050))
-            base_vc = vc
-            for s in range(3):
-                f = s / 2.0
-                c_pt = origin + d * (f * length) + u_a * (bu * f * f) + v_a * (bv * f * f)
-                r_tw = 0.009 * (1.0 - 0.5 * f)
-                for a in (0.0, 2.0944, 4.1888):
-                    bp.append(c_pt + (u_a * math.cos(a) + v_a * math.sin(a)) * r_tw)
-                    bc.append([col_twig[0], col_twig[1], col_twig[2], 1.0]); vc += 1
-            for s in range(2):
-                for k_s in range(3):
-                    kn = (k_s + 1) % 3
-                    bi.extend([base_vc + s * 3 + k_s, base_vc + s * 3 + kn, base_vc + (s + 1) * 3 + kn, base_vc + s * 3 + k_s, base_vc + (s + 1) * 3 + kn, base_vc + (s + 1) * 3 + k_s])
-            for fi in range(n_fasc):
-                tf = 0.18 + 0.82 * (fi / float(max(1, n_fasc - 1))) ** 0.82
-                az = fi * golden_angle + float(rng.uniform(-0.24, 0.24))
-                b_pt = origin + d * (tf * length) + u_a * (bu * tf * tf) + v_a * (bv * tf * tf)
-                cone_a = math.radians(68.0 * (1.0 - 0.58 * tf) + float(rng.uniform(-12.0, 12.0)))
-                fdir = d * math.cos(cone_a) + (u_a * math.cos(az) + v_a * math.sin(az)) * math.sin(cone_a)
-                fdir /= max(float(np.linalg.norm(fdir)), 1e-6)
-                for ni in range(3):
-                    n_az, n_ca = az + (ni - 1) * float(rng.uniform(0.16, 0.26)), cone_a + float(rng.uniform(-0.12, 0.12))
-                    n_len = float(rng.uniform(0.20, 0.30) * (0.85 + 0.28 * math.sin(tf * math.pi)))
-                    ndir = d * math.cos(n_ca) + (u_a * math.cos(n_az) + v_a * math.sin(n_az)) * math.sin(n_ca)
-                    ndir /= max(float(np.linalg.norm(ndir)), 1e-6)
-                    p_v = np.cross(ndir, d); pl = float(np.linalg.norm(p_v))
-                    p_v = (p_v / pl if pl > 1e-4 else u_a) * float(rng.uniform(0.0028, 0.0040))
-                    p0 = b_pt + fdir * 0.012
-                    p1 = p0 + ndir * (n_len * 0.54) + np.array([0.0, 0.0, -0.010], np.float32)
-                    p2 = p0 + ndir * n_len + np.array([0.0, 0.0, -0.032], np.float32)
-                    # Clean 2-triangle bent needle (4 verts instead of 5 -> 33% faster RT intersection, identical arched 3D silhouette!)
-                    bp.extend([p0 - p_v, p0 + p_v, p1, p2])
-                    bi.extend([vc, vc + 1, vc + 2, vc + 1, vc + 3, vc + 2])
-                    if rng.random() < aged_prob and tf < 0.55:
-                        c_b = col_aged * float(rng.uniform(0.82, 1.15)); c_t = c_b * 1.12
-                    else:
-                        mt = float(rng.uniform(0.15, 0.95)) * (0.65 + 0.35 * tf)
-                        c_b = c_lo * (1.0 - mt * 0.55) + c_hi * (mt * 0.55); c_t = c_lo * (1.0 - mt) + c_hi * mt
-                    cb, cm = c_b * 0.58 + col_sheath * 0.42, 0.5 * (c_b + c_t)
-                    bc.extend([[cb[0], cb[1], cb[2], 1.0], [cb[0], cb[1], cb[2], 1.0], [cm[0], cm[1], cm[2], 1.0], [c_t[0], c_t[1], c_t[2], 1.0]])
-                    vc += 4
-
-        # Broad compound 5-twig pine cluster (~1.2m span!) so 1 TLAS instance fills an entire limb tip!
-        add_sub_twig(np.zeros(3, np.float32), np.array([0.0, 0.0, 1.0], np.float32), 0.48, 13)
-        for fk in range(4):
-            f_az = fk * (2.0 * math.pi / 4.0) + float(rng.uniform(-0.30, 0.30))
-            f_sp = math.radians(float(rng.uniform(36.0, 58.0)))
-            add_sub_twig(np.array([0.0, 0.0, float(rng.uniform(0.06, 0.22))], np.float32), np.array([math.sin(f_sp) * math.cos(f_az), math.sin(f_sp) * math.sin(f_az), math.cos(f_sp)], np.float32), float(rng.uniform(0.32, 0.44)), 10)
-        PP = sim_to_yup(np.asarray(bp, np.float32)); II = np.asarray(bi, np.uint32)
-        mb_pine_boughs[p_idx].add_chunk(PP, compute_smooth_normals(PP, II), np.zeros((len(PP), 2), np.float32), II, np.asarray(bc, np.float32))
-
-    # B) 3 High-Performance Lacy Sierra Incense Cedar Compound Spray Clusters (proto indices 6..8, 4.5x fewer micro-tris!)
-    cedar_tones = [
-        (np.array([0.018, 0.048, 0.013], np.float32), np.array([0.064, 0.104, 0.025], np.float32)),
-        (np.array([0.024, 0.058, 0.015], np.float32), np.array([0.082, 0.122, 0.029], np.float32)),
-        (np.array([0.014, 0.038, 0.011], np.float32), np.array([0.052, 0.088, 0.021], np.float32)),
-    ]
-    for ci, (cl, ch) in enumerate(cedar_tones):
-        cp, ci_l, cc = [], [], []
-        vc = 0
-        # 7 wide drooping lacy spray fronds x 9 opposing crisp feathered scale-leaflets (~504 lush tris vs 2,808!)
-        for sf_i in range(7):
-            az = sf_i * (2.0 * math.pi / 7.0) + float(rng.uniform(-0.24, 0.24))
-            sp_len = float(rng.uniform(0.52, 0.78))
-            d_f = np.array([math.cos(az) * 0.88, math.sin(az) * 0.88, float(rng.uniform(0.02, 0.42))], np.float32)
-            d_f /= max(float(np.linalg.norm(d_f)), 1e-6)
-            lat_f = np.array([-math.sin(az), math.cos(az), 0.0], np.float32)
-            for k_seg in range(9):
-                tf = (k_seg + 0.5) / 9.0
-                orig = d_f * (sp_len * tf) + np.array([0.0, 0.0, -0.22 * tf * tf], np.float32)
-                for sgn in (-1.0, 1.0):
-                    sub_l = (0.095 + 0.145 * math.sin(tf * math.pi)) * float(rng.uniform(0.80, 1.25))
-                    sd = lat_f * sgn * 0.74 + d_f * 0.66 + np.array([0.0, 0.0, -0.28], np.float32)
-                    sd /= max(float(np.linalg.norm(sd)), 1e-6)
-                    sw_v = np.cross(sd, np.array([0.0, 0.0, 1.0], np.float32)); sw_v /= max(float(np.linalg.norm(sw_v)), 1e-6)
-                    for l_j in range(2):
-                        lf = 0.22 + 0.52 * l_j
-                        po = orig + sd * (sub_l * lf)
-                        twig_l = max(0.036, sub_l * 0.58 * (1.0 - 0.28 * lf))
-                        w_f = 0.010  # Crisp feathery 2cm cedar spray blade (zero blocky fans, zero 5mm ray-aliasing!)
-                        for ls in (-1.0, 1.0):
-                            ld = sd * 0.65 + sw_v * ls * 0.76 + np.array([0.0, 0.0, -0.18], np.float32)
-                            ld /= max(float(np.linalg.norm(ld)), 1e-6)
-                            lw = np.cross(ld, np.array([0.0, 0.0, 1.0], np.float32)); lw /= max(float(np.linalg.norm(lw)), 1e-6)
-                            v0 = po
-                            v1 = po + ld * (twig_l * 0.5) + lw * w_f
-                            v2 = po + ld * twig_l + np.array([0.0, 0.0, -0.010], np.float32)
-                            v3 = po + ld * (twig_l * 0.5) - lw * w_f
-                            cp.extend([v0, v1, v2, v3])
-                            ci_l.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
-                            c_b = cl * (0.76 + 0.34 * tf); c_t = ch * (0.82 + 0.28 * tf)
-                            cc.extend([[c_b[0], c_b[1], c_b[2], 1.0], [c_b[0], c_b[1], c_b[2], 1.0], [c_t[0], c_t[1], c_t[2], 1.0], [c_b[0], c_b[1], c_b[2], 1.0]])
-                            vc += 4
-        CP = sim_to_yup(np.asarray(cp, np.float32)); CI = np.asarray(ci_l, np.uint32)
-        mb_cedar_boughs[ci].add_chunk(CP, compute_smooth_normals(CP, CI), np.zeros((len(CP), 2), np.float32), CI, np.asarray(cc, np.float32))
-
-    # C) 3 Compound California Black Oak Lobed Broadleaf Clusters (proto indices 9..11, 7-pt lobed silhouette = 30% faster!)
-    oak_tones = [
-        (np.array([0.042, 0.088, 0.018], np.float32), np.array([0.118, 0.155, 0.032], np.float32)),
-        (np.array([0.068, 0.102, 0.020], np.float32), np.array([0.195, 0.178, 0.038], np.float32)),
-        (np.array([0.030, 0.068, 0.015], np.float32), np.array([0.086, 0.125, 0.025], np.float32)),
-    ]
-    for oi, (ol, oh) in enumerate(oak_tones):
-        op, oi_l, oc = [], [], []
-        vc = 0
-        for _ in range(54):
-            lc = np.array([rng.normal(0.0, 0.34), rng.normal(0.0, 0.34), rng.uniform(-0.16, 0.36)], np.float32)
-            la, lp = float(rng.uniform(0.0, 6.283)), float(rng.uniform(-0.42, 0.65))
-            d1 = np.array([math.cos(la) * math.cos(lp), math.sin(la) * math.cos(lp), math.sin(lp)], np.float32)
-            d2 = np.array([-math.sin(la), math.cos(la), 0.10], np.float32); d2 /= max(float(np.linalg.norm(d2)), 1e-6)
-            dn = np.cross(d1, d2); dn /= max(float(np.linalg.norm(dn)), 1e-6)
-            if dn[2] < 0: dn = -dn
-            lh = float(rng.uniform(0.072, 0.115))
-            wh = lh * float(rng.uniform(0.58, 0.78))
-            b_l = vc
-            op.append(lc - dn * (lh * 0.08))
-            lv = float(rng.uniform(0.76, 1.24))
-            cb_l = ol * lv; ct_l = oh * lv
-            oc.append([cb_l[0], cb_l[1], cb_l[2], 1.0])
-            n_per = 7
-            for pk in range(n_per):
-                th = pk * (2.0 * math.pi / n_per)
-                lobe = 1.0 + 0.28 * math.cos(5.0 * th)
-                op.append(lc + d1 * (math.cos(th) * lh * lobe) + d2 * (math.sin(th) * wh * lobe) + dn * (lh * 0.14 * (math.sin(th) ** 2)))
-                oc.append(ct_l.tolist() + [1.0] if pk in (0, 1, 6) else cb_l.tolist() + [1.0])
-            for pk in range(n_per):
-                oi_l.extend([b_l, b_l + 1 + pk, b_l + 1 + ((pk + 1) % n_per)])
-            vc += 1 + n_per
-        OP = sim_to_yup(np.asarray(op, np.float32)); OI = np.asarray(oi_l, np.uint32)
-        mb_oak_boughs[oi].add_chunk(OP, compute_smooth_normals(OP, OI), np.zeros((len(OP), 2), np.float32), OI, np.asarray(oc, np.float32))
-
-    # D) 3 Riparian White Alder / Creek Willow Graceful Overhanging Foliage Clusters (proto indices 12..14!)
-    alder_tones = [
-        (np.array([0.036, 0.105, 0.022], np.float32), np.array([0.108, 0.185, 0.038], np.float32)),
-        (np.array([0.048, 0.118, 0.024], np.float32), np.array([0.135, 0.210, 0.044], np.float32)),
-        (np.array([0.028, 0.088, 0.018], np.float32), np.array([0.088, 0.155, 0.032], np.float32)),
-    ]
-    for ai, (al, ah) in enumerate(alder_tones):
-        ap, ai_l, ac = [], [], []
-        vc = 0
-        for _ in range(48):
-            lc = np.array([rng.normal(0.0, 0.34), rng.normal(0.0, 0.34), rng.uniform(-0.26, 0.24)], np.float32)
-            la, lp = float(rng.uniform(0.0, 6.283)), float(rng.uniform(-0.55, 0.35))
-            d1 = np.array([math.cos(la) * math.cos(lp), math.sin(la) * math.cos(lp), math.sin(lp)], np.float32)
-            d2 = np.array([-math.sin(la), math.cos(la), 0.06], np.float32); d2 /= max(float(np.linalg.norm(d2)), 1e-6)
-            dn = np.cross(d1, d2); dn /= max(float(np.linalg.norm(dn)), 1e-6)
-            if dn[2] < 0: dn = -dn
-            lh = float(rng.uniform(0.065, 0.105)); wh = lh * 0.42  # Slender pointed creekside alder/willow leaf!
-            lv = float(rng.uniform(0.78, 1.24))
-            cb_a = (al * lv).tolist() + [1.0]; ct_a = (ah * lv).tolist() + [1.0]
-            ap.extend([lc, lc + d1 * (lh * 0.45) + d2 * wh + dn * 0.008, lc + d1 * lh - dn * 0.012, lc + d1 * (lh * 0.45) - d2 * wh + dn * 0.008])
-            ai_l.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
-            ac.extend([cb_a, cb_a, ct_a, cb_a]); vc += 4
-        AP = sim_to_yup(np.asarray(ap, np.float32)); AI = np.asarray(ai_l, np.uint32)
-        mb_alder_boughs[ai].add_chunk(AP, compute_smooth_normals(AP, AI), np.zeros((len(AP), 2), np.float32), AI, np.asarray(ac, np.float32))
-
-    # Instance across ALL real 4-species simulated compound cluster shoots (~25k..38k total -> 5x FASTER RT + FULLER crowns!)
+    # Keep 100% of ALL shoots within 45m of camp/creek (ZERO bare foreground branches!) + 18k far hillside shoots (~53k total!)
     spos, sdir, sscl, svar, stids, ssp = (
         data["shoot_pos"], data["shoot_dir"], data["shoot_scl"], data["shoot_var"], data["shoot_tree_ids"], data["shoot_species"]
     )
-    n_fg = int(data["n_fg_trees"][0])
-    n_s = len(spos)
-    target_inst = 38000
-    fg_idx = np.where(stids < n_fg)[0]
-    bg_idx = np.where(stids >= n_fg)[0]
-    if len(fg_idx) + len(bg_idx) > target_inst:
-        keep_bg = min(len(bg_idx), int(target_inst * 0.56))
-        keep_fg = min(len(fg_idx), target_inst - keep_bg)
-        if len(bg_idx) > keep_bg:
-            bg_idx = rng.choice(bg_idx, size=keep_bg, replace=False)
-        if len(fg_idx) > keep_fg:
-            fg_idx = rng.choice(fg_idx, size=keep_fg, replace=False)
-        sel = np.concatenate([fg_idx, bg_idx])
-    else:
-        sel = np.arange(n_s)
+    near_mask = (np.abs(spos[:, 0]) < 48.0) & (spos[:, 1] > -42.0) & (spos[:, 1] < 58.0)
+    near_idx = np.where(near_mask)[0]
+    far_idx = np.where(~near_mask)[0]
+    keep_far = min(len(far_idx), 34000)
+    if len(far_idx) > keep_far:
+        far_idx = rng.choice(far_idx, size=keep_far, replace=False)
+    sel = np.concatenate([near_idx, far_idx])
 
     nodes = []
     for idx in sel:
         sp = int(ssp[idx])
+        sx_s, sy_s, sz_s = float(spos[idx, 0]), float(spos[idx, 1]), float(spos[idx, 2])
+        # Natural sunlit Yosemite riparian sky corridor directly over the bridge & waterfall pool (without shaving adjacent tall cedar crowns!)
+        if -16.5 < sx_s < 6.0 and abs(sy_s - creek_center_y(sx_s)) < 1.55 and sz_s < 4.5:
+            continue
         p_y = sim_to_yup(spos[idx : idx + 1])[0]
         d_y = sim_to_yup(sdir[idx : idx + 1])[0]
         dl = float(np.linalg.norm(d_y))
@@ -1569,19 +1402,66 @@ def build_3species_canopies(
         ux = np.cross(d_y, rf); ux /= max(float(np.linalg.norm(ux)), 1e-6)
         vz = np.cross(ux, d_y)
         q = quat_from_basis(ux, vz, -d_y)
-        scl_k = 1.48 if sp == SP_PINE else (1.56 if sp == SP_CEDAR else (1.52 if sp == SP_OAK else 1.46))
-        scl = round(float(sscl[idx]) * scl_k, 4)
+        # TRUE 3D opaque Ponderosa needles + lush Ada-OMM Incense Cedar lace fans + deep woodland Oak/Alder!
         if sp == SP_PINE:
-            proto_id = int(svar[idx]) % 6
+            is_near_s = abs(sx_s) < 48.0 and -42.0 < sy_s < 58.0
+            raw_s = min(float(sscl[idx]), 1.60)
+            scl = round(raw_s * (1.22 if is_near_s else 1.78) * float(rng.uniform(0.90, 1.12)), 4)
+            # Horizontal Ponderosa bough pad orientation + organic axial roll (matches Cycles forest_gallery_v16!)
+            d_hor = np.array([d_y[0], d_y[1] * 0.56 + 0.30, d_y[2]], np.float32)
+            d_hor /= max(float(np.linalg.norm(d_hor)), 1e-5)
+            rf = np.array([1.0, 0.0, 0.0], np.float32) if abs(d_hor[0]) < 0.85 else np.array([0.0, 0.0, 1.0], np.float32)
+            ux0 = np.cross(d_hor, rf); ux0 /= max(float(np.linalg.norm(ux0)), 1e-6)
+            vz0 = np.cross(ux0, d_hor)
+            roll_a = float(rng.uniform(0.0, 6.283))
+            cr_a, sr_a = math.cos(roll_a), math.sin(roll_a)
+            ux = ux0 * cr_a + vz0 * sr_a
+            vz = -ux0 * sr_a + vz0 * cr_a
+            q = quat_from_basis(ux, vz, -d_hor)
+            # Height & sun-stratified tiering -> deep dark velvety grove interior + sunlit feathery upper/outer tips!
+            sun_f = max(0.0, min(1.0, (sz_s - 5.0) / 17.0)) * 0.65 + (0.35 if sy_s < -8.0 else 0.0) + float(rng.uniform(-0.18, 0.18))
+            if sun_f < 0.32:
+                proto_id = int(svar[idx]) % 2              # Deep shadow tiers 0, 1
+            elif sun_f < 0.70:
+                proto_id = 2 + (int(svar[idx]) % 2)        # Mid Yosemite emerald tiers 2, 3
+            else:
+                proto_id = 4 + (int(svar[idx]) % 2)        # Sunlit tips / cone-bearing boughs 4, 5
+            nodes.append((proto_id, [round(float(p_y[0]), 4), round(float(p_y[1]), 4), round(float(p_y[2]), 4)], q, scl))
+            # Add 1 lush companion inner/lateral pine pad on foreground pines so crowns are full & opaque-silhouetted like forest_gallery_v16!
+            if is_near_s:
+                lat_p = p_y - d_hor * (0.48 * scl) + ux * float(rng.uniform(-0.28, 0.28)) + np.array([0.0, float(rng.uniform(-0.14, 0.16)), 0.0], np.float32)
+                q2 = quat_from_basis(vz, -ux, -d_hor)
+                p2_id = max(0, proto_id - 1) if proto_id >= 2 else proto_id
+                nodes.append((p2_id, [round(float(lat_p[0]), 4), round(float(lat_p[1]), 4), round(float(lat_p[2]), 4)], q2, round(scl * 0.94, 4)))
+            continue
         elif sp == SP_CEDAR:
-            proto_id = 6 + (int(svar[idx]) % 3)
-        elif sp == SP_OAK:
-            proto_id = 9 + (int(svar[idx]) % 3)
+            raw_s = min(float(sscl[idx]), 1.38)
+            scl = round(raw_s * 1.12 * float(rng.uniform(0.90, 1.10)), 4)
+            sun_f = max(0.0, min(1.0, (sz_s - 5.0) / 17.0)) * 0.65 + (0.35 if sy_s < -8.0 else 0.0) + float(rng.uniform(-0.18, 0.18))
+            proto_id = 6 if sun_f < 0.36 else (7 if sun_f < 0.72 else 8)
         else:
-            proto_id = 12 + (int(svar[idx]) % 3)
+            raw_s = min(float(sscl[idx]), 1.15)
+            scl_k = 0.78 if sp == SP_OAK else 0.74
+            scl = round(raw_s * scl_k * float(rng.uniform(0.90, 1.10)), 4)
+            proto_id = (9 + (int(svar[idx]) % 3)) if sp == SP_OAK else (12 + (int(svar[idx]) % 3))
         nodes.append((proto_id, [round(float(p_y[0]), 4), round(float(p_y[1]), 4), round(float(p_y[2]), 4)], q, scl))
 
-    print(f"  [4-Species Compound Canopies] Hardware-instanced {len(nodes):,} Pine/Cedar/Oak/Alder clusters (15 BLAS protos — 5x faster TLAS!)")
+        # Drape 1 extra cascading mid-branch cedar lace bough along lower foreground Incense Cedar limbs
+        if sp == SP_CEDAR and abs(sx_s) < 36.0 and -36.0 < sy_s < 42.0 and sz_s < 16.0:
+            p_in = p_y - d_y * (0.52 * scl) + np.array([0.0, -0.14, 0.0], np.float32)
+            sx_in, sy_in, sz_in = float(p_in[0]), float(-p_in[2]), float(p_in[1])
+            if not (-16.5 < sx_in < 6.0 and abs(sy_in - creek_center_y(sx_in)) < 1.55 and sz_in < 4.5):
+                d_in = d_y * 0.85 + np.array([0.0, -0.32, 0.0], np.float32)
+                d_in /= max(float(np.linalg.norm(d_in)), 1e-6)
+                rf_i = np.array([1.0, 0.0, 0.0], np.float32) if abs(d_in[0]) < 0.85 else np.array([0.0, 0.0, 1.0], np.float32)
+                ux_i = np.cross(d_in, rf_i); ux_i /= max(float(np.linalg.norm(ux_i)), 1e-6)
+                vz_i = np.cross(ux_i, d_in)
+                q_in = quat_from_basis(ux_i, vz_i, -d_in)
+                proto_in = 6  # Deep dark interior cedar shadow skirt!
+                scl_in = round(scl * float(rng.uniform(0.88, 1.04)), 4)
+                nodes.append((proto_in, [round(float(p_in[0]), 4), round(float(p_in[1]), 4), round(float(p_in[2]), 4)], q_in, scl_in))
+
+    print(f"  [4-Species Botanical Canopies] Hardware-instanced {len(nodes):,} pure-procedural OMM Pine/Cedar/Oak/Alder boughs (15 BLAS protos)")
     return nodes
 
 
@@ -1718,22 +1598,21 @@ def build_ecological_forest_floor(
         C[:, 2] = 0.60 * (1.0 - up) + 0.030 * up
         mb_log.add_chunk(P, N, UV.reshape(-1, 2), I, C)
 
-    # 3) 18,000 ECOLOGICALLY SAMPLED SMOOTH 2-SEGMENT ARCHED GRASS CLUMPS (100% driven by cov_grass_green/gold!)
-    #    14 slightly fuller curved blades x 3 tris = 42 tris/clump (saves 1.40M VRAM tris with lush silhouette!)
+    # 3) 24,000 ECOLOGICALLY SAMPLED SMOOTH 2-SEGMENT ARCHED SIERRA BUNCHGRASS (matching forest_gallery_v16 golden meadow!)
     grass_protos = []
     for gp_idx in range(3):
         gp, gi, g_t, g_bv = [], [], [], []
         vc_g = 0
-        for k in range(14):
-            a = k * (2.0 * math.pi / 14.0) + float(rng.uniform(-0.30, 0.30))
+        for k in range(18):
+            a = k * (2.0 * math.pi / 18.0) + float(rng.uniform(-0.30, 0.30))
             da, pa = np.array([math.cos(a), math.sin(a), 0.0], np.float32), np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
-            hs = (1.16 if gp_idx == 0 else (0.94 if gp_idx == 1 else 0.72))
-            hb, arch = float(rng.uniform(0.18, 0.44)) * hs, float(rng.uniform(0.18, 0.44)) * hs
-            b0 = da * float(rng.uniform(0.005, 0.16)) + np.array([0.0, 0.0, -0.02], np.float32)
+            hs = (1.14 if gp_idx == 0 else (0.94 if gp_idx == 1 else 0.74))
+            hb, arch = float(rng.uniform(0.16, 0.40)) * hs, float(rng.uniform(0.18, 0.42)) * hs
+            b0 = da * float(rng.uniform(0.005, 0.18)) + np.array([0.0, 0.0, -0.02], np.float32)
             tw = pa * float(rng.uniform(-0.04, 0.04))
-            p1 = b0 + da * (arch * 0.44) + tw * 0.45 + np.array([0.0, 0.0, hb * 0.68], np.float32)
-            tip = b0 + da * arch + tw + np.array([0.0, 0.0, hb * 0.42], np.float32)
-            w0 = float(rng.uniform(0.0040, 0.0056))
+            p1 = b0 + da * (arch * 0.45) + tw * 0.45 + np.array([0.0, 0.0, hb * 0.66], np.float32)
+            tip = b0 + da * arch + tw + np.array([0.0, 0.0, hb * 0.40], np.float32)
+            w0 = float(rng.uniform(0.0046, 0.0066))
             gp.extend([b0 - pa * w0, b0 + pa * w0, p1 + pa * (w0 * 0.56), p1 - pa * (w0 * 0.56), tip])
             gi.extend([vc_g, vc_g + 1, vc_g + 2, vc_g, vc_g + 2, vc_g + 3, vc_g + 3, vc_g + 2, vc_g + 4])
             g_t.extend([0.0, 0.0, 0.55, 0.55, 1.0]); g_bv.extend([float(rng.uniform(-0.22, 0.22))] * 5); vc_g += 5
@@ -1742,13 +1621,14 @@ def build_ecological_forest_floor(
         GN /= np.maximum(np.linalg.norm(GN, axis=-1, keepdims=True), 1e-6)
         grass_protos.append((GP, GN, np.zeros((len(GP), 2), np.float32), GI, np.array(g_t, np.float32)[:, None], np.array(g_bv, np.float32)[:, None]))
 
-    g_gold_root, g_gold_tip = np.array([0.058, 0.046, 0.020], np.float32), np.array([0.260, 0.208, 0.092], np.float32)
-    g_grn_root, g_grn_tip = np.array([0.024, 0.052, 0.014], np.float32), np.array([0.108, 0.158, 0.044], np.float32)
-    g_field = eco.fields["cov_grass_green"] + eco.fields["cov_grass_gold"] + 0.35 * eco.fields["cov_riparian"]
-    gx_s, gy_s = eco.importance_sample_xy(g_field, 23000, rng, x_lim=(-44.0, 44.0), y_lim=(-40.0, 56.0))
+    # Exact Cycles forest_gallery_v16 warm golden-straw Sierra fescue & muted olive-sage grass!
+    g_gold_root, g_gold_tip = np.array([0.062, 0.048, 0.020], np.float32), np.array([0.215, 0.158, 0.064], np.float32)
+    g_grn_root, g_grn_tip = np.array([0.024, 0.046, 0.014], np.float32), np.array([0.086, 0.106, 0.034], np.float32)
+    g_field = eco.fields["cov_grass_green"] + eco.fields["cov_grass_gold"] * 1.35 + 0.28 * eco.fields["cov_riparian"]
+    gx_s, gy_s = eco.importance_sample_xy(g_field, 29000, rng, x_lim=(-44.0, 44.0), y_lim=(-42.0, 56.0))
     grass_placed = 0
     for i in range(len(gx_s)):
-        if grass_placed >= 18000:
+        if grass_placed >= 24000:
             break
         x, y = float(gx_s[i]), float(gy_s[i])
         dt_r = abs(x - trail_center_x(y))
@@ -1865,7 +1745,7 @@ def build_ecological_forest_floor(
                         stem + pdir * (pin_len * 0.42) - plat * pw + np.array([0.0, 0.0, 0.012], np.float32),
                     ])
                     fi.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
-                    cb = [0.028 * sf_c, 0.072 * sf_c, 0.015 * sf_c, 1.0]; ct = [0.072 * sf_c, 0.128 * sf_c, 0.028 * sf_c, 1.0]
+                    cb = [0.022 * sf_c, 0.048 * sf_c, 0.011 * sf_c, 1.0]; ct = [0.056 * sf_c, 0.078 * sf_c, 0.018 * sf_c, 1.0]
                     fc.extend([cb, cb, ct, cb]); vc += 4
         FP = sim_to_yup(np.asarray(fp, np.float32)); FI = np.asarray(fi, np.uint32)
         FN = compute_smooth_normals(FP, FI); FN = np.where(FN[:, 1:2] < 0, -FN, FN)
@@ -1906,8 +1786,8 @@ def build_ecological_forest_floor(
                         lh = float(rng.uniform(0.030, 0.048)) if not is_fl else float(rng.uniform(0.020, 0.032))
                         wh = lh * 0.60
                         lv = float(rng.uniform(0.76, 1.24)) * tint
-                        clf = [0.68, 0.72, 0.84, 1.0] if is_fl else [0.038 * lv, 0.072 * lv, 0.022 * lv, 1.0]
-                        clt = [0.85, 0.88, 0.96, 1.0] if is_fl else [0.064 * lv, 0.102 * lv, 0.032 * lv, 1.0]
+                        clf = [0.58, 0.62, 0.72, 1.0] if is_fl else [0.056 * lv, 0.086 * lv, 0.044 * lv, 1.0]
+                        clt = [0.74, 0.78, 0.86, 1.0] if is_fl else [0.088 * lv, 0.120 * lv, 0.064 * lv, 1.0]
                         sp_p.extend([lc - d1 * (lh * 0.5), lc + d2 * wh + dn * (lh * 0.12), lc + d1 * (lh * 0.5), lc - d2 * wh + dn * (lh * 0.12)])
                         sp_i.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
                         sp_c.extend([clf, clf, clt, clf]); vc += 4
@@ -1932,7 +1812,7 @@ def build_ecological_forest_floor(
                     rr = 0.0068 * (1.0 - 0.45 * zf)
                     cx_h, cy_h, cz_h = ox + lean_x * zf, oy + lean_y * zf, -0.03 + ht * zf
                     sh = float(rng.uniform(0.84, 1.18))
-                    c_node = [0.022 * sh, 0.055 * sh, 0.014 * sh, 1.0] if seg_i == 1 else [0.048 * sh, 0.145 * sh, 0.026 * sh, 1.0]
+                    c_node = [0.018 * sh, 0.042 * sh, 0.011 * sh, 1.0] if seg_i == 1 else [0.036 * sh, 0.082 * sh, 0.018 * sh, 1.0]
                     for ang_h in (0.0, 2.0944, 4.1888):
                         rp.append([cx_h + math.cos(ang_h) * rr, cy_h + math.sin(ang_h) * rr, cz_h]); rc.append(c_node); vc += 1
                 for seg_i in range(2):
@@ -1952,7 +1832,7 @@ def build_ecological_forest_floor(
                 rp.extend([b0 - pa * w0, b0 + pa * w0, p1 + pa * (w0 * 0.55), p1 - pa * (w0 * 0.55), tip])
                 ri.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3, vc + 3, vc + 2, vc + 4])
                 sh = float(rng.uniform(0.82, 1.22))
-                cb = [0.020 * sh, 0.068 * sh, 0.014 * sh, 1.0]; cm = [0.044 * sh, 0.132 * sh, 0.025 * sh, 1.0]; ct = [0.092 * sh, 0.182 * sh, 0.036 * sh, 1.0]
+                cb = [0.018 * sh, 0.046 * sh, 0.012 * sh, 1.0]; cm = [0.036 * sh, 0.078 * sh, 0.018 * sh, 1.0]; ct = [0.068 * sh, 0.104 * sh, 0.026 * sh, 1.0]
                 rc.extend([cb, cb, cm, cm, ct]); vc += 5
         RP = sim_to_yup(np.asarray(rp, np.float32)); RI = np.asarray(ri, np.uint32)
         protos_mem["riparian"].append((RP, compute_smooth_normals(RP, RI), np.zeros((len(RP), 2), np.float32), RI, np.asarray(rc, np.float32)))
@@ -1974,18 +1854,18 @@ def build_ecological_forest_floor(
             mp.extend([[ox - px, oy - py, -0.004], [ox + px, oy + py, -0.004], [ox + dx * lean, oy + dy * lean, hm]])
             mi.extend([vc, vc + 1, vc + 2])
             sh = float(rng.uniform(0.76, 1.24)) * tint_m
-            cb = [0.024 * sh, 0.072 * sh, 0.014 * sh, 1.0]; ct = [0.072 * sh, 0.158 * sh, 0.028 * sh, 1.0]
+            cb = [0.020 * sh, 0.048 * sh, 0.012 * sh, 1.0]; ct = [0.048 * sh, 0.088 * sh, 0.020 * sh, 1.0]
             mc.extend([cb, cb, ct]); vc += 3
         MP = sim_to_yup(np.asarray(mp, np.float32)); MI = np.asarray(mi, np.uint32)
         MN = compute_smooth_normals(MP, MI); MN = np.where(MN[:, 1:2] < 0.0, -MN, MN)
         protos_mem["moss"].append((MP, MN, np.zeros((len(MP), 2), np.float32), MI, np.asarray(mc, np.float32)))
 
-    # 5E) Tall Botanical 4-Species Sierra Wildflowers (0=Tall 0.66m Purple Lupine, 1=0.50m Scarlet Paintbrush, 2=Golden Poppy, 3=Yellow Monkeyflower!)
+    # 5E) Natural Botanically Calibrated 4-Species Sierra Wildflowers (physically plausible linear reflectances — zero neon plastic!)
     wf_specs = [
-        ("lupine",     [0.24, 0.13, 0.62], [0.54, 0.38, 0.94], 0.66, True),
-        ("paintbrush", [0.76, 0.09, 0.05], [1.00, 0.28, 0.08], 0.50, True),
-        ("poppy",      [0.86, 0.44, 0.04], [1.00, 0.70, 0.08], 0.34, False),
-        ("monkey",     [0.84, 0.70, 0.06], [1.00, 0.88, 0.16], 0.32, False),
+        ("lupine",     [0.14, 0.08, 0.38], [0.34, 0.22, 0.64], 0.58, True),
+        ("paintbrush", [0.44, 0.05, 0.03], [0.66, 0.16, 0.05], 0.44, True),
+        ("poppy",      [0.52, 0.22, 0.02], [0.72, 0.40, 0.04], 0.30, False),
+        ("monkey",     [0.48, 0.36, 0.04], [0.66, 0.52, 0.08], 0.28, False),
     ]
     for wi, (_, c_lo_f, c_hi_f, h_wf, is_spire) in enumerate(wf_specs):
         wp, wi_l, wc = [], [], []
@@ -2008,41 +1888,41 @@ def build_ecological_forest_floor(
             for li_f in range(3):
                 la_f = ang_s + li_f * 2.1
                 ld = np.array([math.cos(la_f), math.sin(la_f), 0.35], np.float32); ld /= max(float(np.linalg.norm(ld)), 1e-6)
-                lp_v = np.array([-math.sin(la_f), math.cos(la_f), 0.0], np.float32) * 0.020
+                lp_v = np.array([-math.sin(la_f), math.cos(la_f), 0.0], np.float32) * 0.0085
                 b_lf = p0 + lean * 0.22
-                wp.extend([b_lf, b_lf + ld * 0.06 + lp_v, b_lf + ld * 0.12, b_lf + ld * 0.06 - lp_v])
+                wp.extend([b_lf, b_lf + ld * 0.035 + lp_v, b_lf + ld * 0.072, b_lf + ld * 0.035 - lp_v])
                 wi_l.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
-                wc.extend([[0.036, 0.088, 0.020, 1.0]] * 4); vc += 4
+                wc.extend([[0.032, 0.076, 0.018, 1.0]] * 4); vc += 4
             if is_spire:
                 for fl_i in range(9):
                     tf = 0.46 + 0.54 * (fl_i / 8.0)
                     az_fl = fl_i * 2.4
                     fc_pt = p0 + lean * tf
                     fd = np.array([math.cos(az_fl), math.sin(az_fl), 0.25], np.float32); fd /= max(float(np.linalg.norm(fd)), 1e-6)
-                    fp_v = np.array([-math.sin(az_fl), math.cos(az_fl), 0.0], np.float32) * 0.018
-                    sz_fl = 0.042 * (1.18 - 0.52 * (fl_i / 8.0))
-                    wp.extend([fc_pt, fc_pt + fd * (sz_fl * 0.5) + fp_v, fc_pt + fd * sz_fl + np.array([0, 0, 0.010], np.float32), fc_pt + fd * (sz_fl * 0.5) - fp_v])
+                    fp_v = np.array([-math.sin(az_fl), math.cos(az_fl), 0.0], np.float32) * 0.011
+                    sz_fl = 0.028 * (1.15 - 0.48 * (fl_i / 8.0))
+                    wp.extend([fc_pt, fc_pt + fd * (sz_fl * 0.5) + fp_v, fc_pt + fd * sz_fl + np.array([0, 0, 0.007], np.float32), fc_pt + fd * (sz_fl * 0.5) - fp_v])
                     wi_l.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
                     col_fl = [c_lo_f[c] * (1 - tf) + c_hi_f[c] * tf for c in range(3)] + [1.0]
                     wc.extend([col_fl] * 4); vc += 4
             else:
                 for pt_i in range(5):
                     az_p = pt_i * (2.0 * math.pi / 5.0) + st_i
-                    pd = np.array([math.cos(az_p) * 0.85, math.sin(az_p) * 0.85, 0.52], np.float32)
-                    pp = np.array([-math.sin(az_p), math.cos(az_p), 0.0], np.float32) * 0.026
-                    wp.extend([p1, p1 + pd * 0.028 + pp, p1 + pd * 0.052 + np.array([0, 0, 0.014], np.float32), p1 + pd * 0.028 - pp])
+                    pd = np.array([math.cos(az_p) * 0.72, math.sin(az_p) * 0.72, 0.68], np.float32)
+                    pp = np.array([-math.sin(az_p), math.cos(az_p), 0.0], np.float32) * 0.011
+                    wp.extend([p1, p1 + pd * 0.013 + pp, p1 + pd * 0.024 + np.array([0, 0, 0.009], np.float32), p1 + pd * 0.013 - pp])
                     wi_l.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3])
                     wc.extend([[c_lo_f[0], c_lo_f[1], c_lo_f[2], 1.0], [c_hi_f[0], c_hi_f[1], c_hi_f[2], 1.0], [c_hi_f[0], c_hi_f[1], c_hi_f[2], 1.0], [c_hi_f[0], c_hi_f[1], c_hi_f[2], 1.0]])
                     vc += 4
         WP = sim_to_yup(np.asarray(wp, np.float32)); WI = np.asarray(wi_l, np.uint32)
         protos_mem["wildflower"].append((WP, compute_smooth_normals(WP, WI), np.zeros((len(WP), 2), np.float32), WI, np.asarray(wc, np.float32)))
 
-    # 5F) 4 Emergent 3D Fungal Fruiting Body Prototypes (Boletus, Amanita, Chanterelle, Shelf Bracket Conk!)
+    # 5F) 4 Natural Yosemite Woodland Fungi (Porcini/Boletus, Buff Russula, Earthy Sierra Chanterelle, Shelf Bracket Conk!)
     mush_specs = [
-        ("boletus",     0.055, 0.068, [0.68, 0.62, 0.50], [0.28, 0.14, 0.06], False),
-        ("amanita",     0.052, 0.092, [0.82, 0.80, 0.74], [0.74, 0.09, 0.05], False),
-        ("chanterelle", 0.040, 0.055, [0.85, 0.58, 0.10], [0.92, 0.62, 0.10], False),
-        ("conk",        0.095, 0.032, [0.78, 0.72, 0.60], [0.26, 0.13, 0.06], True),
+        ("boletus",     0.050, 0.062, [0.56, 0.50, 0.40], [0.24, 0.12, 0.05], False),
+        ("russula",     0.044, 0.072, [0.62, 0.58, 0.50], [0.42, 0.28, 0.16], False),
+        ("chanterelle", 0.038, 0.052, [0.58, 0.38, 0.08], [0.64, 0.40, 0.08], False),
+        ("conk",        0.090, 0.030, [0.60, 0.54, 0.44], [0.22, 0.11, 0.05], True),
     ]
     for mi_i, (_, cap_r, st_h, col_st, col_cap, is_conk) in enumerate(mush_specs):
         mp, mi_l, mc = [], [], []
@@ -2445,42 +2325,50 @@ def main() -> None:
     gran_alb, gran_nrm = make_granite_textures()
     dead_alb = make_deadwood_texture()
     wood_alb, wood_nrm, wood_mr = make_timber_textures()
+    fol_cache = ROOT / "out" / "simulature_v10_micro" / "foliage_cache_v3"
+    fol_atlases = make_botanical_foliage_atlases(cache_dir=fol_cache)
+    cedar_f_alb, cedar_f_nrm = fol_atlases["cedar"]
+    oak_f_alb, oak_f_nrm = fol_atlases["oak"]
+    alder_f_alb, alder_f_nrm = fol_atlases["alder"]
     images_png = [
         bark_alb, bark_nrm, bark_mr,         # 0, 1, 2
         fl_alb, fl_nrm,                      # 3, 4
         gran_alb, gran_nrm,                  # 5, 6
         dead_alb,                            # 7
         wood_alb, wood_nrm, wood_mr,         # 8, 9, 10
-        cedar_alb, cedar_nrm,                # 11, 12 (dedicated pure-physics Incense Cedar bark PDE!)
-        oak_alb, oak_nrm,                    # 13, 14 (dedicated pure-physics Black Oak bark PDE!)
+        cedar_alb, cedar_nrm,                # 11, 12 (2048^2 Gate-3 fibrous Incense Cedar bark!)
+        oak_alb, oak_nrm,                    # 13, 14 (2048^2 Gate-3 fissured Black Oak bark!)
+        cedar_f_alb, cedar_f_nrm,            # 15, 16 (pure-procedural Incense Cedar V-scale OMM atlas!)
+        oak_f_alb, oak_f_nrm,                # 17, 18 (pure-procedural Black Oak RGBA+Normal OMM atlas!)
+        alder_f_alb, alder_f_nrm,            # 19, 20 (pure-procedural Riparian Alder RGBA+Normal OMM atlas!)
     ]
 
     materials = [
         {"name": "PonderosaJigsawBark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 2}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 1, "scale": 1.35}},  # 0
         {"name": "PonderosaLimbBark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "baseColorFactor": [0.76, 0.70, 0.64, 1.0], "metallicRoughnessTexture": {"index": 2}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 1, "scale": 1.20}},  # 1
         {"name": "SierraDeadwood", "pbrMetallicRoughness": {"baseColorTexture": {"index": 7}, "metallicRoughnessTexture": {"index": 2}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 1, "scale": 1.25}},  # 2
-        {"name": "PonderosaNeedles", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.56}, "doubleSided": True},  # 3
+        {"name": "PonderosaNeedles", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.52}, "doubleSided": True},  # 3 (100% opaque 3D hairline arching needles!)
         {"name": "IncenseCedarBark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 11}, "metallicRoughnessTexture": {"index": 2}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 12, "scale": 1.35}},  # 4
         {"name": "YosemiteForestFloor", "pbrMetallicRoughness": {"baseColorTexture": {"index": 3}, "metallicFactor": 0.0, "roughnessFactor": 0.94}, "normalTexture": {"index": 4, "scale": 1.25}},  # 5
         {"name": "SierraGranite", "pbrMetallicRoughness": {"baseColorTexture": {"index": 5}, "metallicFactor": 0.0, "roughnessFactor": 0.88}, "normalTexture": {"index": 6, "scale": 1.40}},  # 6
         {"name": "SierraMeadowGrass", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.68}, "doubleSided": True},  # 7
         {"name": "YosemiteBrackenFern", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.60}, "doubleSided": True},  # 8
-        {"name": "YosemiteAlpineCreek", "pbrMetallicRoughness": {"baseColorFactor": [0.88, 0.96, 0.98, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.014}},  # 9
+        {"name": "YosemiteAlpineCreek", "pbrMetallicRoughness": {"baseColorFactor": [0.96, 0.99, 1.00, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.012}},  # 9
         {"name": "SierraManzanita", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.64}, "doubleSided": True},  # 10
         {"name": "FallenPineDuff", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.90}, "doubleSided": True},  # 11
         {"name": "YosemiteCedarTimber", "pbrMetallicRoughness": {"baseColorTexture": {"index": 8}, "metallicRoughnessTexture": {"index": 10}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 9, "scale": 1.15}},  # 12
         {"name": "BlackOakBark", "pbrMetallicRoughness": {"baseColorTexture": {"index": 13}, "metallicRoughnessTexture": {"index": 2}, "metallicFactor": 0.0, "roughnessFactor": 1.0}, "normalTexture": {"index": 14, "scale": 1.35}},  # 13
-        {"name": "IncenseCedarFoliage", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.54}, "doubleSided": True},  # 14
-        {"name": "BlackOakFoliage", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.48}, "doubleSided": True},  # 15
+        {"name": "IncenseCedarFoliage", "pbrMetallicRoughness": {"baseColorTexture": {"index": 15}, "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.52}, "normalTexture": {"index": 16, "scale": 1.10}, "alphaMode": "MASK", "alphaCutoff": 0.36, "doubleSided": True},  # 14 (Ada OMM lacy V-scale cedar fans!)
+        {"name": "BlackOakFoliage", "pbrMetallicRoughness": {"baseColorTexture": {"index": 17}, "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.52}, "normalTexture": {"index": 18, "scale": 1.10}, "alphaMode": "MASK", "alphaCutoff": 0.42, "doubleSided": True},  # 15
         {"name": "RiparianSedge", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.58}, "doubleSided": True},  # 16
         {"name": "ForestMossCushion", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.92}, "doubleSided": True},  # 17
         {"name": "SierraWildflowers", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.50}, "doubleSided": True},  # 18
         {"name": "EmergentMushrooms", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.62}, "doubleSided": True},  # 19
-        {"name": "YosemiteCascadeFlow", "pbrMetallicRoughness": {"baseColorFactor": [0.90, 0.96, 0.99, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.14}, "doubleSided": True},  # 20
+        {"name": "ReservedSlot20", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.90}},  # 20
         {"name": "UndergroundRoots", "pbrMetallicRoughness": {"baseColorFactor": [0.58, 0.38, 0.22, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.85}},  # 21
         {"name": "MyceliumEcto", "pbrMetallicRoughness": {"baseColorFactor": [0.16, 0.90, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.25}, "emissiveFactor": [0.16, 0.90, 1.0]},  # 22
         {"name": "MyceliumSapro", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.58, 0.10, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.25}, "emissiveFactor": [1.0, 0.58, 0.10]},  # 23
-        {"name": "RiparianAlderFoliage", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.48}, "doubleSided": True},  # 24
+        {"name": "RiparianAlderFoliage", "pbrMetallicRoughness": {"baseColorTexture": {"index": 19}, "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.52}, "normalTexture": {"index": 20, "scale": 1.10}, "alphaMode": "MASK", "alphaCutoff": 0.42, "doubleSided": True},  # 24
         {"name": "CampCanvasTent", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.92}, "doubleSided": True},  # 25
         {"name": "CampBrassLantern", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.72, 0.28, 1.0], "metallicFactor": 0.15, "roughnessFactor": 0.22}, "emissiveFactor": [1.0, 0.66, 0.20]},  # 26
         {"name": "SubsurfaceBedrock", "pbrMetallicRoughness": {"baseColorTexture": {"index": 5}, "metallicFactor": 0.0, "roughnessFactor": 0.94}, "normalTexture": {"index": 6, "scale": 1.25}},  # 27
@@ -2491,7 +2379,6 @@ def main() -> None:
 
     mb_floor = MeshBuilder("SierraValleyFloor", 5)
     mb_water = MeshBuilder("YosemiteAlpineCreek", 9)
-    mb_cascade = MeshBuilder("YosemiteCascadeFlow", 20)
     mb_peaks = MeshBuilder("SierraGranitePeaks", 6)
     mb_bridge_deck = MeshBuilder("YosemiteTimberBridgeDeck", 12)
     mb_bridge_logs = MeshBuilder("YosemiteTimberBridgeLogs", 0)
@@ -2544,7 +2431,7 @@ def main() -> None:
     ]
 
     build_terrain_stream_bridge_and_peaks(
-        terrain, eco, mb_floor, mb_water, mb_cascade, mb_peaks, mb_bridge_deck, mb_bridge_logs,
+        terrain, eco, mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs,
         grid_rocks, grid_cobbles, mb_log, mb_tent, mb_lantern, mb_bedrock, mb_watertable,
     )
     sweep_3species_trees_and_roots(
@@ -2561,7 +2448,7 @@ def main() -> None:
     actor_nodes = build_animated_wildlife_and_pulses(mb_hawk, mb_dragonfly, mb_butterfly, mb_pulse_ecto, mb_pulse_sapro, 15)
 
     builders = [
-        mb_floor, mb_water, mb_cascade, mb_peaks, mb_bridge_deck, mb_bridge_logs,
+        mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs,
         mb_log, mb_tent, mb_lantern, mb_bedrock, mb_watertable,
         mb_sub_roots, mb_myc_ecto, mb_myc_sapro,
     ]
