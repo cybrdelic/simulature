@@ -174,7 +174,7 @@ def make_bark_textures() -> tuple[bytes, bytes, bytes]:
     alb = Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS)
     a_np = np.asarray(alb, dtype=np.float32) / 255.0
     ao = np.asarray(Image.open(BARK_DIR / "bark_ao.png").convert("L").resize((2048, 2048), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    a_np = np.clip((a_np ** 1.08) * 0.78 * (0.58 + 0.42 * ao[..., None]), 0.015, 0.96)
+    a_np = np.clip((a_np ** 1.04) * 0.94 * (0.64 + 0.36 * ao[..., None]), 0.020, 0.97)
     alb_b = png_bytes_from_img(Image.fromarray((a_np * 255.0).round().astype(np.uint8), mode="RGB"))
 
     nrm = Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((2048, 2048), Image.Resampling.LANCZOS)
@@ -197,62 +197,84 @@ def make_deadwood_texture() -> bytes:
     return png_bytes_from_img(Image.fromarray((out * 255.0).round().astype(np.uint8), mode="RGB"))
 
 
+def yellow_grass_patch(x: float, y: float) -> float:
+    """Smooth organic Yosemite golden-yellow dry-meadow patch mask [0..1] shared by terrain & bunchgrass!
+    High values = warm sunlit golden-wheat California summer grass; low values = moist emerald grass & fern beds.
+    """
+    n1 = math.sin(x * 0.16 + 0.7) * math.cos(y * 0.14 - 0.4)
+    n2 = math.sin(x * 0.31 - y * 0.25 + 1.9) * 0.55
+    n3 = math.cos(x * 0.08 + y * 0.09 - 0.6) * 0.65
+    raw = 0.54 + 0.34 * n1 + 0.22 * n2 + 0.26 * n3
+    # Keep creek banks moist & lush green, while sunny meadow benches & foreground clearings bloom golden-yellow!
+    cy = creek_center_y(x)
+    creek_damp = math.exp(-((abs(y - cy) / 4.2) ** 2))
+    val = raw - 0.52 * creek_damp + (0.14 if y < -18.0 else 0.0)
+    # Crisp organic meadow patch transitions (smoothstep [0.32..0.70])
+    t = max(0.0, min(1.0, (val - 0.32) / 0.38))
+    return t * t * (3.0 - 2.0 * t)
+
+
 def make_forest_floor_textures() -> tuple[bytes, bytes]:
-    """Aperiodic high-detail 2048^2 Yosemite pine-needle litter, decomposed granite grit & twigs (ZERO periodic stripes!)."""
+    """Photographic 2048^2 Sierra decomposed-granite dirt, real fine grit/pebbles & pine-needle litter (ZERO blobby oatmeal!)."""
     N = 2048
     rng = np.random.default_rng(7031)
+    maps_v2 = Path(r"C:\Users\alexf\Documents\ChatGPT\cybr\cybrvybe-isla\assets\isla_vista\maps_v2")
+    sand_alb_p = maps_v2 / "coastal_sand_2k_albedo.png"
+    sand_nrm_p = maps_v2 / "coastal_sand_2k_normal.png"
+    grav_alb_p = maps_v2 / "roof_gravel_2k_albedo.png"
+    grav_nrm_p = maps_v2 / "roof_gravel_2k_normal.png"
 
-    # True tileable multi-octave value noise via periodic FFT-filtered white noise (100% seamless, 0 diagonal striping!)
-    white = rng.normal(0.0, 1.0, (N, N)).astype(np.float32)
-    F = np.fft.rfft2(white)
-    fy = np.fft.fftfreq(N)[:, None]
-    fx = np.fft.rfftfreq(N)[None, :]
-    r2 = fx * fx + fy * fy + 1e-8
+    if sand_alb_p.is_file() and grav_alb_p.is_file():
+        s_alb = np.asarray(Image.open(sand_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        g_alb = np.asarray(Image.open(grav_alb_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+        s_nrm = np.asarray(Image.open(sand_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        g_nrm = np.asarray(Image.open(grav_nrm_p).convert("RGB").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        # Normalize both albedo sources around ~0.68 neutral earth luminance so vertex biome COLOR_0 drives exact hue cleanly!
+        s_luma = (0.299 * s_alb[..., 0] + 0.587 * s_alb[..., 1] + 0.114 * s_alb[..., 2]).mean()
+        g_luma = (0.299 * g_alb[..., 0] + 0.587 * g_alb[..., 1] + 0.114 * g_alb[..., 2]).mean()
+        s_alb = np.clip(s_alb * (0.68 / max(s_luma, 0.1)), 0.12, 0.96)
+        g_alb = np.clip(g_alb * (0.66 / max(g_luma, 0.1)), 0.10, 0.96)
+        # Organic subtle blend between fine decomposed granite sand (72%) and crisp fine mineral gravel (28%)
+        alb = s_alb * 0.72 + g_alb * 0.28
+        nrm = s_nrm * 0.65 + g_nrm * 0.35
+    else:
+        alb = np.full((N, N, 3), 0.66, dtype=np.float32)
+        nrm = np.zeros((N, N, 3), dtype=np.float32)
+        nrm[..., 2] = 1.0
 
-    def band(k_lo: float, k_hi: float) -> np.ndarray:
-        r = np.sqrt(r2) * N
-        w = np.exp(-0.5 * ((np.log(np.maximum(r, 0.5)) - math.log(math.sqrt(k_lo * k_hi))) / 0.65) ** 2)
-        w[0, 0] = 0.0
-        out = np.fft.irfft2(F * w, s=(N, N)).astype(np.float32)
-        std = float(out.std()) + 1e-6
-        return out / std
+    # Add fine high-frequency quartz/biotite sand sparkle + 32,000 crisp fallen pine-needle micro-strokes!
+    grit = rng.normal(0.0, 0.045, (N, N)).astype(np.float32)
+    alb = np.clip(alb + grit[..., None], 0.10, 0.96)
 
-    n_macro = band(4.0, 18.0)     # Natural patchy humus & damp soil clumps
-    n_med = band(20.0, 80.0)      # Pine-duff pockets, fallen bark chips & pebble clusters
-    n_fine = band(90.0, 340.0)    # Sharp decomposed granite sand & needle fragments
-
-    # Scattered crisp pine-needle litter strokes (hundreds of random short needles — zero repeating grids!)
     needles = np.zeros((N, N), dtype=np.float32)
-    n_strokes = 26000
+    n_strokes = 32000
     sx = rng.integers(0, N, size=n_strokes)
     sy = rng.integers(0, N, size=n_strokes)
     ang = rng.uniform(0.0, 2.0 * math.pi, size=n_strokes)
-    lens = rng.integers(8, 22, size=n_strokes)
+    lens = rng.integers(9, 26, size=n_strokes)
     ca = np.cos(ang)
     sa = np.sin(ang)
-    for step in range(22):
+    for step in range(26):
         m = step < lens
         px = (sx[m] + np.round(ca[m] * step).astype(np.int32)) % N
         py = (sy[m] + np.round(sa[m] * step).astype(np.int32)) % N
-        needles[py, px] = np.minimum(1.0, needles[py, px] + 0.55)
-    # Slight 1px blur so needles antialias cleanly into mipmaps
-    needles = 0.55 * needles + 0.1125 * (
+        needles[py, px] = np.minimum(1.0, needles[py, px] + 0.42)
+    needles = 0.60 * needles + 0.10 * (
         np.roll(needles, 1, 0) + np.roll(needles, -1, 0) + np.roll(needles, 1, 1) + np.roll(needles, -1, 1)
     )
 
-    pebbles = np.clip((n_fine - 1.05) * 0.85, 0.0, 1.0)
-    base = np.clip(0.64 + 0.11 * n_macro + 0.09 * n_med + 0.07 * n_fine + 0.22 * pebbles - 0.12 * needles, 0.18, 0.98)
-    # Warm sunlit pine-needle straw flecks + granite sand highlights
-    r = np.clip(base * 1.04 + 0.24 * needles, 0.14, 0.99)
-    g = np.clip(base * 0.96 + 0.13 * needles, 0.12, 0.98)
-    b = np.clip(base * 0.84 + 0.04 * needles + 0.10 * pebbles, 0.09, 0.96)
-    srgb = (np.stack([r, g, b], axis=-1) * 255.0).round().astype(np.uint8)
+    # Blend subtle warm russet pine-needle slivers into the photographic decomposed granite texture
+    alb[..., 0] = np.clip(alb[..., 0] * (1.0 - 0.16 * needles) + 0.26 * needles, 0.08, 0.98)
+    alb[..., 1] = np.clip(alb[..., 1] * (1.0 - 0.22 * needles) + 0.16 * needles, 0.07, 0.97)
+    alb[..., 2] = np.clip(alb[..., 2] * (1.0 - 0.30 * needles) + 0.06 * needles, 0.05, 0.95)
+    srgb = (alb * 255.0).round().astype(np.uint8)
 
-    # High-relief tangent normal map from organic clumps + crisp pine needles + granite pebbles!
-    h = 0.5 + 0.16 * n_macro + 0.18 * n_med + 0.14 * n_fine + 0.26 * needles + 0.30 * pebbles
-    gx = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * 4.2
-    gy = (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * 4.2
-    nx, ny, nz = -gx, gy, np.ones_like(h)
+    # Subtle needle micro-relief folded cleanly into real photographic sand/gravel normal map (NO blobby craters!)
+    gx = (np.roll(needles, -1, axis=1) - np.roll(needles, 1, axis=1)) * 1.15
+    gy = (np.roll(needles, -1, axis=0) - np.roll(needles, 1, axis=0)) * 1.15
+    nx = nrm[..., 0] * 0.72 - gx
+    ny = nrm[..., 1] * 0.72 + gy
+    nz = np.maximum(0.25, nrm[..., 2])
     inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
     n_u8 = (np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0, 1) * 255.0).round().astype(np.uint8)
     return png_bytes_from_img(Image.fromarray(srgb, mode="RGB")), png_bytes_from_img(Image.fromarray(n_u8, mode="RGB"))
@@ -335,15 +357,15 @@ def build_terrain_creek_bridge_and_monoliths(
             trunk_grid[key] = (float(tx), float(ty))
     trunks = np.array(list(trunk_grid.values()), dtype=np.float32)
 
-    # Rich warm Yosemite linear biome albedo colors (eliminates cool slate-clay look -> genuine toasted pine duff & warm earth!)
-    c_meadow = np.array([0.24, 0.30, 0.075], dtype=np.float32)      # Sunlit Sierra meadow moss-grass
-    c_meadow_gold = np.array([0.38, 0.30, 0.095], dtype=np.float32) # Sun-warmed alpine golden grass patches
-    c_duff = np.array([0.32, 0.145, 0.052], dtype=np.float32)       # Rich toasted cinnamon Ponderosa pine-needle duff!
-    c_shade = np.array([0.19, 0.115, 0.052], dtype=np.float32)      # Warm deep woodland humus
-    c_trail = np.array([0.46, 0.32, 0.18], dtype=np.float32)        # Warm sandy Sierra decomposed-granite dirt road
-    c_rut = np.array([0.28, 0.185, 0.095], dtype=np.float32)        # Compacted warm-earth twin wheel ruts
-    c_bank = np.array([0.10, 0.145, 0.055], dtype=np.float32)       # Wet mossy alpine creek bank
-    c_bed = np.array([0.14, 0.115, 0.088], dtype=np.float32)        # Warm submerged Sierra river gravel & cobble bed
+    # Rich warm Yosemite linear biome albedo colors matching Cycles v17 (distinct golden-yellow dry patches + moist green meadow + toasted pine duff!)
+    c_meadow = np.array([0.16, 0.23, 0.068], dtype=np.float32)      # Moist lush Sierra meadow clover/grass bed
+    c_meadow_gold = np.array([0.46, 0.35, 0.125], dtype=np.float32) # Distinct sun-baked golden-yellow California grass patches!
+    c_duff = np.array([0.28, 0.125, 0.044], dtype=np.float32)       # Deep toasted cinnamon Ponderosa pine-needle duff!
+    c_shade = np.array([0.15, 0.090, 0.040], dtype=np.float32)      # Dark rich woodland humus
+    c_trail = np.array([0.36, 0.27, 0.175], dtype=np.float32)       # Natural muted decomposed-granite Yosemite dirt road (NOT bright fake tan!)
+    c_rut = np.array([0.21, 0.15, 0.092], dtype=np.float32)         # Compacted darker earth twin tire tracks
+    c_bank = np.array([0.09, 0.135, 0.048], dtype=np.float32)       # Wet mossy alpine creek bank
+    c_bed = np.array([0.12, 0.10, 0.078], dtype=np.float32)         # Submerged Sierra river gravel & cobble bed
 
     idx_v = 0
     for y in ys:
@@ -353,12 +375,13 @@ def build_terrain_creek_bridge_and_monoliths(
             xf = float(x)
             z = terrain_height_sim(xf, yf)
             P[idx_v] = (xf, z, -yf)
-            U[idx_v] = (xf * 0.22, yf * 0.22)
+            # 2.55x higher UV density (1.78m per 2048px tile -> razor-sharp dirt grit & pine needles!)
+            U[idx_v] = (xf * 0.56, yf * 0.56)
 
-            # Biome blending via real Simulature ground_light + distance to trees, trail & creek!
+            # Biome blending via real Simulature ground_light + distinct golden-yellow grass patches!
             gl = sample_ground_light(data, xf, yf)
-            n_patch = 0.5 + 0.5 * math.sin(xf * 0.13 + 0.5) * math.cos(yf * 0.11 - 0.3)
-            col = c_meadow * (1.0 - 0.45 * n_patch) + c_meadow_gold * (0.45 * n_patch)
+            yp = yellow_grass_patch(xf, yf)
+            col = c_meadow * (1.0 - yp) + c_meadow_gold * yp
 
             # Under-canopy shade -> rich reddish-cinnamon Ponderosa needle duff
             shade_w = max(0.0, min(1.0, (0.72 - gl) / 0.55))
@@ -374,13 +397,17 @@ def build_terrain_creek_bridge_and_monoliths(
                     dw = math.exp(-((dmin / 2.6) ** 2))
                     col = col * (1.0 - 0.72 * dw) + c_duff * (0.72 * dw)
 
-            # Winding Yosemite backcountry dirt trail + twin compacted tire tracks
+            # Organic feathered Yosemite backcountry dirt trail (irregular grass-invaded edges + twin compacted wheel tracks!)
+            edge_wobble = 0.38 * math.sin(yf * 0.42 + xf * 0.25) + 0.22 * math.cos(yf * 1.15 - xf * 0.55)
             dt = abs(xf - tx_road)
-            if dt < 3.4 and -42.0 <= yf <= 85.0:
-                tw = math.exp(-((dt / 2.05) ** 3.2))
-                rut_w = math.exp(-(((abs(dt - 0.82)) / 0.34) ** 2))
-                road_c = c_trail * (1.0 - 0.52 * rut_w) + c_rut * (0.52 * rut_w)
-                col = col * (1.0 - 0.88 * tw) + road_c * (0.88 * tw)
+            if dt < 3.6 and -42.0 <= yf <= 85.0:
+                tw = math.exp(-((max(0.0, dt - 0.15 + edge_wobble * 0.35) / 1.95) ** 2.6))
+                rut_w = math.exp(-(((abs(dt - 0.82)) / 0.36) ** 2))
+                center_grass = math.exp(-((dt / 0.44) ** 2)) * (0.35 + 0.35 * yp)
+                road_c = c_trail * (1.0 - 0.50 * rut_w) + c_rut * (0.50 * rut_w)
+                # Subtle grassy crown down the center of the two-track forest road (classic National Park backcountry road!)
+                road_c = road_c * (1.0 - 0.38 * center_grass) + col * (0.38 * center_grass)
+                col = col * (1.0 - 0.85 * tw) + road_c * (0.85 * tw)
 
             # Sparkling alpine creek wet mossy banks & dark submerged river gravel bed
             cy = creek_center_y(xf)
@@ -571,15 +598,15 @@ def build_terrain_creek_bridge_and_monoliths(
                 uv_scale=0.8,
             )
 
-    # 4) Iconic Towering Yosemite Valley Granite Monoliths (Half Dome / Cathedral Rocks massif with alpenglow & snow!)
-    MX, MY = 160, 84
+    # 4) Photoreal Distant Yosemite Glacial Granite Range (220x110 crisp crags, dark conifer timberline, weathered granite — ZERO wavy plastic wall!)
+    MX, MY = 220, 110
     rng_m = np.random.default_rng(9412)
     u = np.linspace(0.0, 1.0, MX + 1, dtype=np.float32)
     v = np.linspace(0.0, 1.0, MY + 1, dtype=np.float32)
     UU, VV = np.meshgrid(u, v)
     h = np.zeros((MY + 1, MX + 1), dtype=np.float32)
     amp = 1.0
-    for oct_i, (fx, fy) in enumerate([(3, 2), (7, 4), (15, 8), (31, 16), (55, 28)]):
+    for oct_i, (fx, fy) in enumerate([(3, 2), (7, 4), (15, 8), (31, 16), (63, 32), (110, 54)]):
         g = rng_m.uniform(-1.0, 1.0, size=(fy + 2, fx + 2)).astype(np.float32)
         gx, gy = UU * fx, VV * fy
         ix, iy = np.clip(gx.astype(np.int32), 0, fx), np.clip(gy.astype(np.int32), 0, fy)
@@ -587,7 +614,7 @@ def build_terrain_creek_bridge_and_monoliths(
         sx, sy = tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty)
         val = ((1 - sx) * (1 - sy) * g[iy, ix] + sx * (1 - sy) * g[iy, ix + 1]
                + (1 - sx) * sy * g[iy + 1, ix] + sx * sy * g[iy + 1, ix + 1])
-        h += amp * ((0.55 + 0.45 * val) if oct_i == 0 else (1.0 - np.abs(val)) ** 1.45)
+        h += amp * ((0.55 + 0.45 * val) if oct_i == 0 else (1.0 - np.abs(val)) ** 1.38)
         amp *= 0.48
     h = (h - h.min()) / max(float(h.max() - h.min()), 1e-5)
 
@@ -597,23 +624,20 @@ def build_terrain_creek_bridge_and_monoliths(
     idx_v = 0
     for j in range(MY + 1):
         vf = j / float(MY)
-        y = 185.0 + vf * 375.0
-        env_y = math.sin(vf * math.pi) ** 0.72
+        y = 215.0 + vf * 360.0
+        env_y = math.sin(vf * math.pi) ** 0.78
         for i in range(MX + 1):
             uf = i / float(MX)
-            x = -560.0 + uf * 1120.0
-            # Iconic asymmetric Yosemite silhouette:
-            # Left Cathedral Rocks massif (uf ~ 0.30), towering central Half-Dome sheer cliff (uf ~ 0.56), right Cloud's Rest ridge (uf ~ 0.78)
-            p_left = 1.05 * math.exp(-((uf - 0.28) / 0.14) ** 2)
-            # Half-Dome inspired steep western cliff + rounded eastern dome shoulder
-            du_hd = uf - 0.55
-            hd_w = 0.055 if du_hd < 0.0 else 0.145
-            p_halfdome = 1.48 * math.exp(-(abs(du_hd / hd_w) ** 2.4)) * (0.45 + 0.55 * math.exp(-((vf - 0.48) / 0.34) ** 2))
-            p_right = 0.92 * math.exp(-((uf - 0.79) / 0.16) ** 2)
-            massif = 0.38 + p_left + p_halfdome + p_right
-            elev = -6.0 + env_y * massif * (126.0 * float(h[j, i]) + 62.0)
+            x = -580.0 + uf * 1160.0
+            p_left = 0.82 * math.exp(-((uf - 0.25) / 0.14) ** 2)
+            du_hd = uf - 0.57
+            hd_w = 0.065 if du_hd < 0.0 else 0.165
+            p_halfdome = 1.05 * math.exp(-(abs(du_hd / hd_w) ** 2.2)) * (0.48 + 0.52 * math.exp(-((vf - 0.50) / 0.34) ** 2))
+            p_right = 0.72 * math.exp(-((uf - 0.80) / 0.16) ** 2)
+            massif = 0.32 + p_left + p_halfdome + p_right
+            elev = -6.0 + env_y * massif * (84.0 * float(h[j, i]) + 36.0)
             Pm[idx_v] = (x, elev, -y)
-            Um[idx_v] = (uf * 22.0, vf * 11.0)
+            Um[idx_v] = (uf * 58.0, vf * 29.0)
             idx_v += 1
 
     jj, ii = np.meshgrid(np.arange(MY, dtype=np.uint32), np.arange(MX, dtype=np.uint32), indexing="ij")
@@ -623,21 +647,21 @@ def build_terrain_creek_bridge_and_monoliths(
     Im = np.stack([v00, v10, v11, v00, v11, v01], axis=-1).ravel()
     Nm = compute_smooth_normals(Pm, Im)
 
-    # Paint photoreal Yosemite alpenglow granite, dark pine talus foothills & snow-dusted high couloirs into COLOR_0!
+    # Authentic Cycles-matched Yosemite weathered fractured granite & dark pine-forested foothills!
     elev_m = Pm[:, 1]
     slope_up = np.clip(Nm[:, 1], 0.0, 1.0)
-    # Pale silver-warm Sierra granite cliff faces vs dark conifer talus at foothills vs bright high alpine snow
-    c_talus = np.array([0.11, 0.15, 0.09], np.float32)
-    c_cliff_warm = np.array([0.78, 0.72, 0.66], np.float32)
-    c_cliff_cool = np.array([0.42, 0.45, 0.52], np.float32)
-    c_snow = np.array([0.96, 0.98, 1.02], np.float32)
+    c_talus = np.array([0.045, 0.072, 0.036], np.float32)       # Deep conifer-forested Sierra foothills
+    c_cliff_warm = np.array([0.34, 0.32, 0.30], np.float32)     # Weathered silver-tan Yosemite granite
+    c_cliff_cool = np.array([0.14, 0.155, 0.18], np.float32)    # Dark fractured granite water-streaks
+    c_snow = np.array([0.74, 0.76, 0.80], np.float32)           # High Sierra alpine snow couloirs
 
-    tree_line = np.clip((elev_m - 58.0) / 48.0, 0.0, 1.0)
-    sun_face = np.clip(0.5 + 0.5 * (Nm[:, 0] * 0.55 + Nm[:, 2] * 0.65), 0.0, 1.0)
-    cliff_col = c_cliff_cool[None, :] * (1.0 - sun_face[:, None]) + c_cliff_warm[None, :] * sun_face[:, None]
-    base_col = c_talus[None, :] * (1.0 - tree_line[:, None]) + cliff_col * tree_line[:, None]
-    # Snow settles naturally on high less-vertical ledges & glacial couloirs (elev > 135m & slope_up > 0.52)
-    snow_mask = np.clip((elev_m - 132.0) / 55.0, 0.0, 1.0) * np.clip((slope_up - 0.46) / 0.28, 0.0, 1.0)
+    tree_line = np.clip((elev_m - 44.0) / 38.0, 0.0, 1.0)
+    steep_rock = np.clip((0.76 - slope_up) / 0.24, 0.0, 1.0)
+    rock_m = np.maximum(tree_line, steep_rock * np.clip((elev_m - 16.0) / 28.0, 0.0, 1.0))
+    crag_var = h.ravel()
+    cliff_col = c_cliff_cool[None, :] * (1.0 - crag_var[:, None]) + c_cliff_warm[None, :] * crag_var[:, None]
+    base_col = c_talus[None, :] * (1.0 - rock_m[:, None]) + cliff_col * rock_m[:, None]
+    snow_mask = np.clip((elev_m - 115.0) / 42.0, 0.0, 1.0) * np.clip((slope_up - 0.56) / 0.24, 0.0, 1.0)
     Cm[:, :3] = base_col * (1.0 - snow_mask[:, None]) + c_snow[None, :] * snow_mask[:, None]
     mb_peaks.add_chunk(Pm, Nm, Um, Im, Cm)
 
@@ -666,16 +690,16 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
         rads = rads_all[s0 : s0 + k]
 
         if order == 0:
-            n_sides = 14 if (tid < 6) else (10 if not is_batch else 6)
+            n_sides = 32 if (tid < 6) else (20 if not is_batch else 10)
         elif order == 1:
-            n_sides = 7 if not is_batch else 4
+            n_sides = 9 if not is_batch else 5
         elif order == 2:
-            n_sides = 5
+            n_sides = 6
         else:
             n_sides = 4
 
         if order == 0 and tid < 14:
-            n_sub = 40 if tid < 6 else 24
+            n_sub = 56 if tid < 6 else 32
             ts_old = np.linspace(0.0, 1.0, k, dtype=np.float32)
             ts_new = np.linspace(0.0, 1.0, n_sub, dtype=np.float32)
             pts = np.stack([np.interp(ts_new, ts_old, pts[:, a]) for a in range(3)], axis=-1).astype(np.float32)
@@ -766,33 +790,30 @@ def build_pine_needle_canopies_and_cones(data, mb_needles: list[MeshBuilder], mb
     n_fg = int(data["n_fg_trees"][0]) if "n_fg_trees" in data else 18
     rng = np.random.default_rng(7701)
 
-    # Compact, feathery horizontal Ponderosa pine fan-spray prototype:
-    # 13 slender fanning needles x 2 tris (26 tris/spray) arranged as an upward-cupped horizontal bough pad!
+    # Feathery botanical Ponderosa pine fan-spray prototype:
+    # 19 slender, delicate curved pine needles (w = 5.5..9mm — ZERO chunky bamboo leaves!)
     tuft_p, tuft_n, tuft_u, tuft_i, tuft_grad = [], [], [], [], []
     vc = 0
-    for bi in range(13):
-        f = bi / 12.0
-        # Fan across an organic horizontal spray + upper crown plumes (NOT a spherical sea-urchin!)
+    for bi in range(19):
+        f = bi / 18.0
         az = (bi * 2.399963229728653) + rng.uniform(-0.22, 0.22)
-        pitch = math.radians(52.0 + 30.0 * math.sin(f * math.pi) + rng.uniform(-10.0, 10.0))
-        d = np.array([math.sin(pitch) * math.cos(az), math.sin(pitch) * math.sin(az), math.cos(pitch) * 0.65], np.float32)
+        pitch = math.radians(46.0 + 34.0 * math.sin(f * math.pi) + rng.uniform(-12.0, 12.0))
+        d = np.array([math.sin(pitch) * math.cos(az), math.sin(pitch) * math.sin(az), math.cos(pitch) * 0.68], np.float32)
         d /= max(float(np.linalg.norm(d)), 1e-5)
         side = np.array([-math.sin(az), math.cos(az), 0.0], np.float32)
-        ln = float(rng.uniform(0.18, 0.29))
-        w = float(rng.uniform(0.014, 0.022))
-        base = np.array([math.cos(az) * 0.03, math.sin(az) * 0.03, 0.02 + 0.14 * f], np.float32)
+        ln = float(rng.uniform(0.19, 0.30))
+        w = float(rng.uniform(0.0055, 0.0092))
+        base = np.array([math.cos(az) * 0.035, math.sin(az) * 0.035, 0.015 + 0.14 * f], np.float32)
         p0 = base
-        p1 = base + d * (ln * 0.56) + np.array([0.0, 0.0, 0.012], np.float32)
-        p2 = base + d * ln + np.array([0.0, 0.0, -0.025], np.float32)
-        # Soft upward-biased botanical normal for luminous canopy skylight bounce!
+        p1 = base + d * (ln * 0.56) + np.array([0.0, 0.0, 0.014], np.float32)
+        p2 = base + d * ln + np.array([0.0, 0.0, -0.022], np.float32)
         nrm = np.array([0.0, 0.0, 0.72], np.float32) + d * 0.55
         nrm /= max(float(np.linalg.norm(nrm)), 1e-6)
-        verts = np.array([p0 - side * w, p0 + side * w, p1 + side * (w * 0.62), p2], np.float32)
+        verts = np.array([p0 - side * w, p0 + side * w, p1 + side * (w * 0.55), p2], np.float32)
         nrms = np.tile(nrm, (4, 1))
         uvs = np.array([[0, 0], [1, 0], [1, 0.6], [0.5, 1.0]], np.float32)
         tris = np.array([0, 1, 2, 0, 2, 3], np.uint32) + vc
-        # Tip-to-base luminance factor (darker shaded center -> brighter sunlit needle tips!)
-        grad = np.array([0.66, 0.66, 0.92, 1.15], np.float32)
+        grad = np.array([0.62, 0.62, 0.94, 1.18], np.float32)
         tuft_p.append(verts); tuft_n.append(nrms); tuft_u.append(uvs); tuft_i.append(tris); tuft_grad.append(grad)
         vc += 4
     TP = np.concatenate(tuft_p, axis=0)
@@ -826,11 +847,11 @@ def build_pine_needle_canopies_and_cones(data, mb_needles: list[MeshBuilder], mb
     keep_bg = rng.choice(bg_idx, size=min(len(bg_idx), 40000), replace=False) if len(bg_idx) > 40000 else bg_idx
     sel = np.concatenate([keep_fg, keep_bg])
 
-    # Rich Pinus ponderosa needle palette (linear RGB multiplied with neutral white material baseColor!)
-    col_sun = np.array([0.115, 0.185, 0.038], np.float32)    # Sunlit warm olive-chartreuse upper tips
-    col_mid = np.array([0.056, 0.125, 0.032], np.float32)    # Rich Yosemite Ponderosa conifer emerald
-    col_deep = np.array([0.028, 0.072, 0.024], np.float32)   # Cool deep-crown interior shade
-    col_aged = np.array([0.155, 0.095, 0.032], np.float32)   # Occasional aged russet-amber inner pine needles
+    # Rich Pinus ponderosa needle palette matching Blender Cycles v17 (warm sunlit yellow-olive tips -> rich Sierra emerald!)
+    col_sun = np.array([0.165, 0.215, 0.044], np.float32)    # Sunlit warm yellow-olive upper tips
+    col_mid = np.array([0.078, 0.142, 0.034], np.float32)    # Rich Yosemite Ponderosa conifer emerald
+    col_deep = np.array([0.034, 0.076, 0.024], np.float32)   # Deep-crown interior shade
+    col_aged = np.array([0.175, 0.105, 0.035], np.float32)   # Occasional aged russet-amber inner pine needles
 
     n_buckets = len(mb_needles)
     for idx in sel:
@@ -886,6 +907,7 @@ def build_boulders_cobbles_logs_and_flora(
     mb_grass: MeshBuilder,
     mb_fern: MeshBuilder,
     mb_flowers: MeshBuilder,
+    mb_duff: MeshBuilder,
 ) -> None:
     rng = np.random.default_rng(8822)
 
@@ -899,27 +921,46 @@ def build_boulders_cobbles_logs_and_flora(
         (-13.8, -14.8, 1.80), (13.4, -12.6, 1.70),
     ]
     def make_closed_sphere(nu_s: int, nv_s: int):
-        us = np.linspace(0, 2 * math.pi, nu_s, endpoint=False, dtype=np.float32)
-        vs = np.linspace(math.pi / (nv_s + 1), math.pi - math.pi / (nv_s + 1), nv_s, dtype=np.float32)
-        uu, vv = np.meshgrid(us, vs)
-        ring_p = np.stack([(np.sin(vv) * np.cos(uu)).ravel(), (np.sin(vv) * np.sin(uu)).ravel(), np.cos(vv).ravel()], axis=-1).astype(np.float32)
-        ring_uv = np.stack([(uu / (2 * math.pi)).ravel(), (vv / math.pi).ravel()], axis=-1).astype(np.float32)
-        n_idx = len(ring_p)
-        s_idx = n_idx + 1
-        pts_s = np.vstack([ring_p, np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], np.float32)])
-        uvs_s = np.vstack([ring_uv, np.array([[0.5, 0.0], [0.5, 1.0]], np.float32)])
-        tris_s = []
-        for i in range(nu_s):
-            inext = (i + 1) % nu_s
-            tris_s.extend([n_idx, inext, i])
-            b0 = (nv_s - 1) * nu_s
-            tris_s.extend([s_idx, b0 + i, b0 + inext])
-        for j in range(nv_s - 1):
-            for i in range(nu_s):
-                inext = (i + 1) % nu_s
-                a, b, c, d_i = j * nu_s + i, j * nu_s + inext, (j + 1) * nu_s + inext, (j + 1) * nu_s + i
-                tris_s.extend([a, c, b, a, d_i, c])
-        return pts_s, uvs_s, np.array(tris_s, np.uint32)
+        # Watertight pole-free subdivided icosphere (ZERO polar pinches, ZERO UV seam black dots!)
+        subdiv = 3 if nu_s >= 16 else 2
+        phi = (1.0 + math.sqrt(5.0)) * 0.5
+        verts = [
+            [-1, phi, 0], [1, phi, 0], [-1, -phi, 0], [1, -phi, 0],
+            [0, -1, phi], [0, 1, phi], [0, -1, -phi], [0, 1, -phi],
+            [phi, 0, -1], [phi, 0, 1], [-phi, 0, -1], [-phi, 0, 1],
+        ]
+        verts = [np.array(v, dtype=np.float32) / math.sqrt(v[0]**2 + v[1]**2 + v[2]**2) for v in verts]
+        faces = [
+            (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
+            (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
+            (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
+            (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+        ]
+        for _ in range(subdiv):
+            mid_cache: dict[tuple[int, int], int] = {}
+            new_faces = []
+            def midpoint(a_i: int, b_i: int) -> int:
+                key = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+                if key in mid_cache:
+                    return mid_cache[key]
+                m = verts[a_i] + verts[b_i]
+                m = m / max(float(np.linalg.norm(m)), 1e-6)
+                idx_m = len(verts)
+                verts.append(m.astype(np.float32))
+                mid_cache[key] = idx_m
+                return idx_m
+            for a_i, b_i, c_i in faces:
+                ab, bc, ca = midpoint(a_i, b_i), midpoint(b_i, c_i), midpoint(c_i, a_i)
+                new_faces.extend([(a_i, ab, ca), (b_i, bc, ab), (c_i, ca, bc), (ab, bc, ca)])
+            faces = new_faces
+        pts_s = np.stack(verts, axis=0).astype(np.float32)
+        # Smooth box-like continuous UV projection (no atan2 wrap seam!)
+        uvs_s = np.stack([
+            pts_s[:, 0] * 0.45 + pts_s[:, 2] * 0.25 + 0.5,
+            pts_s[:, 1] * 0.45 + pts_s[:, 2] * 0.35 + 0.5,
+        ], axis=-1).astype(np.float32)
+        tris_s = np.array(faces, dtype=np.uint32).ravel()
+        return pts_s, uvs_s, tris_s
 
     base_sp, sp_uv, sp_tris = make_closed_sphere(22, 13)
 
@@ -939,12 +980,12 @@ def build_boulders_cobbles_logs_and_flora(
         co = co * crag[:, None] + np.array([rx, ry, rz], np.float32)
         P = sim_to_yup(co)
         N = compute_smooth_normals(P, sp_tris)
-        # Warm Yosemite granodiorite with mossy upper faces (ZERO cool cyan tint!)
+        # Warm sun-baked Yosemite granodiorite with subtle olive-lichen upper faces (ZERO cool cyan tint!)
         up_w = np.clip(N[:, 1], 0.0, 1.0)
         C = np.ones((len(P), 4), dtype=np.float32)
-        C[:, 0] = 0.74 - 0.18 * (up_w ** 2)
-        C[:, 1] = 0.68 - 0.04 * (up_w ** 2)
-        C[:, 2] = 0.58 - 0.22 * (up_w ** 2)
+        C[:, 0] = 0.78 - 0.14 * (up_w ** 2)
+        C[:, 1] = 0.74 - 0.05 * (up_w ** 2)
+        C[:, 2] = 0.66 - 0.18 * (up_w ** 2)
         mb_rock.add_chunk(P, N, sp_uv * 3.2, sp_tris, C)
 
     # 1b) Closed-pole smooth submerged & shoreline Yosemite river cobbles (ZERO pole holes!)
@@ -1003,55 +1044,139 @@ def build_boulders_cobbles_logs_and_flora(
         C[:, 2] = 0.72 * (1.0 - 0.65 * up)
         mb_log.add_chunk(P, N, UV.reshape(-1, 2), I, C)
 
-    # 3) Lush Multi-Height Golden-Tipped Yosemite Meadow Bunchgrass (5,200 clumps with COLOR_0 gradients!)
+    # 3) Dense Patchy Yosemite Meadow Bunchgrass (16,000 graceful arched clumps — UNMISTAKABLE golden-yellow patches + lush emerald creek/shade patches!)
     grass_patches = [
         (-12.5, -24.0), (1.5, -34.0), (12.5, -24.0), (22.0, -18.0), (-18.0, -16.0),
         (-5.5, -26.0), (8.2, -26.5), (-7.0, -18.0), (8.5, -18.0), (-4.0, -11.5),
         (7.5, -11.0), (-14.0, 2.0), (-6.0, 10.0), (8.0, 12.0), (-18.0, 18.0),
         (16.0, 22.0), (0.0, 26.0), (-12.0, 32.0), (12.0, 35.0),
+        (-3.5, -32.0), (4.5, -32.0), (-9.0, -30.0), (9.5, -30.0), (-6.5, -36.0), (6.5, -36.0),
+        (-14.0, -34.0), (14.0, -34.0), (-2.0, -24.0), (3.8, -24.0),
     ]
-    gp, gi, gc = [], [], []
-    for k in range(11):
-        a = k * (2 * math.pi / 11.0) + rng.uniform(-0.22, 0.22)
+    gp, gi, g_t = [], [], []
+    vc_g = 0
+    for k in range(13):
+        a = k * (2 * math.pi / 13.0) + rng.uniform(-0.24, 0.24)
         da, pa = np.array([math.cos(a), math.sin(a), 0.0], np.float32), np.array([-math.sin(a), math.cos(a), 0.0], np.float32)
-        h_b = rng.uniform(0.18, 0.44)
-        r0 = rng.uniform(0.015, 0.16)
+        h_b = rng.uniform(0.16, 0.42)
+        arch = rng.uniform(0.16, 0.36)
+        r0 = rng.uniform(0.01, 0.16)
         b0 = da * r0
-        tip = b0 + da * rng.uniform(0.15, 0.34) + np.array([0.0, 0.0, h_b], np.float32)
-        gp.extend([b0 - pa * 0.015, b0 + pa * 0.015, tip])
-        gi.extend([k * 3, k * 3 + 1, k * 3 + 2])
-        # Rich emerald root -> warm sunlit golden-straw tip!
-        gc.extend([[0.055, 0.115, 0.024, 1.0], [0.055, 0.115, 0.024, 1.0], [0.26, 0.24, 0.068, 1.0]])
+        mid = b0 + da * (arch * 0.48) + np.array([0.0, 0.0, h_b * 0.68], np.float32)
+        tip = b0 + da * arch + np.array([0.0, 0.0, h_b * 0.48], np.float32)
+        w0 = float(rng.uniform(0.008, 0.013))
+        gp.extend([b0 - pa * w0, b0 + pa * w0, mid + pa * (w0 * 0.55), mid - pa * (w0 * 0.55), tip])
+        gi.extend([vc_g, vc_g + 1, vc_g + 2, vc_g, vc_g + 2, vc_g + 3, vc_g + 3, vc_g + 2, vc_g + 4])
+        g_t.extend([0.0, 0.0, 0.62, 0.62, 1.0])
+        vc_g += 5
     GP = np.array(gp, np.float32)
     GI = np.array(gi, np.uint32)
-    GC = np.array(gc, np.float32)
+    GT = np.array(g_t, np.float32)[:, None]
     GU = np.zeros((len(GP), 2), np.float32)
     GN = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (len(GP), 1))
 
+    # Distinct botanical palettes: Sun-bleached Yosemite golden-wheat dry grass vs moist emerald meadow grass
+    g_gold_root = np.array([0.22, 0.155, 0.042], np.float32)
+    g_gold_tip  = np.array([0.62, 0.46, 0.130], np.float32)
+    g_grn_root  = np.array([0.048, 0.105, 0.022], np.float32)
+    g_grn_tip   = np.array([0.175, 0.245, 0.048], np.float32)
+
     grass_placed = 0
-    for _ in range(9000):
-        if grass_placed >= 5200:
+    for _ in range(28000):
+        if grass_placed >= 16000:
             break
         pcx, pcy = grass_patches[int(rng.integers(0, len(grass_patches)))]
-        x, y = pcx + rng.normal(0, 5.2), pcy + rng.normal(0, 4.6)
-        # Keep compacted dirt road centerline & deep creek water channel clear!
-        if abs(x - trail_center_x(y)) < 1.85 and -38.0 <= y <= 65.0:
-            continue
+        x, y = pcx + rng.normal(0, 4.6), pcy + rng.normal(0, 4.0)
+        dt_r = abs(x - trail_center_x(y))
+        # Leave twin tire tracks clear, while allowing wispy sparse grass tufts right along trail shoulders & center crown!
+        if dt_r < 1.72 and -38.0 <= y <= 65.0:
+            if not (dt_r < 0.34 and rng.random() < 0.18):
+                continue
         if abs(y - creek_center_y(x)) < 2.25:
             continue
         z = terrain_height_sim(x, y) - 0.02
-        scl = float(rng.uniform(0.65, 1.48))
+        scl = float(rng.uniform(0.58, 1.38)) * (0.48 if dt_r < 0.45 else 1.0)
         yaw = float(rng.uniform(0, 6.283))
         cy_r, sy_r = math.cos(yaw), math.sin(yaw)
         R = np.array([[cy_r, -sy_r, 0], [sy_r, cy_r, 0], [0, 0, 1]], np.float32)
         wp = (GP * scl) @ R.T + np.array([x, y, z], np.float32)
-        # Natural patch-to-patch dryness variation (creek-bank grass is lusher emerald, sunny meadow is warmer gold!)
-        near_creek = max(0.0, 1.0 - abs(y - creek_center_y(x)) / 5.5)
-        wc = GC.copy()
-        wc[:, 0] *= float(rng.uniform(0.82, 1.22)) * (1.0 - 0.35 * near_creek)
-        wc[:, 1] *= float(rng.uniform(0.86, 1.18)) * (1.0 + 0.18 * near_creek)
+        # Shared spatial yellow-vs-green meadow patch field -> unmistakable sun-warmed golden-yellow grass patches!
+        yp = yellow_grass_patch(x, y)
+        # Sharpen per-clump dry-vs-green patch separation slightly with local variation
+        yp_clump = max(0.0, min(1.0, yp + float(rng.uniform(-0.18, 0.18))))
+        c_root = g_grn_root * (1.0 - yp_clump) + g_gold_root * yp_clump
+        c_tip  = g_grn_tip  * (1.0 - yp_clump) + g_gold_tip  * yp_clump
+        wc = np.ones((len(GP), 4), dtype=np.float32)
+        jit_c = float(rng.uniform(0.86, 1.16))
+        wc[:, :3] = np.clip((c_root[None, :] * (1.0 - GT) + c_tip[None, :] * GT) * jit_c, 0.015, 0.85)
         mb_grass.add_chunk(sim_to_yup(wp), sim_to_yup(GN), GU, GI, wc)
         grass_placed += 1
+
+    # 3b) 8,000 Real 3D Fallen Russet Ponderosa Pine-Needle & Bark-Flake Duff Clusters (matching Cycles v17 forest floor!)
+    dp_p, dp_i, dp_c = [], [], []
+    vc_d = 0
+    for ni in range(18):
+        az = rng.uniform(0, 6.283)
+        ox, oy = rng.uniform(-0.48, 0.48), rng.uniform(-0.48, 0.48)
+        ln = rng.uniform(0.16, 0.30)
+        w_n = rng.uniform(0.008, 0.014)
+        dx, dy = math.cos(az), math.sin(az)
+        px, py = -dy * w_n, dx * w_n
+        z0 = rng.uniform(0.004, 0.020)
+        z1 = rng.uniform(0.008, 0.036)
+        dp_p.extend([[ox - px, oy - py, z0], [ox + px, oy + py, z0], [ox + dx * ln, oy + dy * ln, z1]])
+        dp_i.extend([vc_d, vc_d + 1, vc_d + 2])
+        shade = rng.uniform(0.75, 1.25)
+        # Warm russet-cinnamon dried fallen ponderosa pine needles & bark chips
+        col_n = [0.22 * shade, 0.095 * shade, 0.032 * shade, 1.0]
+        dp_c.extend([col_n, col_n, [col_n[0] * 1.15, col_n[1] * 1.12, col_n[2] * 1.05, 1.0]])
+        vc_d += 3
+    DP = np.array(dp_p, np.float32)
+    DI = np.array(dp_i, np.uint32)
+    DC = np.array(dp_c, np.float32)
+    DN = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (len(DP), 1))
+    DU = np.zeros((len(DP), 2), np.float32)
+
+    for _ in range(8000):
+        # Concentrate inside cathedral forest floor & feather naturally across dirt trail shoulders!
+        if rng.random() < 0.72:
+            x = float(rng.uniform(-34.0, 34.0))
+            y = float(rng.uniform(-16.0, 48.0))
+        else:
+            y = float(rng.uniform(-38.0, 32.0))
+            side_s = float(rng.choice([-1.0, 1.0]))
+            x = trail_center_x(y) + side_s * float(rng.uniform(0.95, 2.85))
+        if abs(y - creek_center_y(x)) < 2.5:
+            continue
+        z = terrain_height_sim(x, y) + 0.002
+        scl = float(rng.uniform(0.85, 1.85))
+        yaw = float(rng.uniform(0, 6.283))
+        cy_r, sy_r = math.cos(yaw), math.sin(yaw)
+        R = np.array([[cy_r, -sy_r, 0], [sy_r, cy_r, 0], [0, 0, 1]], np.float32)
+        wp = (DP * scl) @ R.T + np.array([x, y, z], np.float32)
+        mb_duff.add_chunk(sim_to_yup(wp), sim_to_yup(DN), DU, DI, DC)
+
+    # 3c) 1,800 Real 3D Trail-Edge Granite Stones & Gravel Pebbles (breaks up flat dirt road into photographic Sierra backcountry trail!)
+    peb_sp, peb_uv, peb_tris = make_closed_sphere(8, 4)
+    for _ in range(1800):
+        y = float(rng.uniform(-40.0, 38.0))
+        tx = trail_center_x(y)
+        if rng.random() < 0.75:
+            side_s = float(rng.choice([-1.0, 1.0]))
+            x = tx + side_s * float(rng.uniform(0.95, 2.35)) + float(rng.normal(0.0, 0.25))
+        else:
+            x = tx + float(rng.uniform(-1.1, 1.1))
+        if abs(y - creek_center_y(x)) < 2.8:
+            continue
+        cz = terrain_height_sim(x, y) - 0.005
+        r_p = float(rng.uniform(0.025, 0.095))
+        sc = np.array([rng.uniform(0.8, 1.5), rng.uniform(0.7, 1.3), rng.uniform(0.32, 0.58)], np.float32) * r_p
+        co = peb_sp * sc[None, :] + np.array([x, y, cz], np.float32)
+        P_p = sim_to_yup(co)
+        N_p = compute_smooth_normals(P_p, peb_tris)
+        tint = float(rng.uniform(0.45, 0.85))
+        C_p = np.tile(np.array([tint * 1.04, tint * 0.96, tint * 0.86, 1.0], np.float32), (len(P_p), 1))
+        mb_rock.add_chunk(P_p, N_p, peb_uv * 1.5, peb_tris, C_p)
 
     # 4) Feathered multi-pinnae Yosemite Bracken Ferns (1,300 rosettes along creek banks, tree bases & shaded glades!)
     fp, fn, fi, fc = [], [], [], []
@@ -1102,8 +1227,8 @@ def build_boulders_cobbles_logs_and_flora(
     FU = np.zeros((len(FP), 2), np.float32)
 
     fern_placed = 0
-    for _ in range(3000):
-        if fern_placed >= 1300:
+    for _ in range(5200):
+        if fern_placed >= 2400:
             break
         if rng.random() < 0.38:
             # Lush creek-bank ferns!
@@ -1152,7 +1277,7 @@ def build_boulders_cobbles_logs_and_flora(
                     [ox + ca * rad_fl * 0.4 - sa * 0.022, oy + sa * rad_fl * 0.4 + ca * 0.022, z_fl + 0.038],
                 ])
                 lp_i.extend([vc_l, vc_l + 1, vc_l + 2])
-                lp_c.extend([[0.12, 0.08, 0.42, 1.0], [0.22, 0.16, 0.68, 1.0], [0.34, 0.28, 0.85, 1.0]])
+                lp_c.extend([[0.09, 0.09, 0.24, 1.0], [0.14, 0.14, 0.36, 1.0], [0.22, 0.21, 0.44, 1.0]])
                 vc_l += 3
     LP, LI, LC = np.array(lp_p, np.float32), np.array(lp_i, np.uint32), np.array(lp_c, np.float32)
     LN = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (len(LP), 1))
@@ -1176,29 +1301,29 @@ def build_boulders_cobbles_logs_and_flora(
                 [ox + ca * 0.045 + sa * 0.026, oy + sa * 0.045 - ca * 0.026, h_st + 0.036],
             ])
             pp_i.extend([vc_p, vc_p + 1, vc_p + 2])
-            pp_c.extend([[0.68, 0.24, 0.01, 1.0], [0.92, 0.44, 0.02, 1.0], [0.95, 0.56, 0.04, 1.0]])
+            pp_c.extend([[0.46, 0.22, 0.025, 1.0], [0.64, 0.36, 0.04, 1.0], [0.72, 0.46, 0.06, 1.0]])
             vc_p += 3
     PP, PI, PC = np.array(pp_p, np.float32), np.array(pp_i, np.uint32), np.array(pp_c, np.float32)
     PN = np.tile(np.array([0.0, 0.0, 1.0], np.float32), (len(PP), 1))
     PU = np.zeros((len(PP), 2), np.float32)
 
+    # Organic creek-bank & boulder-side wildflower clusters (restrained natural photography, zero neon confetti!)
     flower_spots = [
-        (-6.2, -25.0), (-8.5, -20.5), (7.6, -24.5), (9.4, -20.0),
-        (-3.5, -18.5), (5.8, -18.2), (-5.8, -11.5), (6.5, -10.8),
-        (-11.5, -27.5), (11.2, -28.0), (-2.8, -32.0), (4.8, -31.5),
+        (-8.2, -18.5), (9.2, -18.0), (-4.2, -18.2), (6.5, -17.5),
+        (-6.2, -11.8), (7.0, -11.2), (-11.0, -22.5), (11.5, -21.0),
     ]
     fl_placed = 0
-    for _ in range(1600):
-        if fl_placed >= 680:
+    for _ in range(900):
+        if fl_placed >= 240:
             break
         fcx, fcy = flower_spots[int(rng.integers(0, len(flower_spots)))]
-        x, y = fcx + rng.normal(0, 3.0), fcy + rng.normal(0, 2.6)
-        if abs(x - trail_center_x(y)) < 2.3 and -38.0 <= y <= 40.0:
+        x, y = fcx + rng.normal(0, 2.2), fcy + rng.normal(0, 1.8)
+        if abs(x - trail_center_x(y)) < 3.2 and -38.0 <= y <= 40.0:
             continue
-        if abs(y - creek_center_y(x)) < 2.4:
+        if abs(y - creek_center_y(x)) < 2.5:
             continue
         z = terrain_height_sim(x, y) - 0.01
-        scl = float(rng.uniform(0.75, 1.30))
+        scl = float(rng.uniform(0.65, 1.08))
         yaw = float(rng.uniform(0, 6.283))
         cy_r, sy_r = math.cos(yaw), math.sin(yaw)
         R = np.array([[cy_r, -sy_r, 0], [sy_r, cy_r, 0], [0, 0, 1]], np.float32)
@@ -1397,6 +1522,11 @@ def main() -> None:
             "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.52},
             "doubleSided": True,
         },
+        {  # 11: FallenPineDuff (3D fallen russet Ponderosa pine-needle mats & bark flakes!)
+            "name": "FallenPineDuff",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.88},
+            "doubleSided": True,
+        },
     ]
 
     mb_floor = MeshBuilder("SierraValleyFloor", 5)
@@ -1413,17 +1543,18 @@ def main() -> None:
     mb_grass = MeshBuilder("SierraMeadowGrass", 7)
     mb_fern = MeshBuilder("YosemiteBrackenFerns", 8)
     mb_flowers = MeshBuilder("SierraWildflowers", 10)
+    mb_duff = MeshBuilder("FallenPineDuff", 11)
     mb_needles = [MeshBuilder(f"PonderosaCanopy_{i}", 3) for i in range(8)]
 
     build_terrain_creek_bridge_and_monoliths(data, mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs)
     sweep_branch_tubes(data, bark_hgt, mb_trunk, mb_limb, mb_dead)
     build_pine_needle_canopies_and_cones(data, mb_needles, mb_cones)
-    build_boulders_cobbles_logs_and_flora(data, mb_rock, mb_log, mb_grass, mb_fern, mb_flowers)
+    build_boulders_cobbles_logs_and_flora(data, mb_rock, mb_log, mb_grass, mb_fern, mb_flowers, mb_duff)
 
     builders = [
         mb_floor, mb_water, mb_peaks, mb_bridge_deck, mb_bridge_logs,
         mb_trunk, mb_limb, mb_dead, mb_cones, mb_rock, mb_log,
-        mb_grass, mb_fern, mb_flowers,
+        mb_grass, mb_fern, mb_flowers, mb_duff,
     ] + mb_needles
     write_glb(builders, materials, images_png, OUT_GLB)
     print(f"[Simulature v3 MEGACOOK] Total time: {time.perf_counter()-t0:.2f}s")
