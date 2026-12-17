@@ -183,117 +183,55 @@ def _fft_blur_periodic(img: np.ndarray, sigma: float) -> np.ndarray:
     return out
 
 
-def _quilt_seam_1d(img: np.ndarray, overlap: int = 144) -> np.ndarray:
-    """Efros-Freeman minimum-error-boundary seam quilting along axis=1 (horizontal wrap -> 100% seamless!)."""
-    H, W, _ = img.shape
-    ov = min(overlap, W // 4)
-    # Roll image by W//2 so original left/right wrap border sits in the center, then cut optimal irregular fissure path!
-    a = np.roll(img, W // 2, axis=1)
-    # Overlap region compares left-half edge against right-half edge shifted by ov
-    half = W // 2
-    s0 = half - ov // 2
-    left_patch = a[:, s0 : s0 + ov, :]
-    # Source strip from right side wrapping cleanly around
-    b = img[:, :ov, :]
-    # Actually simplest exact periodic Efros-Freeman quilt:
-    # Crop strip [0 : W - ov] and quilt overlap [W - ov : W] onto [0 : ov] via minimum-error path!
-    strip_l = img[:, :ov, :]
-    strip_r = img[:, W - ov :, :]
-    err = np.sum((strip_l - strip_r) ** 2, axis=-1).astype(np.float32)
-    cost = err.copy()
-    back = np.zeros((H, ov), dtype=np.int32)
-    for y in range(1, H):
-        prev = cost[y - 1]
-        c_mid = prev
-        c_left = np.concatenate([[1e9], prev[:-1]])
-        c_right = np.concatenate([prev[1:], [1e9]])
-        stack = np.stack([c_left, c_mid, c_right], axis=0)
-        best = np.argmin(stack, axis=0)
-        cost[y] += stack[best, np.arange(ov)]
-        back[y] = np.clip(np.arange(ov) + (best - 1), 0, ov - 1)
-    cut = np.zeros(H, dtype=np.int32)
-    cut[H - 1] = int(np.argmin(cost[H - 1]))
-    for y in range(H - 2, -1, -1):
-        cut[y] = back[y + 1, cut[y + 1]]
-    xs = np.arange(ov)[None, :]
-    # Crisp 6px smooth transition right along the minimum-error fissure cut (ZERO double-exposure ghosting!)
-    w = np.clip((xs - cut[:, None] + 3.0) / 6.0, 0.0, 1.0).astype(np.float32)
-    blended = strip_r * (1.0 - w[..., None]) + strip_l * w[..., None]
-    out = np.concatenate([blended, img[:, ov : W - ov, :]], axis=1)
-    # Resize smoothly back to exact W width
-    im_pil = Image.fromarray((np.clip(out, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB")
-    im_pil = im_pil.resize((W, H), Image.Resampling.LANCZOS)
-    return np.asarray(im_pil, dtype=np.float32) / 255.0
-
-
 def make_bark_textures() -> tuple[bytes, bytes, bytes, np.ndarray]:
-    """Build 2048^2 100% seamless photogrammetry Yosemite Ponderosa Pine bark PBR suite (albedo + Vulkan-signed normal + roughness + co-aligned 3D displacement!)."""
+    """Build 2048^2 100% pure-physics Simulature Gate 3 Pinus ponderosa bark PBR suite (ZERO scans — albedo + Vulkan-signed normal + roughness + co-aligned 3D displacement!)."""
     N = 2048
-    scan_p = BARK_DIR / "ponderosa_bark_photogrammetry_albedo.png"
-    if scan_p.is_file():
-        raw = np.asarray(Image.open(scan_p).convert("RGB"), dtype=np.float32) / 255.0
-        # 1) Efros-Freeman minimum-error-boundary quilt both horizontally and vertically -> 100% invisible wrap seams!
-        q_h = _quilt_seam_1d(raw, overlap=140)
-        q_hv = np.transpose(_quilt_seam_1d(np.transpose(q_h, (1, 0, 2)), overlap=140), (1, 0, 2))
-        alb_srgb = np.asarray(
-            Image.fromarray((np.clip(q_hv, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB").resize((N, N), Image.Resampling.LANCZOS),
+    alb_srgb = np.asarray(
+        Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    ) / 255.0
+    ao_np = np.asarray(
+        Image.open(BARK_DIR / "bark_ao.png").convert("L").resize((N, N), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    ) / 255.0
+    rgh_np = np.asarray(
+        Image.open(BARK_DIR / "bark_rough.png").convert("L").resize((N, N), Image.Resampling.LANCZOS),
+        dtype=np.float32,
+    ) / 255.0
+    bark_disp = (
+        np.asarray(
+            Image.open(BARK_DIR / "bark_macro_disp16.png").resize((N, N), Image.Resampling.LANCZOS),
             dtype=np.float32,
-        ) / 255.0
+        )
+        / 65535.0
+    )
 
-        # 2) Equalize ultra-low-frequency lighting drift so 24m tall trunks have ZERO horizontal/vertical tiling bands!
-        a_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
-        luma = 0.2126 * a_lin[..., 0] + 0.7152 * a_lin[..., 1] + 0.0722 * a_lin[..., 2]
-        luma_low = _fft_blur_periodic(luma, 140.0)
-        luma_mean = float(luma.mean())
-        eq_gain = np.clip(luma_mean / np.maximum(luma_low, 0.04), 0.72, 1.38)
-        a_lin = a_lin * (0.42 + 0.58 * eq_gain[..., None])
+    # 1) Calibrate linear albedo cleanly for CybrVybe Golden Morning path-traced exposure (warm dusty cinnamon-peach + weathered ash-taupe + crisp textured canyon shelves!)
+    a_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
+    ao_boost = 0.78 + 0.22 * ao_np[..., None]
+    a_lin_cal = np.clip(a_lin * 0.62 * ao_boost * np.array([1.03, 0.96, 0.90], dtype=np.float32), 0.005, 0.85)
+    a_srgb_out = np.power(a_lin_cal, 1.0 / 2.2)
+    alb_b = png_bytes_from_img(Image.fromarray((a_srgb_out * 255.0).round().astype(np.uint8), mode="RGB"))
 
-        # 3) Calibrate linear albedo to true Yosemite Pinus ponderosa reflectance (warm cinnamon-tan plates + silver-ash rims + deep umber fissures!)
-        a_lin_cal = np.clip(a_lin * 0.58 * np.array([1.06, 0.96, 0.87], dtype=np.float32), 0.004, 0.85)
-        a_srgb_out = np.power(a_lin_cal, 1.0 / 2.2)
-        alb_b = png_bytes_from_img(Image.fromarray((a_srgb_out * 255.0).round().astype(np.uint8), mode="RGB"))
+    # 2) Convert pure-physics OpenGL tangent-space normal map -> exact CybrVybe Vulkan/glTF sign (ny = -ny!)
+    n_np = (
+        np.asarray(
+            Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS),
+            dtype=np.float32,
+        )
+        / 255.0
+        * 2.0
+        - 1.0
+    )
+    n_np[..., 1] = -n_np[..., 1]  # CRITICAL: CybrVybe mesh.cpp uses B = +dP/dv -> Vulkan/DirectX -dH/diy sign!
+    n_np /= np.maximum(np.linalg.norm(n_np, axis=-1, keepdims=True), 1e-6)
+    nrm_b = png_bytes_from_img(Image.fromarray((np.clip(n_np * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8), mode="RGB"))
 
-        # 4) Derive exact 1:1 co-aligned multi-scale heightmap directly from photogrammetry bark fissures & exfoliating scales!
-        l_eq = 0.2126 * a_lin[..., 0] + 0.7152 * a_lin[..., 1] + 0.0722 * a_lin[..., 2]
-        l_srgb = np.power(np.clip(l_eq, 0.0, 1.0), 1.0 / 2.2)
-        p02, p98 = float(np.percentile(l_srgb, 2)), float(np.percentile(l_srgb, 98))
-        h_raw = np.clip((l_srgb - p02) / max(p98 - p02, 1e-4), 0.0, 1.0)
-        # Emphasize deep dark fissure valleys vs raised exfoliating bark plate plateaus
-        h_plate = np.power(h_raw, 0.78)
-        h_macro = _fft_blur_periodic(h_plate, 11.0)
-        h_med = _fft_blur_periodic(h_plate, 2.6)
-        h_fine = h_plate
-        bark_disp = np.clip(0.58 * h_macro + 0.30 * h_med + 0.12 * h_fine, 0.0, 1.0).astype(np.float32)
-
-        # 5) Multi-scale Vulkan/glTF-signed normal map (nx = -dH/dx, ny = -dH/dy!) co-aligned to every single peeling scale!
-        def sobel_xy(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-            gx = (np.roll(arr, -1, axis=1) - np.roll(arr, 1, axis=1)) * 0.5
-            gy = (np.roll(arr, -1, axis=0) - np.roll(arr, 1, axis=0)) * 0.5
-            return gx, gy
-
-        gxm, gym = sobel_xy(h_macro)
-        gx2, gy2 = sobel_xy(h_med)
-        gxf, gyf = sobel_xy(h_fine)
-        gx_tot = gxm * 16.0 + gx2 * 8.5 + gxf * 3.4
-        gy_tot = gym * 16.0 + gy2 * 8.5 + gyf * 3.4
-        nx, ny, nz = -gx_tot, -gy_tot, np.ones_like(gx_tot)
-        inv_l = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
-        n_out = np.clip(np.stack([nx * inv_l * 0.5 + 0.5, ny * inv_l * 0.5 + 0.5, nz * inv_l * 0.5 + 0.5], axis=-1), 0.0, 1.0)
-        nrm_b = png_bytes_from_img(Image.fromarray((n_out * 255.0).round().astype(np.uint8), mode="RGB"))
-
-        # 6) Co-aligned dry matte cork roughness (fissures 0.98, weathered outer plates 0.87)
-        mr = np.zeros((N, N, 3), dtype=np.uint8)
-        rgh = np.clip(0.98 - 0.11 * bark_disp, 0.85, 0.99)
-        mr[..., 1] = (rgh * 255.0).round().astype(np.uint8)
-        mr_b = png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
-        return alb_b, nrm_b, mr_b, bark_disp
-
-    # Fallback if scan is missing
-    disp = np.asarray(Image.open(BARK_DIR / "bark_macro_disp16.png").resize((N, N), Image.Resampling.LANCZOS), dtype=np.float32) / 65535.0
-    alb = Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS)
-    nrm = Image.open(BARK_DIR / "bark_normal.png").convert("RGB").resize((N, N), Image.Resampling.LANCZOS)
-    mr = np.zeros((N, N, 3), dtype=np.uint8); mr[..., 1] = 238
-    return png_bytes_from_img(alb), png_bytes_from_img(nrm), png_bytes_from_img(Image.fromarray(mr, mode="RGB")), disp
+    # 3) Co-aligned dry matte chalky-cork roughness map
+    mr = np.zeros((N, N, 3), dtype=np.uint8)
+    mr[..., 1] = (np.clip(rgh_np, 0.84, 0.99) * 255.0).round().astype(np.uint8)
+    mr_b = png_bytes_from_img(Image.fromarray(mr, mode="RGB"))
+    return alb_b, nrm_b, mr_b, bark_disp
 
 
 def make_timber_textures() -> tuple[bytes, bytes, bytes]:
@@ -326,10 +264,8 @@ def make_timber_textures() -> tuple[bytes, bytes, bytes]:
 
 
 def make_deadwood_texture() -> bytes:
-    """Weathered Yosemite silver-taupe driftwood & fallen nurse log bark texture derived from photogrammetry Ponderosa bark."""
-    scan_p = BARK_DIR / "ponderosa_bark_photogrammetry_albedo.png"
-    src = scan_p if scan_p.is_file() else (BARK_DIR / "bark_albedo.png")
-    alb = np.asarray(Image.open(src).convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    """Weathered Yosemite silver-taupe driftwood & fallen nurse log bark texture derived from pure-physics Simulature Ponderosa bark."""
+    alb = np.asarray(Image.open(BARK_DIR / "bark_albedo.png").convert("RGB").resize((1024, 1024), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
     luma = 0.299 * alb[..., 0] + 0.587 * alb[..., 1] + 0.114 * alb[..., 2]
     desat = luma[..., None] * np.array([0.82, 0.78, 0.72], dtype=np.float32) + alb * 0.18
     out = np.clip((desat ** 1.25) * 0.56, 0.02, 0.78)
@@ -934,9 +870,9 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
 
         if order == 0:
             if tid == 0:
-                n_sides = 128  # Hero Mother Tree: photogrammetry 3D-displaced Ponderosa bark!
+                n_sides = 160  # Hero Mother Tree: pure-physics 3D-displaced Ponderosa bark (zero low-poly pinch facets!)
             elif tid < 8:
-                n_sides = 88   # Foreground cathedral trunks: crisp sculptural 3D bark plates!
+                n_sides = 96   # Foreground cathedral trunks: crisp sculptural 3D bark plates!
             elif not is_batch:
                 n_sides = 48
             else:
@@ -949,7 +885,7 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
             n_sides = 4
 
         if order == 0 and tid < 18:
-            n_sub = 220 if tid == 0 else (160 if tid < 8 else 96)
+            n_sub = 320 if tid == 0 else (180 if tid < 8 else 96)
             ts_old = np.linspace(0.0, 1.0, k, dtype=np.float32)
             ts_new = np.linspace(0.0, 1.0, n_sub, dtype=np.float32)
             pts = np.stack([np.interp(ts_new, ts_old, pts[:, a]) for a in range(3)], axis=-1).astype(np.float32)
@@ -971,8 +907,8 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
         angs = np.linspace(0.0, 2.0 * math.pi, n_sides + 1, dtype=np.float32)
         ca, sa = np.cos(angs), np.sin(angs)
         uf_arr = np.linspace(0.0, 1.0, n_sides + 1, dtype=np.float32)
-        # Authentic physical Yosemite Ponderosa bark plate scale (~1.48m circumference / ~1.65m height per 2K photogrammetry tile!)
-        u_tiles = max(1.0, round(float(rads[0]) * 2.0 * math.pi / 1.48)) if order == 0 else 1.0
+        # Authentic physical Yosemite Ponderosa bark shield density (~1.65m circumference / ~1.85m height per pure-physics 2K tile!)
+        u_tiles = max(1.0, round(float(rads[0]) * 2.0 * math.pi / 1.65)) if order == 0 else 1.0
         do_disp = (order == 0 and tid < 18)
 
         V_sim = np.zeros((k, n_sides + 1, 3), dtype=np.float32)
@@ -998,7 +934,7 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
             v_vec /= max(float(np.linalg.norm(v_vec)), 1e-6)
 
             r_i = float(rads[i])
-            vv = float(s_cum[i]) / 1.65
+            vv = float(s_cum[i]) / 1.85
             radial = u_vec[None, :] * ca[:, None] + v_vec[None, :] * sa[:, None]
             # Cycles v17 organic 5-lobe buttress root fluting + gnarled limb irregularity!
             z_loc_i = float(pts[i, 2]) - z0_trunk
@@ -1019,7 +955,7 @@ def sweep_branch_tubes(data, bark_hgt: np.ndarray, mb_trunk: MeshBuilder, mb_lim
                 h0 = (1.0 - wx_arr) * bark_hgt[y0, x0_arr] + wx_arr * bark_hgt[y0, x1_arr]
                 h1 = (1.0 - wx_arr) * bark_hgt[y1, x0_arr] + wx_arr * bark_hgt[y1, x1_arr]
                 hb = (1.0 - wy) * h0 + wy * h1
-                disp_amp = min(0.032, r_i * 0.105) if tid < 8 else min(0.024, r_i * 0.085)
+                disp_amp = min(0.032, r_i * 0.095) if tid < 8 else min(0.024, r_i * 0.080)
                 r_arr += (hb - 0.5) * disp_amp
             V_sim[i] = pts[i][None, :] + radial * r_arr[:, None]
             UV[i, :, 0] = uf_arr * u_tiles
