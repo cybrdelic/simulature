@@ -1,0 +1,103 @@
+"""Example 05 — GPU Coupled Climate & Surface Weathering (Sierra vs Coastal Bluff).
+
+Runs solve_climate_fields() on a synthetic ridge-and-valley heightfield under two
+contrasting climates (Sierra alpine moss vs Del Playa oceanfront salt-spray), couples
+both fields onto a live 512x512 Simulature stucco/concrete surface via
+apply_climate_weathering(), verifies physical trends, and exports a 6-panel sheet.
+"""
+from __future__ import annotations
+
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from _common import colormap_viridis, maybe_open_image, parse_example_args, save_contact_sheet, to_rgb_u8
+from simulature.climate.weather_fields import ClimateConfig, apply_climate_weathering, solve_climate_fields
+from simulature.matter.architectural import gen_stucco_california
+
+
+def _make_bluff_heightfield(n: int = 256) -> np.ndarray:
+    xs = np.linspace(-1.0, 1.0, n, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, n, dtype=np.float32)
+    X, Y = np.meshgrid(xs, ys)
+    ridge = 6.5 * np.exp(-((X + 0.22) ** 2) / 0.24 - ((Y - 0.15) ** 2) / 0.45)
+    basin = -2.8 * np.exp(-((X - 0.32) ** 2 + (Y + 0.25) ** 2) / 0.14)
+    ripple = 0.45 * np.sin(X * 7.0) * np.cos(Y * 6.0)
+    return (ridge + basin + ripple + 3.0).astype(np.float32)
+
+
+def main() -> int:
+    args = parse_example_args("Simulature Example 05: Coupled Climate & Surface Weathering")
+    t0 = time.perf_counter()
+
+    H = _make_bluff_heightfield(256)
+    sierra = solve_climate_fields(
+        H,
+        ClimateConfig(
+            wind_dir_deg=230.0,
+            wind_speed_ms=5.8,
+            annual_precip_mm=1250.0,
+            coastal_salinity=0.0,
+            mean_temp_c=8.5,
+            years=50.0,
+        ),
+    )
+    coastal = solve_climate_fields(
+        H,
+        ClimateConfig(
+            wind_dir_deg=255.0,
+            wind_speed_ms=11.0,
+            annual_precip_mm=410.0,
+            coastal_salinity=0.92,
+            mean_temp_c=16.5,
+            years=40.0,
+        ),
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        pack = Path(td)
+        gen_stucco_california(pack, res=512, seed=405)
+        alb_srgb = np.asarray(Image.open(pack / "stucco_2k_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
+        alb_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
+        mr = np.asarray(Image.open(pack / "stucco_2k_mr.png").convert("RGB"), dtype=np.float32) / 255.0
+        ao = mr[..., 0]
+        rgh = mr[..., 1]
+
+    w_sierra = apply_climate_weathering(alb_lin, rgh, ao, sierra, strength=1.0, porosity=0.68)
+    w_coastal = apply_climate_weathering(alb_lin, rgh, ao, coastal, strength=1.0, porosity=0.68)
+
+    sierra_moss = float(w_sierra["moss_mask"].mean().item())
+    sierra_salt = float(w_sierra["salt_mask"].mean().item())
+    coastal_salt = float(w_coastal["salt_mask"].mean().item())
+    assert sierra_salt < 1e-4, f"Inland climate should have zero salt, got {sierra_salt}"
+    assert coastal_salt > 0.10, f"Coastal climate should produce salt crust, got {coastal_salt}"
+    assert sierra_moss > 0.04, f"Sierra climate should grow moss, got {sierra_moss}"
+
+    out_png = args.out_dir / "05_climate_weathering.png"
+    save_contact_sheet(
+        [
+            ("Base Surface (Unweathered Stucco)", to_rgb_u8(alb_srgb)),
+            (f"Sierra Moss Weathering (moss={sierra_moss:.2f})", to_rgb_u8(w_sierra["albedo_lin"].cpu().numpy(), linear=True)),
+            (f"Coastal Salt-Spray (salt={coastal_salt:.2f})", to_rgb_u8(w_coastal["albedo_lin"].cpu().numpy(), linear=True)),
+            ("Sierra Hydraulic Runoff Flux", colormap_viridis(sierra["runoff_flux"].cpu().numpy())),
+            ("Sierra Moss Colonization Mask", colormap_viridis(sierra["moss_colonization"].cpu().numpy(), 0.0, 1.0)),
+            ("Coastal Salt-Spray Deposition", colormap_viridis(coastal["salt_corrosion"].cpu().numpy(), 0.0, 1.0)),
+        ],
+        out_png,
+        cols=3,
+        tile_size=(340, 340),
+        banner=f"Simulature 05 — GPU Climate & Weathering (sierra_moss={sierra_moss:.3f}, coastal_salt={coastal_salt:.3f})",
+    )
+    print(
+        f"[PASS] 05_climate_weathering | sierra_moss={sierra_moss:.3f} "
+        f"coastal_salt={coastal_salt:.3f} ({time.perf_counter() - t0:.2f}s) -> {out_png}"
+    )
+    maybe_open_image(out_png, args.show)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

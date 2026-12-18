@@ -7,3 +7,4 @@ out/
 qa/raw/
 qa/tmp*
 local_archive/
+examples/out/
