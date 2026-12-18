@@ -36,9 +36,11 @@ from simulature.flora.foliage import (
 from simulature.flora.tree_builder import SUPPORTED_TREE_SPECIES, TREE_MATERIAL_MAP, build_species_tree
 from simulature.matter import (
     gen_alpine_snow_crust,
+    gen_architectural_glass,
     gen_ashlar_limestone,
     gen_asphalt_weathered,
     gen_broadleaf_litter,
+    gen_brushed_stainless,
     gen_coastal_sand,
     gen_coastal_sandstone,
     gen_cobblestone_pavers,
@@ -102,6 +104,8 @@ _MATERIAL_GENERATORS = {
     "velvet_moss_carpet_2k":   gen_velvet_moss_carpet,
     "cobblestone_pavers_2k":   gen_cobblestone_pavers,
     "ashlar_limestone_2k":     gen_ashlar_limestone,
+    "brushed_stainless_2k":    gen_brushed_stainless,
+    "architectural_glass_2k":  gen_architectural_glass,
 }
 
 
@@ -308,6 +312,91 @@ def _yaw_quat(yaw: float) -> list[float]:
     return [0.0, math.sin(0.5 * yaw), 0.0, math.cos(0.5 * yaw)]
 
 
+def _add_box_yup(
+    mb: MeshBuilder, cx: float, y0: float, cz: float, sx: float, sy: float, sz: float, uv_tile_m: float = 2.0,
+) -> None:
+    """Append a cleanly UV-mapped axis-aligned architectural box `[cx-sx/2..cx+sx/2] x [y0..y0+sy] x [cz-sz/2..cz+sz/2]`."""
+    hx, hz = 0.5 * sx, 0.5 * sz
+    y1 = y0 + sy
+    faces = [
+        # (4 corners in CCW order, normal, u-span, v-span)
+        ([[cx - hx, y0, cz + hz], [cx + hx, y0, cz + hz], [cx + hx, y1, cz + hz], [cx - hx, y1, cz + hz]], [0, 0, 1], sx, sy),
+        ([[cx + hx, y0, cz - hz], [cx - hx, y0, cz - hz], [cx - hx, y1, cz - hz], [cx + hx, y1, cz - hz]], [0, 0, -1], sx, sy),
+        ([[cx + hx, y0, cz + hz], [cx + hx, y0, cz - hz], [cx + hx, y1, cz - hz], [cx + hx, y1, cz + hz]], [1, 0, 0], sz, sy),
+        ([[cx - hx, y0, cz - hz], [cx - hx, y0, cz + hz], [cx - hx, y1, cz + hz], [cx - hx, y1, cz - hz]], [-1, 0, 0], sz, sy),
+        ([[cx - hx, y1, cz + hz], [cx + hx, y1, cz + hz], [cx + hx, y1, cz - hz], [cx - hx, y1, cz - hz]], [0, 1, 0], sx, sz),
+    ]
+    pts, nrms, uvs, tris = [], [], [], []
+    for corners, nrm, us, vs in faces:
+        b = len(pts)
+        pts.extend(corners)
+        nrms.extend([nrm] * 4)
+        uvs.extend([[0.0, 0.0], [us / uv_tile_m, 0.0], [us / uv_tile_m, vs / uv_tile_m], [0.0, vs / uv_tile_m]])
+        tris.extend([b, b + 1, b + 2, b, b + 2, b + 3])
+    mb.add_chunk(
+        np.asarray(pts, np.float32), np.asarray(nrms, np.float32),
+        np.asarray(uvs, np.float32), np.asarray(tris, np.uint32),
+    )
+
+
+def _synthesize_urban_street_pbr(tile_packs: dict[str, dict[str, np.ndarray]], res: int = 2048) -> dict[str, np.ndarray]:
+    """Composite crisp 1:1 m weathered asphalt roadway, double-yellow centerline, zebra crosswalk, concrete sidewalks & cobblestone courtyard."""
+    def _tile(pack: dict[str, np.ndarray], rep: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        th, tw = pack["albedo_lin"].shape[:2]
+        yy = (np.arange(res, dtype=np.float32) / res * rep * th).astype(np.int32) % th
+        xx = (np.arange(res, dtype=np.float32) / res * rep * tw).astype(np.int32) % tw
+        return (
+            pack["albedo_lin"][np.ix_(yy, xx)].astype(np.float32),
+            pack["normal_gl"][np.ix_(yy, xx)].astype(np.float32),
+            pack["roughness"][np.ix_(yy, xx)].astype(np.float32),
+            pack["ao"][np.ix_(yy, xx)].astype(np.float32),
+        )
+
+    a_asp, n_asp, r_asp, o_asp = _tile(tile_packs["ground"], 12.0)    # asphalt_weathered_2k
+    a_con, n_con, r_con, o_con = _tile(tile_packs["riparian"], 14.0)  # concrete_broom_2k
+    a_cob, n_cob, r_cob, o_cob = _tile(tile_packs["talus"], 16.0)     # cobblestone_pavers_2k
+
+    u = np.linspace(-1.0, 1.0, res, dtype=np.float32)[None, :]
+    v = np.linspace(-1.0, 1.0, res, dtype=np.float32)[:, None]
+    au = np.abs(u)
+
+    w_side = np.clip((au - 0.335) / 0.012, 0.0, 1.0)
+    w_cour = np.clip((au - 0.560) / 0.012, 0.0, 1.0)
+    alb = a_asp * (1.0 - w_side[..., None]) + a_con * w_side[..., None]
+    nrm = n_asp * (1.0 - w_side[..., None]) + n_con * w_side[..., None]
+    rgh = r_asp * (1.0 - w_side) + r_con * w_side
+    ao  = o_asp * (1.0 - w_side) + o_con * w_side
+
+    alb = alb * (1.0 - w_cour[..., None]) + a_cob * w_cour[..., None]
+    nrm = nrm * (1.0 - w_cour[..., None]) + n_cob * w_cour[..., None]
+    rgh = rgh * (1.0 - w_cour) + r_cob * w_cour
+    ao  = ao  * (1.0 - w_cour) + o_cob * w_cour
+
+    # Crisp double-yellow centerline + white edge stripes + thermoplastic zebra crosswalk bars on the asphalt!
+    in_road = (au < 0.33).astype(np.float32)
+    not_xwalk = (np.abs(v) > 0.11).astype(np.float32)
+    dbl_yellow = (((au > 0.006) & (au < 0.016)) & (np.abs(v) > 0.11)).astype(np.float32)
+    edge_white = ((au > 0.305) & (au < 0.316) & (np.abs(v) > 0.11)).astype(np.float32)
+    # 9 crisp zebra crosswalk bars spanning [-0.28..+0.28] across road at |v| < 0.085
+    xwalk_u = np.abs(np.mod((u + 0.30) * 15.0, 1.0) - 0.5) < 0.24
+    xwalk = (xwalk_u & (au < 0.285) & (np.abs(v) < 0.082)).astype(np.float32)
+    # Concrete sidewalk expansion joints every 2.4 m (u in 0.34..0.56)
+    joint_v = (np.abs(np.mod(v * 10.0, 1.0) - 0.5) < 0.016) & (au > 0.345) & (au < 0.555)
+    # Weathered thermoplastic paint colors (realistic slight asphalt grit wear!)
+    wear = np.clip(0.76 + 0.24 * o_asp, 0.55, 1.0)
+    c_yel = np.array([0.74, 0.44, 0.035], np.float32)
+    c_wht = np.array([0.76, 0.75, 0.72], np.float32)
+    alb = alb * (1.0 - (dbl_yellow * wear * 0.90)[..., None]) + c_yel * (dbl_yellow * wear * 0.90)[..., None]
+    w_paint = np.maximum(edge_white, xwalk) * wear * 0.88
+    alb = alb * (1.0 - w_paint[..., None]) + c_wht * w_paint[..., None]
+    rgh = np.where((dbl_yellow + edge_white + xwalk) > 0.5, 0.46, rgh)
+    # Subtle curb shadow & sidewalk expansion seam darkening
+    curb_sh = np.exp(-((au - 0.340) / 0.008) ** 2) * 0.35 + joint_v.astype(np.float32) * 0.38
+    alb = alb * (1.0 - curb_sh[..., None])
+    ao = np.clip(ao * (1.0 - curb_sh * 0.65), 0.15, 1.0)
+    return {"albedo_lin": np.clip(alb, 0.0, 0.92), "normal_gl": np.clip(nrm, 0.0, 1.0), "roughness": np.clip(rgh, 0.08, 0.96), "ao": ao}
+
+
 def assemble_and_render_biome_world(
     state: BiomeSimState,
     out_dir: Path,
@@ -360,18 +449,23 @@ def assemble_and_render_biome_world(
         tile_packs["snow"] = load_material_tile_pack(mat_cache, "alpine_snow_crust_2k", tile_res=512)
 
     dx = state.extent_m / float(max(state.height_m.shape[1] - 1, 1))
-    splat_rep = 14.0 if spec.name == "red_rock_desert" else 26.0
-    splat = synthesize_terrain_splat_pbr(
-        state.height_m, state.flow_accum, state.water_depth_m, dx,
-        tex_res=tex_res_terrain, biome=spec.name, season=state.season,
-        snow_mask=state.snow_mask, wildfire_scar=state.wildfire_scar,
-        material_tiles=tile_packs, tile_rep=splat_rep, submerged_bed_only=True,
-    )
-
-    # Couple ecological canopy shade & root moisture subtly into ground albedo (darker damp litter right under crowns!)
-    lai_im = np.asarray(Image.fromarray(state.canopy_lai).resize((tex_res_terrain, tex_res_terrain), Image.Resampling.BILINEAR), dtype=np.float32)
-    shade_duff = np.clip(1.0 - 0.22 * np.clip(lai_im / 3.5, 0.0, 1.0), 0.72, 1.0)
-    terr_alb_lin = np.clip(splat["albedo_lin"] * shade_duff[..., None], 0.0, 0.92)
+    if spec.name == "urban_street_courtyard":
+        splat_res = min(tex_res_terrain, 2048)
+        splat = _synthesize_urban_street_pbr(tile_packs, res=splat_res)
+        terr_alb_lin = splat["albedo_lin"]
+        tex_res_terrain = splat_res
+    else:
+        splat_rep = 14.0 if spec.name == "red_rock_desert" else 26.0
+        splat = synthesize_terrain_splat_pbr(
+            state.height_m, state.flow_accum, state.water_depth_m, dx,
+            tex_res=tex_res_terrain, biome=spec.name, season=state.season,
+            snow_mask=state.snow_mask, wildfire_scar=state.wildfire_scar,
+            material_tiles=tile_packs, tile_rep=splat_rep, submerged_bed_only=True,
+        )
+        # Couple ecological canopy shade & root moisture subtly into ground albedo (darker damp litter right under crowns!)
+        lai_im = np.asarray(Image.fromarray(state.canopy_lai).resize((tex_res_terrain, tex_res_terrain), Image.Resampling.BILINEAR), dtype=np.float32)
+        shade_duff = np.clip(1.0 - 0.22 * np.clip(lai_im / 3.5, 0.0, 1.0), 0.72, 1.0)
+        terr_alb_lin = np.clip(splat["albedo_lin"] * shade_duff[..., None], 0.0, 0.92)
 
     materials: list[dict] = []
     images_png: list[bytes] = []
@@ -582,6 +676,42 @@ def assemble_and_render_biome_world(
             [scl * float(rng.uniform(0.85, 1.25)), scl * float(rng.uniform(0.65, 1.05)), scl * float(rng.uniform(0.85, 1.25))],
         ))
         placed_b += 1
+
+    # 3b. Urban Architectural Courtyard Furniture, Limestone Facades, Glass Pavilions & Steel Bollards!
+    if spec.name == "urban_street_courtyard":
+        ensure_material_pack(mat_cache, "brushed_stainless_2k", res=1024)
+        ensure_material_pack(mat_cache, "architectural_glass_2k", res=1024)
+        def _reg_arch(stem: str, name: str, metal: float = 0.0, **kw) -> int:
+            a = Image.open(mat_cache / f"{stem}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+            n = Image.open(mat_cache / f"{stem}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+            m = Image.open(mat_cache / f"{stem}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+            return register_pbr_material(materials, images_png, name, a, n, m, metallic_factor=metal, normal_scale=0.90, **kw)
+
+        mat_limestone = _reg_arch("ashlar_limestone_2k", "UrbanAshlarLimestone")
+        mat_steel     = _reg_arch("brushed_stainless_2k", "UrbanBrushedSteel", metal=1.0, anisotropy_strength=0.65)
+        mat_glass     = _reg_arch("architectural_glass_2k", "UrbanArchGlass", ior=1.52, transmission=0.82, clearcoat=0.90, clearcoat_roughness=0.04)
+        mb_lime  = MeshBuilder("Urban_Limestone", mat_limestone)
+        mb_steel = MeshBuilder("Urban_SteelBollards", mat_steel)
+        mb_glass = MeshBuilder("Urban_GlassFacades", mat_glass)
+
+        y_sw = 0.16  # raised sidewalk elevation
+        # Ashlar limestone courtyard seating walls + modern colonnade facades flanking both sides of the boulevard
+        for side in (-1.0, 1.0):
+            for z_bench in (-12.5, -5.5, 5.5, 12.5):
+                _add_box_yup(mb_lime, side * 13.8, y_sw - 0.04, z_bench, 0.72, 0.56, 3.6, uv_tile_m=1.8)
+            # Brushed stainless street bollards lining the sidewalk curb every 5.2 m
+            for z_bol in (-18.0, -12.8, -7.6, -2.8, 2.8, 7.6, 12.8, 18.0):
+                _add_box_yup(mb_steel, side * 8.55, y_sw - 0.04, z_bol, 0.16, 0.96, 0.16, uv_tile_m=0.8)
+            # Flanking dressed limestone & curtain-wall glass pavilion storefronts at |x| = 20.8 m
+            for z_col in (-19.0, -11.5, -4.0, 4.0, 11.5, 19.0):
+                _add_box_yup(mb_lime, side * 20.6, y_sw - 0.05, z_col, 1.2, 6.4, 1.4, uv_tile_m=2.2)
+            _add_box_yup(mb_lime, side * 20.6, y_sw + 5.6, 0.0, 1.6, 1.1, 41.0, uv_tile_m=2.4)  # limestone cornice
+            _add_box_yup(mb_lime, side * 21.6, y_sw - 0.05, 0.0, 0.8, 6.4, 41.0, uv_tile_m=2.4)  # interior backing wall
+            for z_win in (-15.25, -7.75, 0.0, 7.75, 15.25):
+                _add_box_yup(mb_glass, side * 20.5, y_sw + 0.45, z_win, 0.12, 4.8, 5.8, uv_tile_m=2.0)
+                _add_box_yup(mb_steel, side * 20.42, y_sw + 0.42, z_win, 0.18, 0.12, 6.0, uv_tile_m=1.0)
+                _add_box_yup(mb_steel, side * 20.42, y_sw + 5.22, z_win, 0.18, 0.12, 6.0, uv_tile_m=1.0)
+        builders.extend([mb_lime, mb_steel, mb_glass])
 
     # 4. Build Shared Tree Bough Prototypes (Sierra 3D pine/cedar/oak/alder + Global atlases!)
     proto_base_idx: dict[str, int] = {}

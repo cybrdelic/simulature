@@ -359,7 +359,7 @@ def compute_biome_six_views(
         mac_pos = (mx + 2.2, my + 0.85, mz + 1.5)
         mac_tgt = (mx, my + 0.38, mz)
 
-    feat_lbl = "Inside Shoreline/Creek (1.65m)" if has_water else "Inside Arroyo/Wash (1.65m)"
+    feat_lbl = "Inside Shoreline/Creek (1.65m)" if has_water else ("Inside Street/Crosswalk (1.65m)" if "Urban" in biome_title else "Inside Arroyo/Wash (1.65m)")
     return [
         CameraShot("aerial_overview",    f"1. {biome_title} - Aerial Watershed Overview", aer_pos, aer_tgt, focal_mm=34.0, spp=spp_overview, weather_cmd=weather_cmd),
         CameraShot("midslope_vista",     f"2. {biome_title} - Mid-Slope Vista",           vis_pos, vis_tgt, focal_mm=36.0, spp=spp_overview, weather_cmd=weather_cmd),

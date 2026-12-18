@@ -302,7 +302,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         light_preset="clear_day",
         ground_mat="asphalt_weathered_2k", rock_mat="ashlar_limestone_2k", talus_mat="cobblestone_pavers_2k",
         riparian_mat="concrete_broom_2k", bed_mat="asphalt_weathered_2k", boulder_mat="ashlar_limestone_2k",
-        target_canopy_cap=14, target_understory_cap=48,
+        target_canopy_cap=20, target_understory_cap=120,
     ),
 }
 
@@ -493,8 +493,8 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     concav = np.clip(lap_h * 4.0, -0.4, 0.8)
     soil_raw = (0.65 * precip_w * np.exp(-((slope_deg / 24.5) ** 2.4)) + 0.45 * np.clip(sed_n, 0.0, 1.5) + 0.35 * concav)
     if b == "urban_street_courtyard":
-        # Paved asphalt road has zero soil; tree-pit planters on sidewalks have fertile soil!
-        soil_raw = np.where((np.abs(u) > 0.38) & (np.abs(u) < 0.56), 0.75, 0.0)
+        # Paved asphalt road has zero soil; tree-pit planters & courtyard beds along sidewalks have fertile soil!
+        soil_raw = np.where((np.abs(u) > 0.39) & (np.abs(u) < 0.72), 0.80, 0.0)
     elif b in ("red_rock_desert", "volcanic_basalt_field"):
         soil_raw = soil_raw * 0.55
     soil_depth_m = np.clip(soil_raw, 0.0, 2.2).astype(np.float32)
