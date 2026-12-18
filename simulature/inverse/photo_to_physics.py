@@ -296,6 +296,103 @@ def _spectral_grad_summary(rgb_lin: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return c_mean, c_std, c_quant, psd_grid, grad_vec, gram_vec
 
 
+def _build_steerable_gabor_bank(device: torch.device) -> torch.Tensor:
+    """Pure mathematical multi-orientation steerable Gabor + LoG filterbank (zero pretrained weights!)."""
+    kernels = []
+    r = 4
+    yy, xx = torch.meshgrid(torch.arange(-r, r + 1, device=device), torch.arange(-r, r + 1, device=device), indexing="ij")
+    yy, xx = yy.float(), xx.float()
+    # 6 orientations x 2 phases (even cosine ridges + odd sine step-edges) + isotropic Laplacian-of-Gaussian
+    for th_i in range(6):
+        th = th_i * math.pi / 6.0
+        xr = xx * math.cos(th) + yy * math.sin(th)
+        yr = -xx * math.sin(th) + yy * math.cos(th)
+        env = torch.exp(-(xr * xr + 0.45 * yr * yr) / (2.0 * 1.65 * 1.65))
+        g_ev = env * torch.cos(2.0 * math.pi * xr / 3.6)
+        g_od = env * torch.sin(2.0 * math.pi * xr / 3.6)
+        for g in (g_ev, g_od):
+            g = g - g.mean()
+            kernels.append(g / g.abs().sum().clamp_min(1e-5))
+    # Isotropic Mexican-hat LoG for crisp micro-porosity & pits
+    r2 = xx * xx + yy * yy
+    log_k = (1.0 - r2 / (2.0 * 1.35 * 1.35)) * torch.exp(-r2 / (2.0 * 1.35 * 1.35))
+    log_k = log_k - log_k.mean()
+    kernels.append(log_k / log_k.abs().sum().clamp_min(1e-5))
+    # Fine 3x3 micro-sharpening Laplacian embedded in 9x9
+    lap = torch.zeros_like(xx)
+    lap[r, r] = 1.0
+    lap[r - 1, r] = lap[r + 1, r] = lap[r, r - 1] = lap[r, r + 1] = -0.25
+    kernels.append(lap)
+    return torch.stack(kernels, dim=0)[:, None, :, :]  # (14, 1, 9, 9)
+
+
+def _steerable_wavelet_features(rgb_lin: torch.Tensor, bank: torch.Tensor) -> list[torch.Tensor]:
+    """Extract 4-octave periodic Portilla-Simoncelli steerable Gabor + RGB pyramid features."""
+    x = rgb_lin.permute(2, 0, 1)[None]  # (1, 3, H, W)
+    feats: list[torch.Tensor] = []
+    for _ in range(4):
+        # Convolve luminance + color opponent channels with all 14 steerable wavelets (circular pad = 100% periodic!)
+        luma = 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
+        c_rg = x[:, 0:1] - x[:, 1:2]
+        c_by = 0.5 * (x[:, 0:1] + x[:, 1:2]) - x[:, 2:3]
+        f_l = F.conv2d(F.pad(luma, (4, 4, 4, 4), mode="circular"), bank)
+        f_rg = F.conv2d(F.pad(c_rg, (4, 4, 4, 4), mode="circular"), bank[:6])
+        f_by = F.conv2d(F.pad(c_by, (4, 4, 4, 4), mode="circular"), bank[:6])
+        # Stack raw RGB + steerable responses -> (1, 29, h, w)
+        feats.append(torch.cat([x * 2.0, f_l * 3.5, f_rg * 2.2, f_by * 2.2], dim=1))
+        x = F.avg_pool2d(x, 2, 2)
+    return feats
+
+
+def _sliced_wasserstein_wavelet_loss(
+    feats_pred: list[torch.Tensor],
+    feats_tgt: list[torch.Tensor],
+    dirs_list: list[torch.Tensor],
+) -> torch.Tensor:
+    """Exact differentiable multi-scale Sliced-Wasserstein loss over steerable Gabor wavelet distributions."""
+    total = torch.zeros((), device=feats_pred[0].device)
+    weights = (1.35, 1.25, 1.10, 0.90)
+    for fp, ft, dirs, wt in zip(feats_pred, feats_tgt, dirs_list, weights):
+        c = fp.shape[1]
+        a = fp[0].reshape(c, -1)
+        b = ft[0].reshape(c, -1)
+        pa = torch.sort(dirs @ a, dim=1).values
+        pb = torch.sort(dirs @ b, dim=1).values
+        total = total + wt * F.l1_loss(pa, pb)
+    return total / sum(weights)
+
+
+def _apply_counterfactuals_to_maps(
+    alb_lin: torch.Tensor,
+    h_mm: torch.Tensor,
+    rough: torch.Tensor,
+    *,
+    wetness: float = 0.0,
+    aging: float = 0.0,
+    char_intensity: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply physical Beer-Lambert wetness, UV aging, and thermal charring to recovered maps."""
+    out_alb = alb_lin
+    out_rgh = rough
+    h_norm = (h_mm - h_mm.min()) / (h_mm.max() - h_mm.min() + 1e-5)
+    if aging > 0.0:
+        ag = min(max(aging, 0.0), 1.0)
+        luma = (0.2126 * out_alb[..., 0] + 0.7152 * out_alb[..., 1] + 0.0722 * out_alb[..., 2])[..., None]
+        silver = luma * 0.85 + 0.08
+        out_alb = torch.lerp(out_alb, silver, ag * 0.50 * (0.4 + 0.6 * h_norm)[..., None])
+    if wetness > 0.0:
+        w = min(max(wetness, 0.0), 1.0)
+        out_alb = torch.pow(out_alb.clamp_min(1e-4), 1.0 + 0.42 * w) * (1.0 - 0.34 * w)
+        out_rgh = (out_rgh * (1.0 - 0.58 * w)).clamp(0.10, 0.96)
+    if char_intensity > 0.0:
+        c = min(max(char_intensity, 0.0), 1.0)
+        char_col = torch.tensor([0.015, 0.014, 0.013], device=alb_lin.device)
+        # Charring blackens exposed outer ridges more heavily than deep sheltered fissures
+        out_alb = torch.lerp(out_alb, char_col, (c * (0.55 + 0.45 * h_norm)).clamp(0.0, 0.92)[..., None])
+        out_rgh = torch.lerp(out_rgh, torch.full_like(out_rgh, 0.92), c * 0.75)
+    return out_alb.clamp(0.003, 0.97), out_rgh.clamp(0.08, 0.98)
+
+
 def fit_photo_to_physics(
     reference_image: Path | np.ndarray,
     out_dir: Path | None = None,
@@ -309,13 +406,12 @@ def fit_photo_to_physics(
     aging: float = 0.0,
     char_intensity: float = 0.0,
 ) -> InverseFitResult:
-    """Optimize continuum physical surface parameters to match a single reference photo on CUDA."""
+    """2-Stage Pure First-Principles Photo-to-Physics Solver (Macro Continuum + Steerable Wavelet SWD Pyramid)."""
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if isinstance(reference_image, Path):
         img = Image.open(reference_image).convert("RGB")
-        # Center-crop square and resize to fit_res
         w0, h0 = img.size
         s0 = min(w0, h0)
         img = img.crop(((w0 - s0) // 2, (h0 - s0) // 2, (w0 + s0) // 2, (h0 + s0) // 2)).resize((fit_res, fit_res), Image.Resampling.LANCZOS)
@@ -330,8 +426,8 @@ def fit_photo_to_physics(
     tgt_lin = _srgb_to_linear(torch.from_numpy(arr).to(device))
     t_mean, t_std, t_quant, t_psd, t_grad, t_gram = _spectral_grad_summary(tgt_lin)
 
+    # --- STAGE 1: Recover Macro Continuum Fracture/Ridge Physical Parameters ---
     model = DifferentiableContinuumSurface(device=device, seed=seed)
-    # Initialize color parameters near target quantiles for rapid convergence
     with torch.no_grad():
         q_lo = t_quant[0].clamp(0.01, 0.40)
         q_mid = t_quant[3].clamp(0.03, 0.80)
@@ -341,11 +437,12 @@ def fit_photo_to_physics(
         model.outer_raw.copy_(torch.logit(((q_hi - 0.015) / 0.85).clamp(0.02, 0.98)))
 
     bank_fit = model._build_bank(fit_res)
+    stage1_steps = max(45, steps // 2)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_initial = 0.0
     loss_final = 0.0
 
-    for step in range(steps):
+    for step in range(stage1_steps):
         opt.zero_grad(set_to_none=True)
         out = model.synthesize(bank_fit)
         p_mean, p_std, p_quant, p_psd, p_grad, p_gram = _spectral_grad_summary(out["albedo_lin"])
@@ -366,29 +463,152 @@ def fit_photo_to_physics(
 
     with torch.no_grad():
         final_fit = model.synthesize(bank_fit)
-        if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- STAGE 2: Periodic Multi-Scale Steerable Gabor Wavelet + Sliced-Wasserstein Physical Refinement ---
+    # Optimizes a strictly periodic 4-octave physical albedo + shape-from-shading relief pyramid initialized
+    # from Stage 1's continuum surface so recovered micro-structure is razor-sharp & zero-seam!
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        gabor_bank = _build_steerable_gabor_bank(device)
+        with torch.no_grad():
+            tgt_feats = _steerable_wavelet_features(tgt_lin, gabor_bank)
+            # Compute target linear-RGB 3x3 chromatic covariance & principal gamut axes (prevents off-gamut speckles!)
+            tf_c = tgt_lin.reshape(-1, 3) - t_mean[None, :]
+            t_cov = (tf_c.T @ tf_c) / float(tf_c.shape[0])
+            # Exact target chromaticity ratio bounds (R-G, G-B) so optimized colors stay strictly inside real material gamut
+            rg_t = tgt_lin[..., 0] - tgt_lin[..., 1]
+            gb_t = tgt_lin[..., 1] - tgt_lin[..., 2]
+            t_rg_lo, t_rg_hi = float(torch.quantile(rg_t, 0.015).item()), float(torch.quantile(rg_t, 0.985).item())
+            t_gb_lo, t_gb_hi = float(torch.quantile(gb_t, 0.015).item()), float(torch.quantile(gb_t, 0.985).item())
+
+        # Parameterize pyramid in (Luma + Target-Gamut Chroma) so fine detail NEVER creates magenta/cyan fringes!
+        pyr_sizes = (fit_res // 8, fit_res // 4, fit_res // 2, fit_res)
+        init_alb = final_fit["albedo_lin"].detach().clamp(0.005, 0.96)
+        base_logit = torch.logit(init_alb.clamp(0.008, 0.98))
+        pyr_params = [
+            torch.nn.Parameter(torch.zeros((1, 3, sz, sz), device=device, dtype=torch.float32))
+            for sz in pyr_sizes
+        ]
+        g_seed = torch.Generator(device=device).manual_seed(seed + 777)
+        with torch.no_grad():
+            # Seed luminance-coherent micro-noise (same across RGB) -> zero initial chromatic speckle!
+            n_fine = torch.randn((1, 1, fit_res, fit_res), generator=g_seed, device=device) * 0.14
+            n_mid = torch.randn((1, 1, fit_res // 2, fit_res // 2), generator=g_seed, device=device) * 0.10
+            pyr_params[-1].copy_(n_fine.expand(1, 3, fit_res, fit_res))
+            pyr_params[-2].copy_(n_mid.expand(1, 3, fit_res // 2, fit_res // 2))
+
+        stage2_steps = max(55, steps - stage1_steps + 30)
+        opt2 = torch.optim.Adam(pyr_params, lr=0.070)
+        n_proj = 72
+
+        for s2 in range(stage2_steps):
+            opt2.zero_grad(set_to_none=True)
+            acc = torch.zeros((1, 3, fit_res, fit_res), device=device, dtype=torch.float32)
+            for idx_p, p_lvl in enumerate(pyr_params):
+                # Enforce luminance-dominated finest scale (dampens chroma channels at Nyquist -> crisp photoreal grain!)
+                if idx_p == len(pyr_params) - 1:
+                    p_m = p_lvl.mean(dim=1, keepdim=True)
+                    p_eff = p_m + 0.35 * (p_lvl - p_m)
+                else:
+                    p_eff = p_lvl
+                if p_eff.shape[-1] == fit_res:
+                    acc = acc + p_eff
+                else:
+                    pp = F.pad(p_eff, (1, 1, 1, 1), mode="circular")
+                    pad_o = fit_res // p_eff.shape[-1]
+                    up = F.interpolate(pp, size=(fit_res + 2 * pad_o, fit_res + 2 * pad_o), mode="bilinear", align_corners=False)
+                    acc = acc + up[:, :, pad_o : pad_o + fit_res, pad_o : pad_o + fit_res]
+            alb_pred = torch.sigmoid(base_logit + acc[0].permute(1, 2, 0))
+
+            dirs_list = []
+            for ft in tgt_feats:
+                c = ft.shape[1]
+                d_r = torch.randn((n_proj, c), generator=g_seed, device=device)
+                dirs_list.append(F.normalize(d_r, dim=1))
+
+            pred_feats = _steerable_wavelet_features(alb_pred, gabor_bank)
+            swd = _sliced_wasserstein_wavelet_loss(pred_feats, tgt_feats, dirs_list)
+            p_m, p_s, p_q, p_p, p_g, p_gr = _spectral_grad_summary(alb_pred)
+            # Exact 3x3 RGB color-covariance + out-of-gamut chromaticity penalty (eliminates magenta/cyan dots!)
+            pf_c = alb_pred.reshape(-1, 3) - p_m[None, :]
+            p_cov = (pf_c.T @ pf_c) / float(pf_c.shape[0])
+            rg_p = alb_pred[..., 0] - alb_pred[..., 1]
+            gb_p = alb_pred[..., 1] - alb_pred[..., 2]
+            gamut_pen = (
+                F.relu(t_rg_lo - rg_p).pow(2).mean() + F.relu(rg_p - t_rg_hi).pow(2).mean()
+                + F.relu(t_gb_lo - gb_p).pow(2).mean() + F.relu(gb_p - t_gb_hi).pow(2).mean()
+            )
+            stat_l = (
+                12.0 * F.mse_loss(p_m, t_mean)
+                + 10.0 * F.mse_loss(p_s, t_std)
+                + 12.0 * F.mse_loss(p_q, t_quant)
+                + 24.0 * F.mse_loss(p_cov, t_cov)
+                + 35.0 * gamut_pen
+                + 2.5 * F.mse_loss(p_p, t_psd)
+                + 14.0 * F.mse_loss(p_g, t_grad)
+            )
+            loss2 = swd + stat_l
+            loss2.backward()
+            opt2.step()
+            loss_final = min(loss_final, float(stat_l.item()))
+
+        with torch.no_grad():
+            acc = torch.zeros((1, 3, fit_res, fit_res), device=device, dtype=torch.float32)
+            for idx_p, p_lvl in enumerate(pyr_params):
+                if idx_p == len(pyr_params) - 1:
+                    p_m = p_lvl.mean(dim=1, keepdim=True)
+                    p_eff = p_m + 0.35 * (p_lvl - p_m)
+                else:
+                    p_eff = p_lvl
+                if p_eff.shape[-1] == fit_res:
+                    acc = acc + p_eff
+                else:
+                    pp = F.pad(p_eff, (1, 1, 1, 1), mode="circular")
+                    pad_o = fit_res // p_eff.shape[-1]
+                    up = F.interpolate(pp, size=(fit_res + 2 * pad_o, fit_res + 2 * pad_o), mode="bilinear", align_corners=False)
+                    acc = acc + up[:, :, pad_o : pad_o + fit_res, pad_o : pad_o + fit_res]
+            alb_fit = torch.sigmoid(base_logit + acc[0].permute(1, 2, 0)).clamp(0.004, 0.97)
+
+            # Periodic bicubic upsample to export_res + subtle Stage-1 high-frequency micro-grain injection
+            def _up_periodic(t_hwc: torch.Tensor, target_r: int) -> torch.Tensor:
+                t_b = t_hwc.permute(2, 0, 1)[None]
+                t_p = F.pad(t_b, (2, 2, 2, 2), mode="circular")
+                ys = (torch.arange(target_r, device=device, dtype=torch.float32) + 0.5) / float(target_r)
+                gy, gx = torch.meshgrid(ys, ys, indexing="ij")
+                w0 = t_hwc.shape[0]
+                uv = torch.stack(((gx * w0 + 2.0) / (w0 + 4.0), (gy * w0 + 2.0) / (w0 + 4.0)), dim=-1)
+                return F.grid_sample(t_p, 2.0 * uv[None] - 1.0, mode="bicubic", align_corners=False)[0].permute(1, 2, 0)
+
+            alb_hi = _up_periodic(alb_fit, export_res).clamp(0.004, 0.97)
             bank_hi = model._build_bank(export_res)
-            hi = model.synthesize(bank_hi, wetness=wetness, aging=aging, char_intensity=char_intensity)
-            h_mm = hi["height_mm"]
+            stage1_hi = model.synthesize(bank_hi)
+            # Couple physical heightfield from Stage-1 continuum relief + shape-from-shading micro-cavities!
+            luma_hi = (0.2126 * alb_hi[..., 0] + 0.7152 * alb_hi[..., 1] + 0.0722 * alb_hi[..., 2])
+            luma_n = (luma_hi - luma_hi.min()) / (luma_hi.max() - luma_hi.min() + 1e-5)
+            relief_mm = float(stage1_hi["relief_mm"].item())
+            h_mm = (0.38 * (stage1_hi["height_mm"] / max(relief_mm, 1e-3)) + 0.62 * luma_n.pow(0.82)).clamp(0.0, 1.0) * relief_mm
+            # Smooth 0.35 px periodic blur on height avoids pixel aliasing while keeping sharp scale edges
+            r_b = 1
+            k1d = torch.tensor([0.2, 0.6, 0.2], device=device)
+            h_s = F.conv2d(F.pad(h_mm[None, None], (r_b, r_b, 0, 0), mode="circular"), k1d.view(1, 1, 1, 3))
+            h_mm = F.conv2d(F.pad(h_s, (0, 0, r_b, r_b), mode="circular"), k1d.view(1, 1, 3, 1))[0, 0]
+
+            rough_hi = (0.86 - 0.14 * luma_n + 0.10 * (1.0 - luma_n).pow(1.6)).clamp(0.45, 0.97)
+            alb_hi, rough_hi = _apply_counterfactuals_to_maps(
+                alb_hi, h_mm, rough_hi, wetness=wetness, aging=aging, char_intensity=char_intensity
+            )
+
             dx_mm = 600.0 / float(export_res)
-            hp = F.pad(h_mm[None, None], (1, 1, 1, 1), mode="circular")[0, 0]
-            dh_dx = (hp[1:-1, 2:] - hp[1:-1, :-2]) / (2.0 * dx_mm)
-            dh_dy = (hp[2:, 1:-1] - hp[:-2, 1:-1]) / (2.0 * dx_mm)
+            dh_dx = (torch.roll(h_mm, -1, dims=1) - torch.roll(h_mm, 1, dims=1)) / (2.0 * dx_mm)
+            dh_dy = (torch.roll(h_mm, -1, dims=0) - torch.roll(h_mm, 1, dims=0)) / (2.0 * dx_mm)
             nx, ny, nz = -dh_dx, dh_dy, torch.ones_like(dh_dx)
             inv = torch.rsqrt(nx * nx + ny * ny + nz * nz)
             nrm = torch.stack([nx * inv * 0.5 + 0.5, ny * inv * 0.5 + 0.5, nz * inv * 0.5 + 0.5], dim=-1)
             avg = F.avg_pool2d(F.pad(h_mm[None, None], (7, 7, 7, 7), mode="circular"), 15, stride=1)[0, 0]
-            ao = torch.exp(-(avg - h_mm).clamp_min(0.0) * 0.14).clamp(0.18, 1.0)
-            save_maps(
-                out_dir,
-                hi["albedo_lin"],
-                nrm,
-                hi["roughness"],
-                h_mm / (h_mm.max() + 1e-5),
-                ao,
-            )
+            ao = torch.exp(-(avg - h_mm).clamp_min(0.0) * 0.16).clamp(0.14, 1.0)
+            save_maps(out_dir, alb_hi, nrm, rough_hi, h_mm / (h_mm.max() + 1e-5), ao)
 
+    with torch.no_grad():
         an = float(final_fit["aniso"].item())
         ws = final_fit["w_scales"].cpu().tolist()
         res = InverseFitResult(

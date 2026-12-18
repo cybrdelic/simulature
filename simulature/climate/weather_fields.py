@@ -205,6 +205,48 @@ def _periodic_weather_fbm(
     return (acc / max(wsum, 1e-6)).clamp(0.0, 1.0)
 
 
+def _simulate_odla_moss_cushions(
+    moss_drive: torch.Tensor,
+    ao_t: torch.Tensor,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Desbenoit-inspired reaction-diffusion / ODLA bryophyte cushion morphogenesis on GPU.
+
+    Grows discrete 3D hemispherical velvety moss tuft colonies anchored in damp crevices
+    instead of flat 2D airbrushed green fog. Returns (cushion_coverage [0..1], moss_height_mm).
+    """
+    H, W = moss_drive.shape
+    sim_r = min(256, H, W)
+    m_low = F.interpolate(moss_drive[None, None], size=(sim_r, sim_r), mode="area")[0, 0]
+    ao_low = F.interpolate(ao_t[None, None], size=(sim_r, sim_r), mode="area")[0, 0]
+    crev = (1.22 - 0.72 * ao_low).clamp(0.25, 1.22)
+
+    # Multi-scale spore germination sites biased toward damp crevices
+    spores = _periodic_weather_fbm(sim_r, sim_r, [(14, 0.32), (34, 0.38), (78, 0.30)], seed=4101, device=device)
+    biomass = ((spores - 0.50) * 4.2 * m_low * crev).clamp(0.0, 1.0)
+    nutrient = (m_low * crev).clamp(0.0, 1.2)
+
+    # 18-step Gray-Scott / ODLA colony expansion: tight discrete moss pads with crisp lobed margins!
+    for _ in range(18):
+        n = torch.roll(biomass, 1, dims=0)
+        s = torch.roll(biomass, -1, dims=0)
+        w = torch.roll(biomass, 1, dims=1)
+        e = torch.roll(biomass, -1, dims=1)
+        lap = 0.25 * (n + s + w + e) - biomass
+        # Autocatalytic lateral colony budding limited by local moisture/crevice nutrient
+        grow = 0.28 * biomass * (1.0 - biomass) * nutrient
+        biomass = (biomass + 0.22 * lap + grow - 0.045 * biomass * (1.0 - nutrient).clamp_min(0.0)).clamp(0.0, 1.0)
+
+    # Upsample discrete colony footprints & couple with crisp velvety micro-leaflet relief!
+    col_hi = F.interpolate(biomass[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
+    micro_tuft = _periodic_weather_fbm(H, W, [(42, 0.34), (110, 0.38), (240, 0.28)], seed=4159, device=device)
+    # Sharp lobed colony edge + plump hemispherical cushion dome (0..3.6 mm) + tiny leafy velvet sprouts
+    edge = torch.sigmoid((col_hi + 0.22 * (micro_tuft - 0.5) - 0.22) * 14.0) * (moss_drive > 0.02).float()
+    cushion_cov = (edge * (0.45 + 0.55 * torch.sqrt(col_hi.clamp_min(1e-5)))).clamp(0.0, 0.96)
+    moss_h_mm = cushion_cov * (1.8 + 1.8 * micro_tuft)
+    return cushion_cov, moss_h_mm
+
+
 def apply_climate_weathering(
     albedo_lin: np.ndarray | torch.Tensor,
     roughness: np.ndarray | torch.Tensor,
@@ -213,8 +255,10 @@ def apply_climate_weathering(
     *,
     strength: float = 1.0,
     porosity: float = 0.65,
+    normal_gl: np.ndarray | torch.Tensor | None = None,
+    tile_mm: float = 1200.0,
 ) -> dict[str, torch.Tensor]:
-    """Couple GPU climate weathering fields onto any linear PBR surface (moisture, moss, coastal salt, UV bleach)."""
+    """Couple GPU climate weathering fields onto any linear PBR surface with 3D displaced moss & salt relief."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     alb = torch.as_tensor(albedo_lin, dtype=torch.float32, device=device).clamp(0.0, 1.0)
     rgh = torch.as_tensor(roughness, dtype=torch.float32, device=device).clamp(0.02, 1.0)
@@ -236,10 +280,6 @@ def apply_climate_weathering(
     salt = resample("salt_corrosion").clamp(0.0, 1.0) * s
     bleach = resample("sun_bleaching").clamp(0.0, 1.0) * s
 
-    # Strictly periodic multi-scale organic breakup so weathered 2K packs stay 100% tileable with tactile tufts & salt crystals
-    moss_tuft = _periodic_weather_fbm(H, W, [(10, 0.35), (28, 0.40), (72, 0.25)], seed=4101, device=device)
-    salt_crust = _periodic_weather_fbm(H, W, [(8, 0.30), (24, 0.38), (64, 0.32)], seed=4207, device=device)
-
     # 1. Solar UV photo-oxidation bleaching on exposed dry faces
     luma = (0.2126 * alb[..., 0] + 0.7152 * alb[..., 1] + 0.0722 * alb[..., 2]).unsqueeze(-1)
     silver_warm = torch.tensor([0.52, 0.49, 0.45], device=device).view(1, 1, 3) ** 2.2
@@ -249,31 +289,80 @@ def apply_climate_weathering(
     wet_darken = torch.pow(bleached.clamp_min(1e-4), 1.0 + 0.68 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1))
     wet_albedo = torch.lerp(bleached, wet_darken * (1.0 - 0.28 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1)), moist.clamp(0.0, 1.0).unsqueeze(-1))
 
-    # 3. Biological moss colonization (clustered chlorophyll-olive micro-tufts preferring shaded damp crevices)
-    crevice_bias = (1.18 - 0.58 * ao_t).clamp(0.4, 1.18)
-    tuft_mod = torch.sigmoid((moss_tuft - 0.42) * 5.2) * 1.35 + 0.22
-    moss_w = (moss * crevice_bias * tuft_mod * 0.78).clamp(0.0, 0.90)
-    moss_deep = torch.tensor([0.11, 0.20, 0.055], device=device).view(1, 1, 3) ** 2.2
-    moss_warm = torch.tensor([0.24, 0.31, 0.105], device=device).view(1, 1, 3) ** 2.2
-    moss_col = torch.lerp(moss_deep, moss_warm, moss_tuft.unsqueeze(-1))
+    # 3. Desbenoit ODLA 3D Bryophyte Moss Cushion Growth (real 3D tuft height + velvety color gradient!)
+    if float(moss.max().item()) > 1e-4:
+        moss_w, moss_h_mm = _simulate_odla_moss_cushions(moss, ao_t, device)
+    else:
+        moss_w = torch.zeros_like(moss)
+        moss_h_mm = torch.zeros_like(moss)
+    moss_tip = (moss_h_mm / 3.2).clamp(0.0, 1.0)
+    moss_deep = torch.tensor([0.075, 0.145, 0.036], device=device).view(1, 1, 3) ** 2.2   # shadowed cushion base
+    moss_mid  = torch.tensor([0.165, 0.265, 0.068], device=device).view(1, 1, 3) ** 2.2   # healthy chlorophyll olive
+    moss_sun  = torch.tensor([0.335, 0.390, 0.125], device=device).view(1, 1, 3) ** 2.2   # sunlit velvety moss tips
+    moss_col = torch.where(
+        (moss_tip < 0.55)[..., None],
+        torch.lerp(moss_deep, moss_mid, (moss_tip / 0.55).clamp(0, 1)[..., None]),
+        torch.lerp(moss_mid, moss_sun, ((moss_tip - 0.55) / 0.45).clamp(0, 1)[..., None]),
+    )
     weathered = torch.lerp(wet_albedo, moss_col, moss_w.unsqueeze(-1))
 
-    # 4. Coastal marine salt-spray efflorescence & crystalline mineral crust on exposed windward faces
-    crust_mod = (0.55 + 0.95 * salt_crust.pow(1.25))
-    salt_w = (salt * (0.45 + 0.55 * ao_t) * crust_mod * 0.58).clamp(0.0, 0.78)
-    salt_col = torch.tensor([0.85, 0.84, 0.80], device=device).view(1, 1, 3) ** 2.2
+    # 4. Dorsey Capillary Evaporation Crystalline Salt Efflorescence (nucleates around pores & high-curvature ridges!)
+    salt_micro = _periodic_weather_fbm(H, W, [(16, 0.28), (48, 0.38), (128, 0.34)], seed=4207, device=device)
+    # Capillary evaporation accelerates along pore rims (local gradient of AO!) and windward exposed ridges
+    ao_lap = (
+        torch.roll(ao_t, 1, dims=0) + torch.roll(ao_t, -1, dims=0)
+        + torch.roll(ao_t, 1, dims=1) + torch.roll(ao_t, -1, dims=1) - 4.0 * ao_t
+    ).abs()
+    pore_rim = (ao_lap * 14.0).clamp(0.0, 1.0)
+    cryst_bloom = torch.sigmoid((salt_micro + 0.35 * pore_rim - 0.44) * 7.5)
+    salt_w = (salt * (0.38 + 0.62 * ao_t) * (0.35 + 1.15 * cryst_bloom) * 0.68).clamp(0.0, 0.86)
+    salt_h_mm = salt_w * (0.45 + 0.85 * salt_micro)
+    salt_col = torch.tensor([0.88, 0.87, 0.83], device=device).view(1, 1, 3) ** 2.2
     out_alb = torch.lerp(weathered, salt_col, salt_w.unsqueeze(-1)).clamp(0.0, 1.0)
 
-    # Roughness: wet film smooths microfacets; moss & salt efflorescence increase matte roughness
-    wet_rgh = torch.lerp(rgh, (rgh * 0.32).clamp(0.04, 0.35), (0.65 * moist + 0.75 * water_film).clamp(0.0, 1.0))
-    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.92), moss_w * 0.78)
-    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.88), salt_w * 0.64).clamp(0.03, 0.99)
-    out_ao = (ao_t * (1.0 - 0.16 * moss_w)).clamp(0.05, 1.0)
+    # 5. Physical 3D Height Displacement -> Tangent Normal Perturbation (RNM) + Cushion Self-Occlusion AO!
+    delta_h_mm = moss_h_mm + salt_h_mm
+    dx_mm = tile_mm / float(max(H, W))
+    dh_dx = (torch.roll(delta_h_mm, -1, dims=1) - torch.roll(delta_h_mm, 1, dims=1)) / (2.0 * dx_mm)
+    dh_dy = (torch.roll(delta_h_mm, -1, dims=0) - torch.roll(delta_h_mm, 1, dims=0)) / (2.0 * dx_mm)
+    dnx, dny, dnz = -dh_dx, dh_dy, torch.ones_like(dh_dx)
+    inv_dn = torch.rsqrt(dnx * dnx + dny * dny + dnz * dnz)
+    dn = torch.stack([dnx * inv_dn, dny * inv_dn, dnz * inv_dn], dim=-1)
+
+    if normal_gl is not None:
+        base_n = torch.as_tensor(normal_gl, dtype=torch.float32, device=device)
+        if base_n.max() > 1.5:
+            base_n = base_n / 255.0
+        bn = base_n * 2.0 - 1.0
+        # Reoriented Normal Mapping (RNM) combines substrate relief with 3D moss/salt crystal normals!
+        t = torch.stack([bn[..., 0], bn[..., 1], bn[..., 2] + 1.0], dim=-1)
+        u = torch.stack([-dn[..., 0], -dn[..., 1], dn[..., 2]], dim=-1)
+        dot_tu = (t * u).sum(dim=-1, keepdim=True)
+        rnm = t * (dot_tu / t[..., 2:3].clamp_min(1e-4)) - u
+        # Thick moss cushions blanket underlying stone normals smoothly while thin salt follows substrate
+        rnm = torch.lerp(rnm, dn, (moss_w * 0.72).clamp(0.0, 0.80)[..., None])
+        rnm = rnm / torch.linalg.norm(rnm, dim=-1, keepdim=True).clamp_min(1e-5)
+        out_nrm = (rnm * 0.5 + 0.5).clamp(0.0, 1.0)
+    else:
+        out_nrm = (dn * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    # Cushion contact shadow AO: raised moss pads cast real ambient occlusion around their base margins!
+    h_blur = _gauss_blur(delta_h_mm, sigma=max(1.5, float(H) / 180.0))
+    pad_ao = torch.exp(-(h_blur - delta_h_mm).clamp_min(0.0) * 0.42).clamp(0.42, 1.0)
+    out_ao = (ao_t * pad_ao * (1.0 - 0.14 * moss_w * (1.0 - moss_tip))).clamp(0.05, 1.0)
+    # Couple cushion contact shadow subtly into albedo crevices
+    out_alb = (out_alb * (0.76 + 0.24 * pad_ao[..., None])).clamp(0.0, 1.0)
+
+    wet_rgh = torch.lerp(rgh, (rgh * 0.30).clamp(0.04, 0.35), (0.65 * moist + 0.75 * water_film).clamp(0.0, 1.0))
+    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.94), moss_w * 0.85)
+    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.91), salt_w * 0.72).clamp(0.03, 0.99)
 
     return {
         "albedo_lin": out_alb,
+        "normal_gl": out_nrm,
         "roughness": out_rgh,
         "ao": out_ao,
+        "delta_h_mm": delta_h_mm,
         "moss_mask": moss_w,
         "salt_mask": salt_w,
         "wet_mask": moist.clamp(0.0, 1.0),
@@ -288,7 +377,7 @@ def apply_climate_weathering_to_pack(
     strength: float = 1.0,
     porosity: float = 0.65,
 ) -> dict[str, float]:
-    """Load an existing Simulature PBR pack directory, apply GPU climate weathering, and write weathered maps."""
+    """Load an existing Simulature PBR pack directory, apply 3D-displaced GPU climate weathering, and write maps."""
     from PIL import Image
     import shutil
 
@@ -298,19 +387,30 @@ def apply_climate_weathering_to_pack(
     rgh = np.asarray(Image.open(pack_dir / "roughness.png").convert("L"), dtype=np.float32) / 255.0
     ao_p = pack_dir / "ao.png"
     ao = np.asarray(Image.open(ao_p).convert("L"), dtype=np.float32) / 255.0 if ao_p.is_file() else np.ones_like(rgh)
+    nrm_p = pack_dir / "normalGL.png"
+    nrm_in = np.asarray(Image.open(nrm_p).convert("RGB"), dtype=np.float32) / 255.0 if nrm_p.is_file() else None
 
-    res = apply_climate_weathering(alb_lin, rgh, ao, climate_fields, strength=strength, porosity=porosity)
+    res = apply_climate_weathering(
+        alb_lin, rgh, ao, climate_fields, strength=strength, porosity=porosity, normal_gl=nrm_in
+    )
     alb_out = np.power(np.clip(res["albedo_lin"].detach().cpu().numpy(), 0.0, 1.0), 1.0 / 2.2)
+    nrm_out = np.clip(res["normal_gl"].detach().cpu().numpy(), 0.0, 1.0)
     rgh_out = np.clip(res["roughness"].detach().cpu().numpy(), 0.0, 1.0)
     ao_out = np.clip(res["ao"].detach().cpu().numpy(), 0.0, 1.0)
 
     Image.fromarray((alb_out * 255.0).round().astype(np.uint8), mode="RGB").save(out_dir / "basecolor.png")
+    Image.fromarray((nrm_out * 255.0).round().astype(np.uint8), mode="RGB").save(out_dir / "normalGL.png")
     Image.fromarray((rgh_out * 255.0).round().astype(np.uint8), mode="L").save(out_dir / "roughness.png")
     Image.fromarray((ao_out * 255.0).round().astype(np.uint8), mode="L").save(out_dir / "ao.png")
-    for passthrough in ("normalGL.png", "height16.png", "macro_disp16.png"):
-        src_p = pack_dir / passthrough
-        if src_p.is_file():
-            shutil.copy2(src_p, out_dir / passthrough)
+
+    h16_p = pack_dir / "height16.png"
+    if h16_p.is_file():
+        h16 = np.asarray(Image.open(h16_p), dtype=np.float32) / 65535.0
+        dh = res["delta_h_mm"].detach().cpu().numpy() / 22.0
+        h_new = np.clip(h16 + dh, 0.0, 1.0)
+        Image.fromarray((h_new * 65535.0).round().astype(np.uint16), mode="I;16").save(out_dir / "height16.png")
+    if (pack_dir / "macro_disp16.png").is_file():
+        shutil.copy2(pack_dir / "macro_disp16.png", out_dir / "macro_disp16.png")
     return {
         "mean_moss": round(float(res["moss_mask"].mean().item()), 4),
         "mean_salt": round(float(res["salt_mask"].mean().item()), 4),

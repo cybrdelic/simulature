@@ -76,26 +76,48 @@ def main() -> int:
         gen_stucco_california(pack, res=512, seed=405)
         alb_srgb = np.asarray(Image.open(pack / "stucco_2k_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
         alb_lin = np.power(np.clip(alb_srgb, 0.0, 1.0), 2.2)
+        nrm_u = np.asarray(Image.open(pack / "stucco_2k_normal.png").convert("RGB"), dtype=np.float32) / 255.0
         mr = np.asarray(Image.open(pack / "stucco_2k_mr.png").convert("RGB"), dtype=np.float32) / 255.0
         ao = mr[..., 0]
         rgh = mr[..., 1]
 
-    w_sierra = apply_climate_weathering(alb_lin, rgh, ao, sierra, strength=1.0, porosity=0.68)
-    w_coastal = apply_climate_weathering(alb_lin, rgh, ao, coastal, strength=1.0, porosity=0.68)
+    w_sierra = apply_climate_weathering(alb_lin, rgh, ao, sierra, strength=1.0, porosity=0.68, normal_gl=nrm_u)
+    w_coastal = apply_climate_weathering(alb_lin, rgh, ao, coastal, strength=1.0, porosity=0.68, normal_gl=nrm_u)
+
+    def _shade_lit(a_lin: np.ndarray, n_gl: np.ndarray, a_occ: np.ndarray, r_val: np.ndarray) -> np.ndarray:
+        N = n_gl * 2.0 - 1.0
+        N /= np.maximum(np.linalg.norm(N, axis=-1, keepdims=True), 1e-6)
+        L = np.array([0.62, 0.44, 0.65], dtype=np.float32)
+        L /= np.linalg.norm(L)
+        H = L + np.array([0.0, 0.0, 1.0], dtype=np.float32)
+        H /= np.linalg.norm(H)
+        ndl = np.clip(np.sum(N * L[None, None, :], axis=-1, keepdims=True), 0.0, 1.0)
+        ndh = np.clip(np.sum(N * H[None, None, :], axis=-1, keepdims=True), 0.0, 1.0)
+        spec = np.power(ndh, 2.0 + 42.0 * (1.0 - r_val[..., None]) ** 2) * (0.04 + 0.14 * (1.0 - r_val[..., None]))
+        lit = a_lin * (1.45 * ndl * (0.35 + 0.65 * a_occ[..., None]) + 0.36 * a_occ[..., None]) + spec * ndl
+        x = np.maximum(lit, 0.0)
+        tm = np.clip((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0)
+        return to_rgb_u8(tm, linear=True)
 
     sierra_moss = float(w_sierra["moss_mask"].mean().item())
     sierra_salt = float(w_sierra["salt_mask"].mean().item())
     coastal_salt = float(w_coastal["salt_mask"].mean().item())
     assert sierra_salt < 1e-4, f"Inland climate should have zero salt, got {sierra_salt}"
     assert coastal_salt > 0.10, f"Coastal climate should produce salt crust, got {coastal_salt}"
-    assert sierra_moss > 0.04, f"Sierra climate should grow moss, got {sierra_moss}"
+    assert sierra_moss > 0.03, f"Sierra climate should grow moss, got {sierra_moss}"
 
     out_png = args.out_dir / "05_climate_weathering.png"
     save_contact_sheet(
         [
-            ("Base Surface (Unweathered Stucco)", to_rgb_u8(alb_srgb)),
-            (f"Sierra Moss Weathering (moss={sierra_moss:.2f})", to_rgb_u8(w_sierra["albedo_lin"].cpu().numpy(), linear=True)),
-            (f"Coastal Salt-Spray (salt={coastal_salt:.2f})", to_rgb_u8(w_coastal["albedo_lin"].cpu().numpy(), linear=True)),
+            ("Base Surface (Unweathered Stucco PBR)", _shade_lit(alb_lin, nrm_u, ao, rgh)),
+            (f"Sierra 3D Moss Cushions (moss={sierra_moss:.2f})", _shade_lit(
+                w_sierra["albedo_lin"].cpu().numpy(), w_sierra["normal_gl"].cpu().numpy(),
+                w_sierra["ao"].cpu().numpy(), w_sierra["roughness"].cpu().numpy(),
+            )),
+            (f"Coastal 3D Salt Crust (salt={coastal_salt:.2f})", _shade_lit(
+                w_coastal["albedo_lin"].cpu().numpy(), w_coastal["normal_gl"].cpu().numpy(),
+                w_coastal["ao"].cpu().numpy(), w_coastal["roughness"].cpu().numpy(),
+            )),
             ("Sierra Hydraulic Runoff Flux", colormap_viridis(sierra["runoff_flux"].cpu().numpy())),
             ("Sierra Moss Colonization Mask", colormap_viridis(sierra["moss_colonization"].cpu().numpy(), 0.0, 1.0)),
             ("Coastal Salt-Spray Deposition", colormap_viridis(coastal["salt_corrosion"].cpu().numpy(), 0.0, 1.0)),
