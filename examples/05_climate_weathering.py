@@ -20,13 +20,27 @@ from simulature.matter.architectural import gen_stucco_california
 
 
 def _make_bluff_heightfield(n: int = 256) -> np.ndarray:
+    """Realistic multi-octave coastal bluff ridge + meandering drainage gully (zero synthetic sin*cos grid)."""
+    rng = np.random.default_rng(2026)
     xs = np.linspace(-1.0, 1.0, n, dtype=np.float32)
     ys = np.linspace(-1.0, 1.0, n, dtype=np.float32)
     X, Y = np.meshgrid(xs, ys)
-    ridge = 6.5 * np.exp(-((X + 0.22) ** 2) / 0.24 - ((Y - 0.15) ** 2) / 0.45)
-    basin = -2.8 * np.exp(-((X - 0.32) ** 2 + (Y + 0.25) ** 2) / 0.14)
-    ripple = 0.45 * np.sin(X * 7.0) * np.cos(Y * 6.0)
-    return (ridge + basin + ripple + 3.0).astype(np.float32)
+    # Asymmetric coastal bluff ridge + meandering incised arroyo channel + broad mossy valley basin
+    gully_x = 0.22 + 0.14 * np.sin(Y * 2.4 + 0.5) + 0.05 * np.cos(Y * 5.3 - 0.8)
+    gully_dist = X - gully_x
+    ridge = 6.4 * np.exp(-((X + 0.30) ** 2) / 0.24 - ((Y - 0.14) ** 2) / 0.52)
+    arroyo = -2.2 * np.exp(-(gully_dist ** 2) / 0.065) * (0.70 + 0.30 * (0.5 - Y * 0.5))
+    basin = -2.9 * np.exp(-((X - 0.28) ** 2 + (Y + 0.22) ** 2) / 0.18)
+    # Multi-octave geological terrain roughness (smooth meter-scale bluff relief, zero checkerboard grid)
+    fy = np.fft.fftfreq(n)[:, None]
+    fx = np.fft.rfftfreq(n)[None, :]
+    k = np.sqrt(fx * fx + fy * fy)
+    phase = rng.uniform(0.0, 2.0 * np.pi, size=k.shape)
+    amp = np.where(k > 0.012, 1.0 / np.maximum(k, 1e-4) ** 2.1, 0.0) * np.exp(-((k / 0.075) ** 2))
+    spec = amp * (np.cos(phase) + 1j * np.sin(phase))
+    micro = np.fft.irfft2(spec, s=(n, n)).astype(np.float32)
+    micro = (micro / max(float(micro.std()), 1e-5)) * 0.30
+    return (ridge + arroyo + basin + micro + 3.6).astype(np.float32)
 
 
 def main() -> int:
