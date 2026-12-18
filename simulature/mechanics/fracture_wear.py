@@ -292,15 +292,15 @@ def simulate_anisotropic_fracture(
             seed_prob = (seed_prob + 0.85 * wk).clamp(0.0, 1.5)
 
         # Nucleate primary fracture seeds at highest stress concentration (knot collars / drying ends)
-        n_seeds = max(2, int(round(2 + 5 * load)))
-        flat_sp = (seed_prob + 0.35 * _periodic_fbm(ny, nx, [(14, 0.6), (36, 0.4)], seed + 11, device)).reshape(-1)
-        top_vals, top_idx = torch.topk(flat_sp, k=min(n_seeds * 80, flat_sp.numel()))
+        n_seeds = max(4, int(round(4 + 7 * load)))
+        flat_sp = (seed_prob + 0.40 * _periodic_fbm(ny, nx, [(12, 0.6), (34, 0.4)], seed + 11, device)).reshape(-1)
+        top_vals, top_idx = torch.topk(flat_sp, k=min(n_seeds * 140, flat_sp.numel()))
         step_pick = max(1, len(top_idx) // n_seeds)
 
         # Trace curved anisotropic cracks bidirectionally along local fiber cleavage tensor (cx, cy)!
-        damage = torch.zeros((ny, nx), device=device, dtype=torch.float32)
-        n_steps = int(round(ny * (0.28 + 0.62 * load)))
-        wander_f = _periodic_fbm(ny, nx, [(16, 0.55), (48, 0.45)], seed + 23, device) * 0.22
+        scale_px = max(1.0, float(nx) / 256.0)
+        n_steps = int(round(ny * (0.42 + 0.72 * load)))
+        wander_f = _periodic_fbm(ny, nx, [(14, 0.55), (44, 0.45)], seed + 23, device) * 0.18
         cx_np = cx.detach().cpu().numpy()
         cy_np = cy.detach().cpu().numpy()
         wn_np = wander_f.detach().cpu().numpy()
@@ -309,34 +309,36 @@ def simulate_anisotropic_fracture(
         for si in range(n_seeds):
             idx0 = int(top_idx[si * step_pick].item())
             y0, x0 = divmod(idx0, nx)
+            is_primary = (si < max(2, n_seeds // 2))
             for sgn in (-1.0, 1.0):
                 px, py = float(x0), float(y0)
-                w_base = 0.8 + 1.8 * load
-                for st in range(n_steps):
+                w_base = (2.1 + 2.8 * load) * scale_px * (1.15 if is_primary else 0.62)
+                st_lim = n_steps if is_primary else int(n_steps * 0.60)
+                for st in range(st_lim):
                     ix, iy = int(px) % nx, int(py) % ny
-                    life = 1.0 - (st / float(max(1, n_steps)))
-                    amp = (life ** 0.55) * (0.55 + 0.45 * load)
-                    rad = max(1, int(round(w_base * (0.35 + 0.65 * life))))
+                    life = 1.0 - (st / float(max(1, st_lim)))
+                    amp = (life ** 0.42) * (0.68 + 0.32 * load) * (1.0 if is_primary else 0.72)
+                    rad = max(1, int(round(w_base * (0.28 + 0.72 * (life ** 0.6)))))
                     for oy in range(-rad, rad + 1):
                         for ox in range(-rad, rad + 1):
                             d2 = (ox * ox + oy * oy) / max(float(rad * rad), 0.75)
-                            if d2 <= 1.2:
+                            if d2 <= 1.25:
                                 dmg_np[(iy + oy) % ny, (ix + ox) % nx] = max(
                                     dmg_np[(iy + oy) % ny, (ix + ox) % nx],
-                                    amp * math.exp(-d2 * 2.1),
+                                    amp * math.exp(-d2 * 1.85),
                                 )
                     ang = math.atan2(float(cy_np[iy, ix]), float(cx_np[iy, ix])) + float(wn_np[iy, ix])
                     px = (px + sgn * math.cos(ang) * 1.15) % nx
                     py = (py + sgn * math.sin(ang) * 1.15) % ny
 
-        crack = torch.from_numpy(dmg_np).to(device)
+        crack = torch.from_numpy(dmg_np).to(device).clamp(0.0, 1.0)
         splinter_noise = _periodic_fbm(ny, nx, [(48, 0.45), (140, 0.55)], seed + 37, device)
-        opening_mm = crack * (4.5 + 8.5 * load) * (0.82 + 0.35 * splinter_noise.clamp(-0.6, 1.0))
+        opening_mm = crack.pow(0.85) * (9.0 + 13.5 * load) * (0.85 + 0.32 * splinter_noise.clamp(-0.6, 1.0))
         # Splintered raised fiber lip right along split margins
-        crack_halo = _gauss_blur(crack, max(1.6, nx / 160.0))
-        splinter_lip = ((crack_halo - crack * 0.72).clamp_min(0.0) * (1.2 + 0.6 * splinter_noise)).clamp(0.0, 1.0)
-        curl_lift_mm = splinter_lip * (1.4 + 2.2 * load)
-        exposed_interior = (crack * 0.85 + splinter_lip * 0.55).clamp(0.0, 1.0)
+        crack_halo = _gauss_blur(crack, max(2.0, nx / 110.0))
+        splinter_lip = ((crack_halo - crack * 0.65).clamp_min(0.0) * (1.8 + 0.8 * splinter_noise)).clamp(0.0, 1.0)
+        curl_lift_mm = splinter_lip * (2.2 + 3.2 * load)
+        exposed_interior = (crack * 0.95 + splinter_lip * 0.55).clamp(0.0, 1.0)
         H_out = H - opening_mm + curl_lift_mm
 
     elif mode == "concrete_spall":

@@ -227,10 +227,16 @@ def write_glb(
         m_idx = proto_mesh_ids[proto_i]
         if m_idx is None:
             continue
-        gltf_nodes.append({"mesh": m_idx, "translation": trans, "rotation": rot, "scale": [scl, scl, scl]})
+        s_vec = list(scl) if isinstance(scl, (tuple, list)) else [float(scl), float(scl), float(scl)]
+        gltf_nodes.append({"mesh": m_idx, "translation": trans, "rotation": rot, "scale": s_vec})
         inst_eff += proto_tris[proto_i]
 
-    gltf = {
+    ext_used: set[str] = set()
+    for m in materials:
+        for ext_k in m.get("extensions", {}).keys():
+            ext_used.add(ext_k)
+
+    gltf: dict = {
         "asset": {"version": "2.0", "generator": "Simulature 3D LookDev Studio"},
         "scene": 0,
         "scenes": [{"name": "SimulatureLookDev", "nodes": list(range(len(gltf_nodes)))}],
@@ -244,6 +250,8 @@ def write_glb(
         "bufferViews": buffer_views,
         "buffers": [{"byteLength": byte_offset}],
     }
+    if ext_used:
+        gltf["extensionsUsed"] = sorted(ext_used)
     json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     json_bytes += b" " * ((4 - (len(json_bytes) % 4)) % 4)
     bin_blob = b"".join(bin_chunks)
@@ -336,8 +344,24 @@ def register_pbr_material(
     normal_scale: float = 0.95,
     ao_strength: float = 0.85,
     double_sided: bool = False,
+    base_color_factor: list[float] | None = None,
+    alpha_mode: str | None = None,
+    alpha_cutoff: float | None = None,
+    ior: float | None = None,
+    transmission: float | None = None,
+    volume_attenuation_color: list[float] | None = None,
+    volume_attenuation_distance: float | None = None,
+    volume_thickness: float = 0.35,
+    dispersion: float | None = None,
+    clearcoat: float | None = None,
+    clearcoat_roughness: float = 0.08,
+    sheen_color: list[float] | None = None,
+    sheen_roughness: float = 0.65,
+    anisotropy_strength: float | None = None,
+    anisotropy_rotation: float = 0.0,
 ) -> int:
-    i_alb = len(images_png); images_png.append(png_bytes_from_img(albedo_img.convert("RGB")))
+    use_rgba = alpha_mode in ("MASK", "BLEND")
+    i_alb = len(images_png); images_png.append(png_bytes_from_img(albedo_img.convert("RGBA" if use_rgba else "RGB")))
     i_nrm = len(images_png); images_png.append(png_bytes_from_img(normal_img.convert("RGB")))
     i_mr = len(images_png); images_png.append(png_bytes_from_img(mr_img.convert("RGB")))
     m_idx = len(materials)
@@ -346,7 +370,7 @@ def register_pbr_material(
         "pbrMetallicRoughness": {
             "baseColorTexture": {"index": i_alb},
             "metallicRoughnessTexture": {"index": i_mr},
-            "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+            "baseColorFactor": base_color_factor if base_color_factor is not None else [1.0, 1.0, 1.0, 1.0],
             "metallicFactor": metallic_factor,
             "roughnessFactor": 1.0,
         },
@@ -355,6 +379,40 @@ def register_pbr_material(
     }
     if double_sided:
         mat["doubleSided"] = True
+    if alpha_mode is not None:
+        mat["alphaMode"] = alpha_mode
+        if alpha_mode == "MASK" and alpha_cutoff is not None:
+            mat["alphaCutoff"] = float(alpha_cutoff)
+    exts: dict = {}
+    if ior is not None:
+        exts["KHR_materials_ior"] = {"ior": float(ior)}
+    if transmission is not None and transmission > 0.0:
+        exts["KHR_materials_transmission"] = {"transmissionFactor": float(transmission)}
+    if volume_attenuation_color is not None:
+        exts["KHR_materials_volume"] = {
+            "thicknessFactor": float(volume_thickness),
+            "attenuationColor": [float(c) for c in volume_attenuation_color[:3]],
+            "attenuationDistance": float(volume_attenuation_distance if volume_attenuation_distance is not None else 1.5),
+        }
+    if dispersion is not None and dispersion > 0.0:
+        exts["KHR_materials_dispersion"] = {"dispersion": float(dispersion)}
+    if clearcoat is not None and clearcoat > 0.0:
+        exts["KHR_materials_clearcoat"] = {
+            "clearcoatFactor": float(clearcoat),
+            "clearcoatRoughnessFactor": float(clearcoat_roughness),
+        }
+    if sheen_color is not None:
+        exts["KHR_materials_sheen"] = {
+            "sheenColorFactor": [float(c) for c in sheen_color[:3]],
+            "sheenRoughnessFactor": float(sheen_roughness),
+        }
+    if anisotropy_strength is not None and anisotropy_strength > 0.0:
+        exts["KHR_materials_anisotropy"] = {
+            "anisotropyStrength": float(anisotropy_strength),
+            "anisotropyRotation": float(anisotropy_rotation),
+        }
+    if exts:
+        mat["extensions"] = exts
     materials.append(mat)
     return m_idx
 
@@ -369,6 +427,7 @@ def register_triplet_pack(
     metallic_factor: float = 0.0,
     normal_scale: float = 1.0,
     macro_sigma_px: float = 2.0,
+    **pbr_kwargs,
 ) -> tuple[int, np.ndarray]:
     """Load a `*_albedo.png`/`*_normal.png`/`*_mr.png` triplet, register glTF material, and return `(mat_idx, h01)`."""
     alb = Image.open(pack_dir / f"{stem}_albedo.png").convert("RGB")
@@ -377,7 +436,7 @@ def register_triplet_pack(
     h01 = height_from_normal_gl(np.asarray(nrm, dtype=np.float32) / 255.0, macro_sigma_px=macro_sigma_px)
     m_idx = register_pbr_material(
         materials, images_png, name or stem, alb, nrm, mr,
-        metallic_factor=metallic_factor, normal_scale=normal_scale,
+        metallic_factor=metallic_factor, normal_scale=normal_scale, **pbr_kwargs,
     )
     return m_idx, h01
 
@@ -678,6 +737,87 @@ def add_greybox_bay_architecture(
         add_displaced_sphere(mb_white,  (cx0 + 0.30, 0.24 + 0.095, cz0), 0.095, nu=48, nv=24)
 
 
+def add_curved_arch_swatch(
+    mb_mat: MeshBuilder,
+    mb_cradle: MeshBuilder,
+    center: tuple[float, float, float],
+    radius: float,
+    height: float,
+    thickness: float,
+    height_01: np.ndarray,
+    disp_m: float,
+    *,
+    arc_deg: float = 128.0,
+    nu: int = 128,
+    nv: int = 96,
+    u_rep: float = 1.25,
+    v_rep: float = 1.0,
+) -> None:
+    """Pole-free curved architectural cylindrical arch swatch for directional masonry, roof tiles, clapboard & fabrics.
+
+    Eliminates equatorial sphere north-pole pinching while preserving full curved grazing-to-frontal highlight sweep!
+    """
+    cx, y0, cz = center
+    # Solid dark cradle plinth sitting flush on plinth cap
+    arc_rad = math.radians(arc_deg)
+    half_arc = 0.5 * arc_rad
+    chord_w = 2.0 * radius * math.sin(half_arc)
+    add_box(mb_cradle, (cx, y0 + 0.015, cz + 0.04), (chord_w * 0.94, 0.030, radius * 0.65))
+    y_bot = y0 + 0.028
+
+    us = np.linspace(0.0, 1.0, nu + 1, dtype=np.float32)
+    vs = np.linspace(0.0, 1.0, nv + 1, dtype=np.float32)
+    U, V = np.meshgrid(us, vs)
+    # Sweep from -half_arc to +half_arc centered around +Z facing camera
+    phi = (U - 0.5) * arc_rad
+    cz_axis = cz - radius * 0.58
+
+    h = sample_bilinear_periodic(height_01, U * u_rep, (1.0 - V) * v_rep)
+    eu = np.clip(np.minimum(U, 1.0 - U) / 0.04, 0.0, 1.0)
+    ev = np.clip(np.minimum(V, 1.0 - V) / 0.04, 0.0, 1.0)
+    r_out = radius + (h - 0.40) * disp_m * np.minimum(eu, ev)
+    r_in = np.full_like(r_out, radius - thickness)
+
+    def _cyl_pts(r_arr: np.ndarray) -> np.ndarray:
+        x = cx + r_arr * np.sin(phi)
+        y = y_bot + V * height
+        z = cz_axis + r_arr * np.cos(phi)
+        return np.stack([x, y, z], axis=-1).astype(np.float32)
+
+    P_out_g = _cyl_pts(r_out)
+    P_in_g = _cyl_pts(r_in)
+    cols = nu + 1
+    jj, ii = np.meshgrid(np.arange(nv, dtype=np.uint32), np.arange(nu, dtype=np.uint32), indexing="ij")
+    a = jj * cols + ii; b = a + 1; c = (jj + 1) * cols + ii; d = c + 1
+    I_out = np.concatenate([np.stack([a, b, c], axis=-1).reshape(-1, 3), np.stack([b, d, c], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
+    I_in = np.concatenate([np.stack([a, c, b], axis=-1).reshape(-1, 3), np.stack([b, c, d], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
+
+    P_out = P_out_g.reshape(-1, 3)
+    N_out = compute_smooth_normals(P_out, I_out)
+    UV_out = np.stack([U * u_rep, (1.0 - V) * v_rep], axis=-1).reshape(-1, 2).astype(np.float32)
+    mb_mat.add_chunk(P_out, N_out, UV_out, I_out)
+
+    # Back wall & solid thickness rim strips (top, bottom, left, right) on cradle material for watertight silhouette
+    P_in = P_in_g.reshape(-1, 3)
+    mb_cradle.add_chunk(P_in, compute_smooth_normals(P_in, I_in), np.zeros((len(P_in), 2), np.float32), I_in)
+    for edge_o, edge_i, flip in (
+        (P_out_g[-1, :, :], P_in_g[-1, :, :], False),   # top rim
+        (P_out_g[0, :, :],  P_in_g[0, :, :],  True),    # bottom rim
+        (P_out_g[:, 0, :],  P_in_g[:, 0, :],  False),   # left rim
+        (P_out_g[:, -1, :], P_in_g[:, -1, :], True),    # right rim
+    ):
+        k = len(edge_o)
+        Pr = np.concatenate([edge_o, edge_i], axis=0).astype(np.float32)
+        Ir = []
+        for idx_k in range(k - 1):
+            if not flip:
+                Ir.extend([idx_k, idx_k + 1, k + idx_k, idx_k + 1, k + idx_k + 1, k + idx_k])
+            else:
+                Ir.extend([idx_k, k + idx_k, idx_k + 1, idx_k + 1, k + idx_k, k + idx_k + 1])
+        Ir_a = np.asarray(Ir, np.uint32)
+        mb_cradle.add_chunk(Pr, compute_smooth_normals(Pr, Ir_a), np.zeros((len(Pr), 2), np.float32), Ir_a)
+
+
 def add_plinth_station(
     builders: list[MeshBuilder],
     mb_plinth: MeshBuilder,
@@ -690,9 +830,9 @@ def add_plinth_station(
     *,
     riser_h: float = 0.0,
     disp_m: float = 0.004,
-    sphere_mode: str = "cubesphere",  # cubesphere (isotropic) | equatorial (directional)
+    sphere_mode: str = "cubesphere",  # cubesphere (isotropic) | equatorial (sand/strata) | arch (pole-free masonry/tiles/fabric)
 ) -> tuple[float, float, float]:
-    """Build a complete museum LookDev station (plinth + cap + collared sphere + easel slab). Returns focal target XYZ."""
+    """Build a complete museum LookDev station (plinth + cap + collared sphere/arch + easel slab). Returns focal target XYZ."""
     plinth_h = 0.36
     top_y = riser_h + plinth_h
     add_box(mb_plinth, (px, riser_h + plinth_h * 0.5, pz), (1.30, plinth_h, 0.94))
@@ -701,12 +841,19 @@ def add_plinth_station(
 
     sph_x, sph_r = px - 0.31, 0.22
     slb_x, slb_w = px + 0.27, 0.40
-    add_sphere_collar(mb_plinth, (sph_x, y0, pz - 0.02), r_outer=0.145, r_inner=0.115, height=0.028)
     mb_s = MeshBuilder(f"{name}_Sph", mat_idx)
-    if sphere_mode == "equatorial":
-        add_displaced_sphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01, disp_m=disp_m, nu=160, nv=80, u_rep=2.0, v_rep=1.0)
+    if sphere_mode == "arch":
+        add_curved_arch_swatch(
+            mb_s, mb_plinth, (sph_x, y0, pz - 0.02),
+            radius=0.26, height=0.41, thickness=0.034, height_01=h01, disp_m=disp_m,
+            arc_deg=124.0, nu=128, nv=96, u_rep=1.2, v_rep=1.0,
+        )
     else:
-        add_displaced_cubesphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01, disp_m=disp_m, n_sub=64, uv_rep=1.0)
+        add_sphere_collar(mb_plinth, (sph_x, y0, pz - 0.02), r_outer=0.145, r_inner=0.115, height=0.028)
+        if sphere_mode == "equatorial":
+            add_displaced_sphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01, disp_m=disp_m, nu=160, nv=80, u_rep=2.0, v_rep=1.0)
+        else:
+            add_displaced_cubesphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01, disp_m=disp_m, n_sub=64, uv_rep=1.0)
     builders.append(mb_s)
 
     mb_b = MeshBuilder(f"{name}_Slb", mat_idx)

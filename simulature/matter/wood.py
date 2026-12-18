@@ -253,10 +253,13 @@ def anatomy(recipe, x3, y3, z3):
         pores = pore_raw * (0.55 + 0.45 * (1.0 - rise)) * spec["pore_strength"] * 1.6
     else:
         pores = pore_raw * (0.25 + 0.75 * (1.0 - rise)) * spec["pore_strength"] * 2.4
-    # Crisp ribbon-like medullary rays (thin tangentially, elongated radially -> authentic oak flecking!)
-    ray_sheet = field(x3, ay, az, 1.4, 0.095, 5.8)
-    ray_fleck = _smoothstep(0.65, 1.85, ray_sheet) * (0.45 + 0.55 * _smoothstep(-0.6, 1.2, field(x3, ay, az, 4.5, 0.35, 14.0)))
-    ray = ray_fleck * 1.45 - 0.18 * (1.0 - ray_fleck)
+    # True cylindrical radial medullary ray ribbons (narrow in theta, radiating cleanly outward from pith!)
+    # Eliminates cloudy Cartesian blotches on end-grain & produces razor-sharp silvery quarter-sawn oak flecks!
+    ray_arc = theta * 38.0
+    ray_sheet = field(x3, ray_arc, r_base, 1.8, 0.042, 16.0)
+    ray_burst = _smoothstep(-0.25, 1.35, field(x3, ray_arc, r_base, 5.5, 0.18, 22.0))
+    ray_fleck = _smoothstep(0.95, 2.05, ray_sheet) * ray_burst * _smoothstep(2.0, 10.0, r_base)
+    ray = ray_fleck * 1.55 - 0.08 * (1.0 - ray_fleck)
     # Reorient tracheid sampling onto the inclined branch axis. Mix field
     # values rather than interpolating between unrelated spatial labels.
     fine = torch.lerp(fine,field(z3,branch_x,branch_y,3.7,.14,.18),knot_mask+.4*collar*(1-knot_mask))

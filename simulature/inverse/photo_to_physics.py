@@ -696,6 +696,8 @@ def fit_photo_to_physics(
                 F.relu(t_rg_lo - rg_p).pow(2).mean() + F.relu(rg_p - t_rg_hi).pow(2).mean()
                 + F.relu(t_gb_lo - gb_p).pow(2).mean() + F.relu(gb_p - t_gb_hi).pow(2).mean()
             )
+            # Suppress macro low-frequency blotch drift on the coarsest Stage-2 pyramid level while preserving micro-grain!
+            macro_reg = 1.65 * pyr_params[0].pow(2).mean()
             # Keep FFT-locked straight running-bond courses anchored while refining brick/mortar micro-texture!
             mas_lock = (3.8 * F.mse_loss(alb_pred, mas_anchor)) if is_masonry else 0.0
             stat_l = (
@@ -706,6 +708,7 @@ def fit_photo_to_physics(
                 + 35.0 * gamut_pen
                 + 2.5 * F.mse_loss(p_p, t_psd)
                 + 14.0 * F.mse_loss(p_g, t_grad)
+                + macro_reg
             )
             loss2 = swd + stat_l + mas_lock
             loss2.backward()
@@ -755,9 +758,11 @@ def fit_photo_to_physics(
             c_min = alb_hi.min(dim=-1).values
             sat = (c_max - c_min) / c_max.clamp_min(1e-4)
             if archetype == "corroded":
-                # Neutral cool-grey bare metal vs high-chroma iron-oxide rust / verdigris
-                bare_met = torch.sigmoid((0.28 - sat) * 14.0) * torch.sigmoid((luma_n - 0.32) * 8.0) * (1.0 - 0.65 * min(char_intensity, 1.0))
-                metallic_hi = (bare_met * 0.92).clamp(0.0, 0.95)
+                # Neutral cool-grey specular bare steel vs high-chroma iron-oxide rust / verdigris
+                bare_met = torch.sigmoid((0.23 - sat) * 18.0) * torch.sigmoid((luma_n - 0.36) * 10.0) * (1.0 - 0.65 * min(char_intensity, 1.0))
+                metallic_hi = (bare_met * 0.94).clamp(0.0, 0.96)
+                # Sharpen bare-metal vs oxidized rust contrast so specular steel glints pop naturally under relighting
+                alb_hi = torch.lerp(alb_hi, (alb_hi * 1.18 + 0.04).clamp(0.0, 0.85), (bare_met * 0.45)[..., None])
                 r_bare = max(0.18, min(0.36, est_rgh_base * 0.42))
                 rough_hi = (0.91 - (0.91 - r_bare) * bare_met + 0.05 * (1.0 - luma_n)).clamp(0.16, 0.97)
             else:

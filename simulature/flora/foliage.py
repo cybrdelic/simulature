@@ -1017,37 +1017,38 @@ def build_botanical_bough_prototypes(
         pts, uvs, cols, tris = [], [], [], []
         for fk in range(5):
             az = fk * (2.0 * math.pi / 5.0) + float(rng.uniform(-0.28, 0.28))
-            tdir = np.array([math.cos(az) * 0.88, math.sin(az) * 0.88, float(rng.uniform(0.02, 0.36))], np.float32)
-            tlen = float(rng.uniform(0.36, 0.48))
-            _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.0080, 0.0028, rng, np.array([0.52, 0.44, 0.38], np.float32))
-            for si in range(4):
-                tf = 0.16 + 0.76 * (si / 3.0)
+            tdir = np.array([math.cos(az) * 0.88, math.sin(az) * 0.88, float(rng.uniform(0.02, 0.34))], np.float32)
+            tlen = float(rng.uniform(0.38, 0.50))
+            _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.0075, 0.0024, rng, np.array([0.52, 0.44, 0.38], np.float32))
+            # 6 finer lacy Calocedrus scale-leaf sprays per fork (fixes blocky wide wedge look!)
+            for si in range(6):
+                tf = 0.14 + 0.82 * (si / 5.0)
                 s_root = d * (tlen * tf)
-                yaw_off = (si - 1.5) * float(rng.uniform(0.28, 0.48))
-                roll = float(rng.uniform(-0.62, 0.62)) + (0.48 if si % 2 == 1 else -0.35)
-                fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, -0.22], np.float32)
+                yaw_off = ((si % 2) * 2 - 1) * float(rng.uniform(0.32, 0.68)) + float(rng.uniform(-0.14, 0.14))
+                roll = float(rng.uniform(-0.55, 0.55)) + (0.36 if si % 2 == 1 else -0.32)
+                fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, -0.24], np.float32)
                 fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                 lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
                 lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
                 up0 = np.cross(lat0, fwd)
                 side = lat0 * math.cos(roll) + up0 * math.sin(roll)
                 up = np.cross(side, fwd)
-                s_len = float(rng.uniform(0.38, 0.52))
-                s_wid = s_len * float(rng.uniform(0.68, 0.84))
+                s_len = float(rng.uniform(0.25, 0.35))
+                s_wid = s_len * float(rng.uniform(0.48, 0.62))
                 _add_curved_sprig(
-                    pts, uvs, cols, tris, s_root - fwd * 0.05, fwd, side, up,
-                    length=s_len, width=s_wid, arch=float(rng.uniform(0.18, 0.30)), camber=float(rng.uniform(0.06, 0.11)),
+                    pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
+                    length=s_len, width=s_wid, arch=float(rng.uniform(0.18, 0.30)), camber=float(rng.uniform(0.05, 0.09)),
                     quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
                 )
-        for ui in range(2):
-            az = ui * math.pi + float(rng.uniform(-0.5, 0.5))
-            fwd = np.array([math.cos(az) * 0.62, math.sin(az) * 0.62, 0.78], np.float32)
-            side = np.array([-math.sin(az), math.cos(az), 0.18], np.float32); side /= max(float(np.linalg.norm(side)), 1e-6)
+        for ui in range(3):
+            az = ui * (2.0 * math.pi / 3.0) + float(rng.uniform(-0.4, 0.4))
+            fwd = np.array([math.cos(az) * 0.64, math.sin(az) * 0.64, 0.76], np.float32)
+            side = np.array([-math.sin(az), math.cos(az), 0.16], np.float32); side /= max(float(np.linalg.norm(side)), 1e-6)
             up = np.cross(side, fwd)
             _add_curved_sprig(
-                pts, uvs, cols, tris, np.array([0.0, 0.0, 0.06], np.float32), fwd, side, up,
-                length=0.34, width=0.25, arch=0.16, camber=0.06,
-                quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.08, flip_u=bool(ui),
+                pts, uvs, cols, tris, np.array([0.0, 0.0, 0.05], np.float32), fwd, side, up,
+                length=0.26, width=0.16, arch=0.14, camber=0.05,
+                quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.08, flip_u=bool(ui % 2),
             )
         P, N, U, I, C = _finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.18, sky_bias=0.14)
         mb_cedar_boughs[ci].add_chunk(P, N, U, I, C)
@@ -1070,23 +1071,23 @@ def build_botanical_bough_prototypes(
             tdir = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], np.float32)
             tlen = float(rng.uniform(0.28, 0.40))
             _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.008, 0.0035, rng, np.array([0.58, 0.55, 0.50], np.float32))
-            for si in range(3):
-                tf = 0.25 + 0.70 * (si / 2.0)
+            for si in range(4):
+                tf = 0.20 + 0.76 * (si / 3.0)
                 s_root = d * (tlen * tf)
-                a_j = (si - 1) * float(rng.uniform(0.48, 0.82))
-                roll = float(rng.uniform(-0.85, 0.85))
-                fwd = d * math.cos(a_j) + u_a * math.sin(a_j) + np.array([0.0, 0.0, float(rng.uniform(-0.18, 0.26))], np.float32)
+                a_j = (si - 1.5) * float(rng.uniform(0.42, 0.74))
+                roll = float(rng.uniform(-0.92, 0.92))
+                fwd = d * math.cos(a_j) + u_a * math.sin(a_j) + np.array([0.0, 0.0, float(rng.uniform(-0.18, 0.28))], np.float32)
                 fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                 lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
                 lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
                 up0 = np.cross(lat0, fwd)
                 side = lat0 * math.cos(roll) + up0 * math.sin(roll)
                 up = np.cross(side, fwd)
-                s_len = float(rng.uniform(0.38, 0.52))
-                s_wid = s_len * float(rng.uniform(0.84, 1.04))
+                s_len = float(rng.uniform(0.38, 0.54))
+                s_wid = s_len * float(rng.uniform(0.86, 1.08))
                 _add_curved_sprig(
                     pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
-                    length=s_len, width=s_wid, arch=float(rng.uniform(0.06, 0.14)), camber=float(rng.uniform(0.06, 0.12)),
+                    length=s_len, width=s_wid, arch=float(rng.uniform(0.08, 0.16)), camber=float(rng.uniform(0.08, 0.14)),
                     quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
                 )
         for ui in range(2):
@@ -1118,23 +1119,23 @@ def build_botanical_bough_prototypes(
             tdir = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], np.float32)
             tlen = float(rng.uniform(0.28, 0.38))
             _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.0065, 0.0028, rng, np.array([0.56, 0.56, 0.50], np.float32))
-            for si in range(3):
-                tf = 0.24 + 0.70 * (si / 2.0)
+            for si in range(4):
+                tf = 0.20 + 0.76 * (si / 3.0)
                 s_root = d * (tlen * tf)
-                a_j = (si - 1) * float(rng.uniform(0.45, 0.78))
-                roll = float(rng.uniform(-0.78, 0.78))
-                fwd = d * math.cos(a_j) + u_a * math.sin(a_j) + np.array([0.0, 0.0, float(rng.uniform(-0.26, 0.14))], np.float32)
+                a_j = (si - 1.5) * float(rng.uniform(0.40, 0.72))
+                roll = float(rng.uniform(-0.85, 0.85))
+                fwd = d * math.cos(a_j) + u_a * math.sin(a_j) + np.array([0.0, 0.0, float(rng.uniform(-0.24, 0.18))], np.float32)
                 fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                 lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
                 lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
                 up0 = np.cross(lat0, fwd)
                 side = lat0 * math.cos(roll) + up0 * math.sin(roll)
                 up = np.cross(side, fwd)
-                s_len = float(rng.uniform(0.38, 0.50))
-                s_wid = s_len * float(rng.uniform(0.76, 0.94))
+                s_len = float(rng.uniform(0.38, 0.52))
+                s_wid = s_len * float(rng.uniform(0.78, 0.98))
                 _add_curved_sprig(
                     pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
-                    length=s_len, width=s_wid, arch=float(rng.uniform(0.10, 0.20)), camber=float(rng.uniform(0.05, 0.10)),
+                    length=s_len, width=s_wid, arch=float(rng.uniform(0.10, 0.20)), camber=float(rng.uniform(0.07, 0.13)),
                     quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
                 )
         P, N, U, I, C = _finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.16, sky_bias=0.12)
@@ -1165,35 +1166,57 @@ def build_understory_flora_prototypes(
 
     out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
-    # 1. Sierra Bracken Fern (Pteridium aquilinum): arching bipinnate 3D fronds with scalloped pinnae
+    # 1. Sierra Bracken / Sword Fern: slender curved rachis stems + 15 arched, gently V-folded graceful pinna pairs!
     fp, fc, fi = [], [], []
     vc = 0
-    for fi_k in range(9):
-        az = fi_k * (2.0 * math.pi / 9.0) + float(rng.uniform(-0.22, 0.22))
+    for fi_k in range(11):
+        az = fi_k * (2.0 * math.pi / 11.0) + float(rng.uniform(-0.24, 0.24))
         ca, sa = math.cos(az), math.sin(az)
-        flen = float(rng.uniform(0.42, 0.66))
-        arch_h = flen * float(rng.uniform(0.45, 0.62))
-        n_pin = 11
+        sx, sz = -sa, ca
+        flen = float(rng.uniform(0.46, 0.74))
+        arch_h = flen * float(rng.uniform(0.42, 0.58))
+        # Central slender green-brown rachis stem
+        n_st = 9
+        st_vc = vc
+        for si in range(n_st):
+            t = si / float(n_st - 1)
+            r_c = flen * t
+            y_c = arch_h * math.sin(t * math.pi * 0.80) - 0.03 * t * t
+            rw = 0.0055 * (1.0 - 0.65 * t)
+            c_st = np.array([0.055 + 0.03 * t, 0.115 + 0.05 * t, 0.020, 1.0], np.float32)
+            fp.append([ca * r_c - sx * rw, max(0.0, y_c), sa * r_c - sz * rw]); fc.append(c_st)
+            fp.append([ca * r_c + sx * rw, max(0.0, y_c), sa * r_c + sz * rw]); fc.append(c_st)
+            vc += 2
+        for si in range(n_st - 1):
+            a, b = st_vc + si * 2, st_vc + si * 2 + 1
+            fi.extend([a, b, a + 3, a, a + 3, a + 2])
+        # 15 graceful arching, subdivided pinna pairs
+        n_pin = 15
         for pi in range(n_pin):
-            tf = 0.22 + 0.76 * (pi / float(n_pin - 1))
+            tf = 0.16 + 0.82 * (pi / float(n_pin - 1))
             r_c = flen * tf
-            y_c = arch_h * math.sin(tf * math.pi * 0.78)
-            pin_l = flen * 0.26 * math.sin(tf * math.pi) ** 0.75
-            pin_w = max(0.012, pin_l * 0.26)
+            y_c = arch_h * math.sin(tf * math.pi * 0.80) - 0.03 * tf * tf
+            pin_l = flen * 0.24 * (math.sin(tf * math.pi) ** 0.72)
+            pin_w = max(0.009, pin_l * 0.22)
             for sgn in (-1.0, 1.0):
-                # Lateral pinna leaflet angling forward & drooping slightly
-                dx = ca * 0.35 - sa * sgn * 0.92
-                dz = sa * 0.35 + ca * sgn * 0.92
-                p0 = np.array([ca * r_c, y_c, sa * r_c], np.float32)
-                pm = p0 + np.array([dx * pin_l * 0.55, 0.015 - 0.02 * tf, dz * pin_l * 0.55], np.float32)
-                pt = p0 + np.array([dx * pin_l, -0.025 * tf, dz * pin_l], np.float32)
-                side = np.array([ca * pin_w, 0.0, sa * pin_w], np.float32)
-                c0 = np.array([0.045, 0.115, 0.022, 1.0], np.float32) * (0.78 + 0.35 * tf)
-                c1 = np.array([0.115, 0.215, 0.036, 1.0], np.float32) * (0.85 + 0.25 * tf)
-                fp.extend([p0, pm - side, pm + side, pt])
-                fc.extend([c0, c0 * 1.15, c0 * 1.15, c1])
-                fi.extend([vc, vc + 1, vc + 2, vc + 1, vc + 3, vc + 2])
-                vc += 4
+                dx = ca * 0.30 + sx * sgn * 0.94
+                dz = sa * 0.30 + sz * sgn * 0.94
+                p0 = np.array([ca * r_c, max(0.0, y_c), sa * r_c], np.float32)
+                p1 = p0 + np.array([dx * pin_l * 0.42, 0.018 * (1.0 - 0.4 * tf), dz * pin_l * 0.42], np.float32)
+                p2 = p0 + np.array([dx * pin_l * 0.78, 0.010 - 0.022 * tf, dz * pin_l * 0.78], np.float32)
+                pt = p0 + np.array([dx * pin_l, -0.018 - 0.028 * tf, dz * pin_l], np.float32)
+                side = np.array([ca * pin_w, 0.006, sa * pin_w], np.float32)
+                c0 = np.array([0.038, 0.098, 0.018, 1.0], np.float32) * (0.80 + 0.32 * tf)
+                cm = np.array([0.072, 0.165, 0.026, 1.0], np.float32) * (0.85 + 0.25 * tf)
+                c1 = np.array([0.115, 0.225, 0.038, 1.0], np.float32)
+                fp.extend([p0, p1 - side, p1 + side, p2 - side * 0.65, p2 + side * 0.65, pt])
+                fc.extend([c0, cm, cm, cm * 1.12, cm * 1.12, c1])
+                fi.extend([
+                    vc, vc + 1, vc + 2,
+                    vc + 1, vc + 3, vc + 2, vc + 2, vc + 3, vc + 4,
+                    vc + 3, vc + 5, vc + 4,
+                ])
+                vc += 6
     P_f = np.asarray(fp, np.float32)
     I_f = np.asarray(fi, np.uint32)
     out["bracken_fern"] = (P_f, _smooth_n(P_f, I_f), np.zeros((len(P_f), 2), np.float32), np.asarray(fc, np.float32), I_f)
@@ -1239,32 +1262,64 @@ def build_understory_flora_prototypes(
     I_g = np.asarray(gi, np.uint32)
     out["bunchgrass"] = (P_g, _smooth_n(P_g, I_g), np.zeros((len(P_g), 2), np.float32), np.asarray(gc, np.float32), I_g)
 
-    # 3. Saprotrophic Bracket / Forest Mushroom Cluster (tiered woody polypore conks for mycelium/nurse-log ecology!)
+    # 3. Saprotrophic Bracket / Woody Polypore Cluster (organic multi-ring concentric zoned ruffled conks!)
     mp, mc, mi = [], [], []
     vc = 0
-    for mk in range(5):
-        y_off = mk * 0.032 + float(rng.uniform(-0.008, 0.008))
-        az0 = float(rng.uniform(-0.7, 0.7))
-        rad = float(rng.uniform(0.055, 0.115)) * (1.0 - 0.10 * mk)
-        thick = rad * 0.24
-        n_arc = 10
-        c_top_in = np.array([0.24, 0.13, 0.055, 1.0], np.float32)
-        c_top_rim = np.array([0.74, 0.66, 0.50, 1.0], np.float32)
-        c_gill = np.array([0.52, 0.44, 0.30, 1.0], np.float32)
-        base_i = vc
-        mp.append([0.0, y_off + thick * 0.6, 0.0]); mc.append(c_top_in); vc += 1
-        mp.append([0.0, y_off - thick * 0.4, 0.0]); mc.append(c_gill); vc += 1
-        for ai in range(n_arc + 1):
-            af = ai / float(n_arc)
-            ang = az0 + (af - 0.5) * 2.55
-            wob = 1.0 + 0.08 * math.sin(af * math.pi * 5.0 + mk)
-            rr = rad * math.sin(af * math.pi) ** 0.45 * wob
-            mp.append([math.cos(ang) * rr, y_off + thick * 0.15 * math.sin(af * math.pi), math.sin(ang) * rr])
-            mc.append(c_top_rim)
-            vc += 1
+    for mk in range(7):
+        y_off = mk * 0.026 + float(rng.uniform(-0.014, 0.014))
+        z_lat = float(rng.uniform(-0.065, 0.065))
+        az0 = float(rng.uniform(-0.55, 0.55))
+        rad = float(rng.uniform(0.042, 0.105)) * (1.05 - 0.06 * mk)
+        thick = rad * 0.22
+        n_arc = 14
+        # Concentric Artist's Conk / Turkey-Tail bands: dark mahogany core -> cinnamon zone -> warm cream outer lip!
+        c_core = np.array([0.12, 0.055, 0.022, 1.0], np.float32)
+        c_mid = np.array([0.32, 0.16, 0.065, 1.0], np.float32)
+        c_rim = np.array([0.66, 0.56, 0.40, 1.0], np.float32)
+        c_pore = np.array([0.48, 0.40, 0.28, 1.0], np.float32)
+
+        # Build 3 concentric radial rings (top + bottom porous hymenium) with ruffled undulating margin!
+        c_top = vc; mp.append([0.0, y_off + thick * 0.65, z_lat]); mc.append(c_core); vc += 1
+        c_bot = vc; mp.append([0.0, y_off - thick * 0.35, z_lat]); mc.append(c_pore); vc += 1
+        ring_starts = []
+        ring_specs = [
+            (0.42, thick * 0.52, -thick * 0.25, c_core * 1.15, 0.04),
+            (0.76, thick * 0.30, -thick * 0.12, c_mid, 0.10),
+            (1.00, thick * 0.06, -thick * 0.04, c_rim, 0.18),
+        ]
+        for r_f, yt_o, yb_o, r_col, ruf in ring_specs:
+            r_start = vc
+            ring_starts.append(r_start)
+            for ai in range(n_arc + 1):
+                af = ai / float(n_arc)
+                ang = az0 + (af - 0.5) * 2.75
+                fan = math.sin(af * math.pi) ** 0.42
+                wob = 1.0 + 0.10 * math.sin(af * math.pi * 6.0 + mk * 1.7)
+                rr = rad * r_f * fan * wob
+                ruffle_y = ruf * thick * math.sin(af * math.pi * 7.0 + mk * 2.3)
+                xx = math.cos(ang) * rr
+                zz = z_lat + math.sin(ang) * rr
+                mp.append([xx, y_off + yt_o * fan + ruffle_y, zz]); mc.append(r_col); vc += 1
+                mp.append([xx, y_off + yb_o * fan + ruffle_y * 0.5, zz]); mc.append(c_pore); vc += 1
+        # Stitch inner disk + concentric rings + rounded rim lip
+        r0_s = ring_starts[0]
         for ai in range(n_arc):
-            r0, r1 = base_i + 2 + ai, base_i + 3 + ai
-            mi.extend([base_i, r0, r1, base_i + 1, r1, r0])
+            mi.extend([c_top, r0_s + ai * 2, r0_s + (ai + 1) * 2])
+            mi.extend([c_bot, r0_s + (ai + 1) * 2 + 1, r0_s + ai * 2 + 1])
+        for rk in range(len(ring_starts) - 1):
+            sa, sb = ring_starts[rk], ring_starts[rk + 1]
+            for ai in range(n_arc):
+                t00, t01 = sa + ai * 2, sa + (ai + 1) * 2
+                t10, t11 = sb + ai * 2, sb + (ai + 1) * 2
+                mi.extend([t00, t10, t01, t01, t10, t11])
+                b00, b01 = t00 + 1, t01 + 1
+                b10, b11 = t10 + 1, t11 + 1
+                mi.extend([b00, b01, b10, b01, b11, b10])
+        rl = ring_starts[-1]
+        for ai in range(n_arc):
+            t0, b0 = rl + ai * 2, rl + ai * 2 + 1
+            t1, b1 = rl + (ai + 1) * 2, rl + (ai + 1) * 2 + 1
+            mi.extend([t0, b0, t1, t1, b0, b1])
     P_m = np.asarray(mp, np.float32)
     I_m = np.asarray(mi, np.uint32)
     out["shelf_fungi"] = (P_m, _smooth_n(P_m, I_m), np.zeros((len(P_m), 2), np.float32), np.asarray(mc, np.float32), I_m)

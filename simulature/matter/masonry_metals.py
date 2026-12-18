@@ -171,110 +171,152 @@ def gen_peeling_painted_wood(out_dir: Path, res: int = 1024, seed: int = 1203):
         w_lin = w_srgb.clamp(0.0, 1.0) ** 2.2
         w_h = torch.from_numpy(np.asarray(Image.open(wdir / "height16.png"), np.float32) / 65535.0).to(DEVICE) * 3.5
 
-    # Horizontal weathered clapboard lap seams (6 siding boards)
+    # Crisp horizontal overlapping weathered clapboard bevel siding (6 distinct planks!)
     n_boards = 6
     by = (y_g * n_boards).remainder(1.0)
-    lap_drop = torch.exp(-by * 24.0)
-    h_board = w_h + by * 5.2 - lap_drop * 4.5
+    b_idx = (y_g * n_boards).floor().long().clamp(0, n_boards - 1)
+    # Per-plank slight tonal & butt-joint variation
+    b_shift = torch.rand((n_boards,), generator=gen, device=DEVICE)
+    butt_x = (x_g + b_shift[b_idx]).remainder(1.0)
+    butt_gap = torch.exp(-torch.minimum(butt_x, 1.0 - butt_x) * 140.0)
+    # Sharp lower shadow lip where each upper clapboard overlaps the board below
+    lap_drop = torch.exp(-by * 34.0)
+    board_wedge = by * 10.5 - lap_drop * 9.5 - butt_gap * 3.8
+    h_board = w_h + board_wedge
 
-    # Sun-weathered California coastal seafoam-teal alkyd paint topcoat over silvered wood
-    c_paint = torch.tensor([0.34, 0.50, 0.48], device=DEVICE) ** 2.2
-    paint_var = 0.90 + 0.20 * _smoothstep(-1.2, 1.2, _multiscale(res, [(5, 5, 0.6), (18, 18, 0.4)], gen))
+    # Classic weathered coastal seafoam-teal alkyd paint topcoat over white primer & silvered pine grain
+    c_paint = torch.tensor([0.28, 0.47, 0.45], device=DEVICE) ** 2.2
+    c_primer = torch.tensor([0.74, 0.72, 0.66], device=DEVICE) ** 2.2
+    paint_var = 0.88 + 0.22 * _smoothstep(-1.2, 1.2, _multiscale(res, [(6, 18, 0.6), (18, 48, 0.4)], gen))
     topcoat_lin = (c_paint.view(1, 1, 3) * paint_var[..., None]).clamp(0.0, 1.0)
-    topcoat_rgh = torch.full((res, res), 0.52, device=DEVICE)
+    topcoat_rgh = torch.full((res, res), 0.44, device=DEVICE)
 
-    # 2. Run Simulature's GPU progressive paint-peel delamination solver coupled to wood grain & clapboard edge!
-    wear = simulate_progressive_wear(
-        topcoat_lin, topcoat_rgh, h_board, mode="paint_peel", wear_intensity=0.72, years=22.0, tile_mm=tile_mm, seed=seed + 19
-    )
-    peeled = wear["wear_mask"]
-    # Where paint peeled completely off, reveal the real silver-weathered Simulature wood grain beneath!
+    # 2. Grain-aligned horizontal paint blistering & crisp raised curling paint-chip boundaries!
+    grain_drive = _multiscale(res, [(5, 16, 0.48), (14, 42, 0.34), (42, 110, 0.18)], gen)
+    # Moisture concentrates along the lower lap edge of each clapboard -> peels fastest near board bottoms!
+    edge_moisture = 0.42 * torch.exp(-by * 4.5) + 0.20 * torch.exp(-(1.0 - by) * 9.0)
+    peel_score = grain_drive + edge_moisture + 0.18 * (w_h - w_h.mean()) / w_h.std().clamp_min(1e-3)
+    peeled = torch.sigmoid((peel_score - 0.58) * 26.0)
+    # Narrow exposed white primer ring + crisp upturned curled paint chip lip (+2.2 mm!) right around tear edges
+    peel_blur = _periodic_blur(peeled, max(1.4, res / 260.0), max(1.4, res / 260.0))
+    curl_lip = ((peel_blur - peeled).clamp_min(0.0) * 5.2).clamp(0.0, 1.0) * (1.0 - peeled)
+    primer_ring = ((peeled - peel_blur).clamp_min(0.0) * 4.5).clamp(0.0, 1.0)
+    # Paint film step thickness + lifted curl edges casting sharp micro-AO shadows onto bare wood!
+    paint_coat_h = (1.0 - peeled) * 1.45 + curl_lip * 2.35
+    h_mm = h_board + paint_coat_h
+
     w_luma = (0.2126 * w_lin[..., 0] + 0.7152 * w_lin[..., 1] + 0.0722 * w_lin[..., 2])[..., None]
-    silver_wood = torch.lerp(w_lin, w_luma * torch.tensor([1.15, 1.12, 1.05], device=DEVICE) + 0.05, 0.58)
-    albedo = torch.lerp(wear["albedo_lin"], silver_wood, (peeled * 0.84)[..., None])
-    h_mm = wear["height_mm"]
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.22, max_radius_mm=20.0)
-    ao = (ao * (1.0 - 0.52 * lap_drop)).clamp(0.10, 1.0)
-    albedo = (albedo * (0.50 + 0.50 * ao[..., None])).clamp(0.0, 1.0)
-    rough = torch.lerp(wear["roughness"], torch.full_like(peeled, 0.88), peeled * 0.65).clamp(0.28, 0.96)
+    silver_wood = torch.lerp(w_lin, w_luma * torch.tensor([1.12, 1.08, 1.02], device=DEVICE) + 0.045, 0.52)
+    albedo = torch.lerp(topcoat_lin, silver_wood, peeled[..., None])
+    albedo = torch.lerp(albedo, c_primer.view(1, 1, 3), (primer_ring * 0.75)[..., None])
+    # Subtle chalky bleached highlight right along curled peeling chip rims
+    albedo = torch.lerp(albedo, c_primer.view(1, 1, 3), (curl_lip * 0.35)[..., None])
+
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.20, hbao_strength=1.32, max_radius_mm=22.0)
+    ao = (ao * (1.0 - 0.62 * lap_drop) * (1.0 - 0.45 * butt_gap)).clamp(0.08, 1.0)
+    albedo = (albedo * (0.46 + 0.54 * ao[..., None])).clamp(0.0, 1.0)
+    rough = torch.lerp(topcoat_rgh, torch.full_like(peeled, 0.88), peeled * 0.85).clamp(0.28, 0.96)
     _save_triplet(out_dir, "peeling_painted_wood_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  peeling_painted_wood  {time.perf_counter()-t0:.2f}s (Simulature wood + primer + curled peeling paint)")
+    print(f"  peeling_painted_wood  {time.perf_counter()-t0:.2f}s (clapboard planks + sharp curled peeling paint + primer)")
 
 
 def gen_copper_verdigris(out_dir: Path, res: int = 1024, seed: int = 1204):
-    """Electrochemical architectural copper oxidation: rolled Cu -> cuprite Cu2O -> gravity-streaked green verdigris."""
+    """Electrochemical architectural copper oxidation: standing seams -> Cu2O cuprite -> smooth gravity-advected verdigris."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    tile_mm = 600.0
+    tile_mm = 700.0
+    y_g, x_g = _axes(res)
 
-    # Rolled sheet copper subtle oil-canning waves + micro brush grain
+    # Architectural rolled copper sheet with subtle horizontal solder seam + oil-canning waves + micro brush grain
     wave = _multiscale(res, [(3, 3, 0.6), (8, 8, 0.4)], gen)
     brush = _multiscale(res, [(18, 220, 0.55), (42, 460, 0.45)], gen)
-    # Gravity rainwater wash driving Cu2O -> Cu4SO4(OH)6 brochantite green verdigris streaks!
-    streak = _multiscale(res, [(16, 4, 0.45), (42, 9, 0.35), (110, 22, 0.20)], gen)
-    patina_micro = _multiscale(res, [(64, 64, 0.45), (190, 190, 0.55)], gen)
-    oxide_drive = _smoothstep(-0.25, 1.35, 0.55 * streak + 0.30 * wave + 0.25 * patina_micro)
-    verdigris = _smoothstep(0.42, 0.88, oxide_drive + 0.22 * patina_micro)
-    cuprite = (_smoothstep(0.12, 0.62, oxide_drive) * (1.0 - verdigris)).clamp(0.0, 1.0)
-    bare_cu = (1.0 - _smoothstep(0.08, 0.48, oxide_drive)).clamp(0.0, 1.0)
+    seam_y = (y_g * 2.0 + 0.12).remainder(1.0)
+    seam_ridge = torch.exp(-torch.minimum(seam_y, 1.0 - seam_y) * 90.0)
 
-    h_mm = 1.6 * wave + 0.14 * brush + 0.95 * verdigris * (0.65 + 0.45 * patina_micro)
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.12, max_radius_mm=14.0)
+    # Smooth gravity-advected rainwater runoff pooling beneath horizontal seams & sheet ripples (zero noisy pixel clusters!)
+    seed_src = (
+        _smoothstep(0.25, 1.35, _multiscale(res, [(10, 4, 0.55), (26, 8, 0.45)], gen))
+        * (0.35 + 0.65 * torch.exp(-seam_y * 6.5))
+    )
+    # Asymmetric downward gravity smear along +Y (exponential runoff tail!)
+    k_len = max(21, res // 16)
+    dy_k = torch.arange(k_len, device=DEVICE, dtype=torch.float32)
+    kern_down = torch.exp(-dy_k / max(6.0, k_len * 0.32))
+    kern_down = kern_down / kern_down.sum()
+    src_pad = F.pad(seed_src[None, None], (0, 0, k_len - 1, 0), mode="circular")
+    runoff = F.conv2d(src_pad, kern_down.flip(0).view(1, 1, k_len, 1))[0, 0]
+    runoff = _periodic_blur(runoff, max(1.0, res / 340.0), max(2.2, res / 180.0))
 
-    c_copper = torch.tensor([0.92, 0.56, 0.38], device=DEVICE) ** 2.2
-    c_cuprite = torch.tensor([0.28, 0.14, 0.085], device=DEVICE) ** 2.2
-    c_verd_dk = torch.tensor([0.18, 0.44, 0.36], device=DEVICE) ** 2.2
-    c_verd_lt = torch.tensor([0.40, 0.68, 0.56], device=DEVICE) ** 2.2
+    patina_micro = _multiscale(res, [(48, 48, 0.50), (140, 140, 0.50)], gen)
+    oxide_drive = _smoothstep(0.08, 0.72, runoff * 1.35 + 0.14 * wave + 0.10 * patina_micro)
+    verdigris = _smoothstep(0.36, 0.78, oxide_drive + 0.10 * patina_micro)
+    cuprite = (_smoothstep(0.10, 0.58, oxide_drive) * (1.0 - verdigris)).clamp(0.0, 1.0)
+    bare_cu = (1.0 - _smoothstep(0.06, 0.44, oxide_drive)).clamp(0.0, 1.0)
 
-    verd_col = torch.lerp(c_verd_dk, c_verd_lt, _smoothstep(-1.0, 1.2, patina_micro + 0.4 * streak)[..., None])
+    h_mm = 1.5 * wave + 2.4 * seam_ridge + 0.14 * brush + 0.85 * verdigris * (0.72 + 0.28 * patina_micro)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.14, max_radius_mm=16.0)
+
+    c_copper = torch.tensor([0.93, 0.56, 0.37], device=DEVICE) ** 2.2
+    c_cuprite = torch.tensor([0.27, 0.135, 0.082], device=DEVICE) ** 2.2
+    c_verd_dk = torch.tensor([0.16, 0.44, 0.36], device=DEVICE) ** 2.2
+    c_verd_lt = torch.tensor([0.38, 0.69, 0.57], device=DEVICE) ** 2.2
+
+    verd_col = torch.lerp(c_verd_dk, c_verd_lt, _smoothstep(-0.9, 1.1, patina_micro + 0.6 * runoff)[..., None])
     alb = torch.lerp(c_cuprite.view(1, 1, 3), c_copper.view(1, 1, 3) * (0.94 + 0.12 * brush[..., None]), bare_cu[..., None])
     alb = torch.lerp(alb, verd_col, verdigris[..., None])
     albedo = (alb * (0.58 + 0.42 * ao[..., None])).clamp(0.0, 1.0)
 
     metallic = (0.96 * bare_cu + 0.32 * cuprite * (1.0 - verdigris)).clamp(0.0, 0.97)
-    rough = (0.24 * bare_cu + 0.54 * cuprite + 0.88 * verdigris + 0.04 * patina_micro).clamp(0.18, 0.95)
+    rough = (0.20 * bare_cu + 0.52 * cuprite + 0.88 * verdigris + 0.03 * patina_micro).clamp(0.14, 0.95)
     _save_triplet(out_dir, "copper_verdigris_2k", albedo, normal, ao, rough, metallic)
-    print(f"  copper_verdigris_2k   {time.perf_counter()-t0:.2f}s (Cu -> Cu2O cuprite -> gravity verdigris patina)")
+    print(f"  copper_verdigris_2k   {time.perf_counter()-t0:.2f}s (seamed Cu -> Cu2O -> gravity-advected verdigris runoff)")
 
 
 def gen_galvanized_steel(out_dir: Path, res: int = 1024, seed: int = 1205):
-    """Hot-dip galvanized steel: crystallographic Voronoi zinc spangle + dendritic grain glint + subtle white-rust."""
+    """Hot-dip galvanized steel: razor-sharp crystallographic Voronoi zinc spangle + oriented basal facets & dendrites."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    tile_mm = 420.0
+    tile_mm = 380.0
     y_g, x_g = _axes(res)
 
-    # Sharp polygonal zinc solidification crystal grains (spangle!)
-    gap, sp_tone, sp_ori = _periodic_voronoi_crystals(res, cells=28, jitter=0.86, gen=gen, device=DEVICE)
-    # Within each crystal grain, fine parallel dendritic crystallization needles oriented at sp_ori*pi!
+    # Sharp polygonal zinc solidification crystals (primary coarse + secondary twin-nucleation spangles!)
+    gap1, sp_tone1, sp_ori1 = _periodic_voronoi_crystals(res, cells=20, jitter=0.88, gen=gen, device=DEVICE)
+    gap2, sp_tone2, sp_ori2 = _periodic_voronoi_crystals(res, cells=38, jitter=0.86, gen=gen, device=DEVICE)
+    use_sub = (sp_tone1 < 0.36) & (gap1 > 0.03)
+    gap = torch.where(use_sub, torch.minimum(gap1, gap2), gap1)
+    sp_tone = torch.where(use_sub, sp_tone2, sp_tone1)
+    sp_ori = torch.where(use_sub, sp_ori2, sp_ori1)
+
+    # Fine parallel dendritic crystallization needles oriented uniquely inside every crystal grain!
     ang = sp_ori * math.pi
-    dend_u = (x_g * torch.cos(ang) + y_g * torch.sin(ang)) * 180.0
+    dend_u = (x_g * torch.cos(ang) + y_g * torch.sin(ang)) * 220.0
     dendrite = torch.sin(dend_u) * 0.5 + 0.5
     micro = _multiscale(res, [(90, 90, 0.5), (260, 260, 0.5)], gen)
-    # Subtle powdery white zinc-carbonate oxidation bloom
-    white_rust = _smoothstep(1.15, 2.05, _multiscale(res, [(12, 12, 0.55), (36, 36, 0.45)], gen))
+    # Subtle localized powdery white zinc-carbonate oxidation bloom (kept sparse so metal facets dominate!)
+    white_rust = _smoothstep(1.45, 2.25, _multiscale(res, [(12, 12, 0.55), (36, 36, 0.45)], gen)) * 0.65
 
-    # Each zinc crystal has a subtly tilted basal crystallographic plane -> authentic spangle specular flash!
-    h_mm = 0.22 * (sp_ori - 0.5) + 0.09 * dendrite * (0.4 + 0.6 * sp_tone) - 0.14 * (1.0 - _smoothstep(0.0, 0.05, gap)) + 0.25 * white_rust
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.22, hbao_strength=1.02, max_radius_mm=8.0)
-    # Apply +/-3.8 deg per-spangle crystallographic basal-plane normal tilt so individual zinc grains flash under raking light!
+    # Razor-sharp grain boundary grooves (no blur across crystal edges -> true metallic spangle!)
+    grain_seam = 1.0 - _smoothstep(0.0, 0.025, gap)
+    h_mm = 0.16 * (sp_ori - 0.5) + 0.11 * dendrite * (0.45 + 0.55 * sp_tone) - 0.22 * grain_seam + 0.18 * white_rust
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.0, hbao_strength=1.04, max_radius_mm=6.0)
+    # Discrete +/-7.5 deg per-crystal crystallographic basal-plane tilt -> crisp abrupt facet reflections!
     n_v = normal * 2.0 - 1.0
-    tilt_x = torch.cos(sp_ori * 2.0 * math.pi) * (0.068 * (1.0 - white_rust))
-    tilt_y = torch.sin(sp_ori * 2.0 * math.pi) * (0.068 * (1.0 - white_rust))
+    tilt_x = torch.cos(sp_ori * 2.0 * math.pi) * (0.132 * (1.0 - white_rust))
+    tilt_y = torch.sin(sp_ori * 2.0 * math.pi) * (0.132 * (1.0 - white_rust))
     n_t = torch.stack([n_v[..., 0] + tilt_x, n_v[..., 1] + tilt_y, n_v[..., 2]], dim=-1)
     n_t = n_t / torch.linalg.norm(n_t, dim=-1, keepdim=True).clamp_min(1e-6)
     normal = (0.5 + 0.5 * n_t).clamp(0.0, 1.0)
 
-    c_zn_dk = torch.tensor([0.46, 0.49, 0.53], device=DEVICE) ** 2.2
-    c_zn_lt = torch.tensor([0.78, 0.81, 0.84], device=DEVICE) ** 2.2
-    c_wrust = torch.tensor([0.76, 0.77, 0.75], device=DEVICE) ** 2.2
-    zn_col = torch.lerp(c_zn_dk, c_zn_lt, (0.65 * sp_tone + 0.25 * sp_ori + 0.10 * dendrite).clamp(0, 1)[..., None])
-    albedo = torch.lerp(zn_col, c_wrust, (white_rust * 0.68)[..., None]) * (0.85 + 0.15 * ao[..., None])
+    c_zn_dk = torch.tensor([0.42, 0.45, 0.49], device=DEVICE) ** 2.2
+    c_zn_lt = torch.tensor([0.84, 0.86, 0.89], device=DEVICE) ** 2.2
+    c_wrust = torch.tensor([0.78, 0.79, 0.77], device=DEVICE) ** 2.2
+    zn_col = torch.lerp(c_zn_dk, c_zn_lt, (0.68 * sp_tone + 0.20 * sp_ori + 0.12 * dendrite).clamp(0, 1)[..., None])
+    albedo = torch.lerp(zn_col, c_wrust, (white_rust * 0.65)[..., None]) * (0.86 + 0.14 * ao[..., None])
 
-    metallic = (0.94 - 0.72 * white_rust).clamp(0.15, 0.96)
-    rough = (0.20 + 0.28 * (1.0 - sp_tone) + 0.06 * dendrite + 0.56 * white_rust + 0.03 * micro).clamp(0.16, 0.92)
+    metallic = (0.96 - 0.68 * white_rust).clamp(0.20, 0.97)
+    rough = (0.12 + 0.34 * (1.0 - sp_tone) + 0.08 * dendrite + 0.58 * white_rust + 0.02 * micro).clamp(0.11, 0.90)
     _save_triplet(out_dir, "galvanized_steel_2k", albedo.clamp(0.0, 1.0), normal, ao, rough, metallic)
-    print(f"  galvanized_steel_2k   {time.perf_counter()-t0:.2f}s (Voronoi crystallographic zinc spangle + dendrites)")
+    print(f"  galvanized_steel_2k   {time.perf_counter()-t0:.2f}s (sharp Voronoi zinc spangles + basal tilts + dendrites)")
 
 
 def gen_woven_canvas(out_dir: Path, res: int = 1024, seed: int = 1206):

@@ -197,6 +197,7 @@ def build_species_tree(
     seed: int = 101,
     crown_density: float = 1.0,
     origin_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    wind_vector_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
 ) -> SpeciesTreeMesh:
     """Build a self-organizing 3D Sierra tree via Palubicki-Runions Space Colonization + Borchert-Honda Pipe Model."""
     if species not in SUPPORTED_TREE_SPECIES:
@@ -242,30 +243,33 @@ def build_species_tree(
         crown_start = 0.30
         trunk_top_frac = 0.44  # decurrent deciduous trunk splits into wide gnarled scaffold limbs!
         n_protos = 3
-        crown_rad = H * 0.45
-        n_attr = int(round(230 * dens))
-        step_len = H * 0.052
+        crown_rad = H * 0.46
+        n_attr = int(round(285 * dens))
+        step_len = H * 0.050
         d_inf = H * 0.34
-        d_kill = H * 0.095
+        d_kill = H * 0.088
         photo_up = 0.24
         droop_w = 0.02
         flute_amp = 0.13
-        bough_scale_base = 1.04 * (H / 7.5) ** 0.52
+        bough_scale_base = 1.12 * (H / 7.5) ** 0.52
         trunk_crook = 0.36
     else:  # white_alder
         crown_start = 0.28
         trunk_top_frac = 0.54
         n_protos = 3
-        crown_rad = H * 0.36
-        n_attr = int(round(210 * dens))
-        step_len = H * 0.050
+        crown_rad = H * 0.38
+        n_attr = int(round(255 * dens))
+        step_len = H * 0.048
         d_inf = H * 0.30
-        d_kill = H * 0.092
+        d_kill = H * 0.086
         photo_up = 0.28
         droop_w = 0.0
         flute_amp = 0.08
-        bough_scale_base = 0.92 * (H / 7.5) ** 0.52
+        bough_scale_base = 1.02 * (H / 7.5) ** 0.52
         trunk_crook = 0.28
+
+    wind_v = np.asarray(wind_vector_yup, dtype=np.float32)
+    wind_mag = float(np.linalg.norm(wind_v))
 
     # 1. Initialize Order-0 Apical Trunk Nodes (excurrent tall leader for conifers, decurrent bole for oak/alder)
     nodes_pos: list[np.ndarray] = []
@@ -281,17 +285,23 @@ def build_species_tree(
         y = f * H * trunk_top_frac
         sway = math.sin(f * math.pi * 1.45) * trunk_crook * 0.45
         p = origin + np.array([
-            lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2),
-            y,
-            lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2),
+            lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2) + wind_v[0] * H * 0.22 * (f ** 1.55),
+            y * (1.0 - 0.14 * min(1.0, wind_mag) * f),
+            lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2) + wind_v[2] * H * 0.22 * (f ** 1.55),
         ], dtype=np.float32)
         nodes_pos.append(p)
         nodes_par.append(i - 1)
         nodes_dir.append(np.array([0.0, 1.0, 0.0], dtype=np.float32) if i == 0 else _norm(p - nodes_pos[i - 1]))
         nodes_ord.append(0)
 
-    # 2. Runions-Palubicki 3D Space Colonization (light-competition branching skeleton!)
+    # 2. Runions-Palubicki 3D Space Colonization (light-competition branching skeleton + optional coastal wind-flagging!)
     attr = _sample_crown_attractors(species, H, crown_start, crown_rad, n_attr, origin, rng)
+    if wind_mag > 1e-3:
+        # Authentic Monterey coastal krummholz wind-shearing: crown attractors drift strongly leeward with height!
+        hf = np.clip((attr[:, 1] - oy) / max(H, 1.0), 0.0, 1.2)
+        attr[:, 0] += wind_v[0] * H * 0.42 * (hf ** 1.35)
+        attr[:, 2] += wind_v[2] * H * 0.42 * (hf ** 1.35)
+        attr[:, 1] -= 0.12 * min(1.0, wind_mag) * H * hf
     alive_attr = np.ones(len(attr), dtype=bool)
 
     # For conifers, only trunk nodes above crown_start can bud lateral limbs!
@@ -358,7 +368,7 @@ def build_species_tree(
             step_dir = _norm(
                 g_dir * 0.68
                 + p_dir * (0.28 if nodes_ord[g_node] > 0 else 0.08)
-                + np.array([0.0, photo_up + droop, 0.0], dtype=np.float32)
+                + np.array([wind_v[0] * 0.34, photo_up + droop, wind_v[2] * 0.34], dtype=np.float32)
                 + gnarl
             )
             new_p = nodes_pos[g_node] + step_dir * step_len

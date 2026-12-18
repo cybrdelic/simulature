@@ -197,31 +197,33 @@ def gen_river_cobbles(out_dir: Path, res: int = 1024, seed: int = 1103):
     h_mm = h_cob + 0.22 * micro * (cid > 0).float()
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.35, hbao_strength=1.30, max_radius_mm=34.0)
 
-    # Multi-lithology Sierra river cobbles (granite, slate, river quartz, ironstone, basalt)
+    # Multi-lithology Sierra river cobbles (granite, slate, pale quartzite, red jasper, greenstone)
     lith = ta[cid]
-    tone = 0.72 + 0.50 * tb[cid]
+    tone = 0.78 + 0.44 * tb[cid]
     pal = torch.tensor([
-        [0.34, 0.33, 0.31],  # river granite
-        [0.14, 0.15, 0.16],  # dark slate/basalt
-        [0.44, 0.39, 0.31],  # warm quartzite
-        [0.26, 0.19, 0.14],  # iron-stained cobble
-        [0.22, 0.24, 0.22],  # greenstone
+        [0.54, 0.52, 0.48],  # Sierra river granite
+        [0.24, 0.26, 0.29],  # dark slate/basalt
+        [0.64, 0.58, 0.46],  # warm banded quartzite
+        [0.45, 0.28, 0.19],  # red jasper / ironstone cobble
+        [0.33, 0.39, 0.32],  # river greenstone
     ], device=DEVICE) ** 2.2
     idx_p = (lith * 4.999).long().clamp(0, 4)
-    cob_rgb = pal[idx_p] * tone[..., None] * (1.0 + 0.12 * micro[..., None]).clamp(0.7, 1.3)
-    bed_rgb = torch.tensor([0.11, 0.095, 0.075], device=DEVICE) ** 2.2 * (0.85 + 0.30 * micro.clamp(-0.6, 0.8)[..., None])
+    # Subtle quartz mineral speckling inside each cobble
+    speck = 0.88 + 0.24 * _smoothstep(-1.0, 1.2, micro)
+    cob_rgb = pal[idx_p] * tone[..., None] * speck[..., None]
+    bed_rgb = torch.tensor([0.16, 0.14, 0.11], device=DEVICE) ** 2.2 * (0.85 + 0.30 * micro.clamp(-0.6, 0.8)[..., None])
     alb = torch.where((cid > 0)[..., None], cob_rgb, bed_rgb)
 
-    # Capillary wet waterline: lower bedload + cobble bases are dark & glossy wet; dry cobble crowns are satin matte!
-    h_wet_line = torch.quantile(h_mm.reshape(-1)[::16], 0.48)
+    # Capillary wet waterline: lower bedload + cobble bases are darker & glossy wet; dry crowns show mineral variety!
+    h_wet_line = torch.quantile(h_mm.reshape(-1)[::16], 0.52)
     wet_m = 1.0 - _smoothstep(h_wet_line - 3.5, h_wet_line + 6.5, h_mm)
     # Subtle olive riparian algae biofilm on submerged/wet cobble flanks
-    algae = wet_m * _smoothstep(0.15, 1.25, _multiscale(res, [(24, 24, 0.6), (68, 68, 0.4)], gen)) * (cid > 0).float()
-    alb = torch.lerp(alb, torch.tensor([0.07, 0.11, 0.035], device=DEVICE) ** 2.2, (algae * 0.42)[..., None])
-    alb = alb * (1.0 - 0.36 * wet_m[..., None]) * (0.38 + 0.62 * ao[..., None])
+    algae = wet_m * _smoothstep(0.25, 1.35, _multiscale(res, [(24, 24, 0.6), (68, 68, 0.4)], gen)) * (cid > 0).float()
+    alb = torch.lerp(alb, torch.tensor([0.10, 0.16, 0.055], device=DEVICE) ** 2.2, (algae * 0.38)[..., None])
+    alb = alb * (1.0 - 0.30 * wet_m[..., None]) * (0.44 + 0.56 * ao[..., None])
 
-    rough = torch.lerp(0.58 + 0.22 * tc[cid], torch.full_like(h_mm, 0.14), wet_m * 0.88)
-    rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.24)).clamp(0.12, 0.94)
+    rough = torch.lerp(0.52 + 0.22 * tc[cid], torch.full_like(h_mm, 0.10), wet_m * 0.90)
+    rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.20)).clamp(0.08, 0.94)
     _save_triplet(out_dir, "river_cobbles_2k", alb.clamp(0.0, 1.0), normal, ao, rough, torch.zeros_like(rough))
     print(f"  river_cobbles_2k      {time.perf_counter()-t0:.2f}s (3D DEM fluvial-tumbled cobbles + capillary wet sheen)")
 
@@ -338,26 +340,36 @@ def gen_alpine_snow_crust(out_dir: Path, res: int = 1024, seed: int = 1106):
     tile_mm = 1200.0
     y_g, x_g = _axes(res)
 
-    # Asymmetric wind-carved sastrugi drifts (steep windward brow, gentle leeward tail)
-    w_warp = 0.06 * _multiscale(res, [(3, 3, 0.6), (9, 9, 0.4)], gen)
+    # Asymmetric wind-carved sastrugi drifts (steep windward brow, gentle leeward tail) + crystalline ice facets
+    w_warp = 0.065 * _multiscale(res, [(3, 3, 0.6), (9, 9, 0.4)], gen)
     phase = ((y_g * 5.0 + 0.35 * x_g + w_warp * 5.0)).remainder(1.0)
-    sastrugi = torch.sin(phase * math.pi) ** 1.6 - 0.35 * torch.sin(phase * 2.0 * math.pi)
-    suncup = -_smoothstep(0.35, 1.65, _multiscale(res, [(16, 16, 0.55), (38, 38, 0.45)], gen))
-    sugar = _multiscale(res, [(160, 160, 0.5), (380, 380, 0.5)], gen)
-    h_mm = 11.5 * sastrugi + 3.2 * suncup + 0.45 * sugar
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.35, hbao_strength=1.05, max_radius_mm=34.0)
+    sastrugi = torch.sin(phase * math.pi) ** 1.75 - 0.42 * torch.sin(phase * 2.0 * math.pi)
+    suncup = -_smoothstep(0.32, 1.55, _multiscale(res, [(16, 16, 0.55), (38, 38, 0.45)], gen))
+    sugar = _multiscale(res, [(140, 140, 0.45), (340, 340, 0.55)], gen)
+    h_mm = 13.5 * sastrugi + 3.8 * suncup + 0.65 * sugar
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.22, hbao_strength=1.12, max_radius_mm=34.0)
 
-    # Physically bounded snow albedo (max <= 0.84 linear!) with Beer-Lambert optical glacier-blue trough scattering!
-    c_crest = torch.tensor([0.83, 0.845, 0.86], device=DEVICE)
-    c_trough = torch.tensor([0.52, 0.68, 0.84], device=DEVICE)
-    crest_w = _smoothstep(-0.42, 0.82, sastrugi + 0.28 * suncup)
+    # Individual ice-crystal micro-facet normal tilts + diamond-dust specular sparkle!
+    sparkle = (torch.rand((res, res), generator=gen, device=DEVICE) > 0.935).float()
+    sp_ang = torch.rand((res, res), generator=gen, device=DEVICE) * (2.0 * math.pi)
+    n_v = normal * 2.0 - 1.0
+    n_v = torch.stack([
+        n_v[..., 0] + sparkle * 0.24 * torch.cos(sp_ang),
+        n_v[..., 1] + sparkle * 0.24 * torch.sin(sp_ang),
+        n_v[..., 2],
+    ], dim=-1)
+    n_v = n_v / torch.linalg.norm(n_v, dim=-1, keepdim=True).clamp_min(1e-6)
+    normal = (0.5 + 0.5 * n_v).clamp(0.0, 1.0)
+
+    # Physically bounded snow albedo (max <= 0.84 linear!) with strong Beer-Lambert glacier-blue subsurface trough scatter!
+    c_crest = torch.tensor([0.83, 0.845, 0.865], device=DEVICE)
+    c_trough = torch.tensor([0.38, 0.58, 0.84], device=DEVICE)
+    crest_w = _smoothstep(-0.35, 0.78, sastrugi + 0.32 * suncup)
     alb = torch.lerp(c_trough, c_crest, crest_w[..., None])
-    alb = (alb * (0.82 + 0.18 * ao[..., None])).clamp(0.0, 0.86)
+    alb = (alb * (0.78 + 0.22 * ao[..., None])).clamp(0.0, 0.85)
 
-    # Individual ice-crystal micro-facet sparkles (sharp mirror glints at raking sun angles!)
-    sparkle = (torch.rand((res, res), generator=gen, device=DEVICE) > 0.955).float()
-    crust_glaze = _smoothstep(0.20, 0.92, sastrugi)
-    rough = (0.74 - 0.24 * crust_glaze - 0.68 * sparkle + 0.06 * sugar).clamp(0.06, 0.90)
+    crust_glaze = _smoothstep(0.15, 0.88, sastrugi)
+    rough = (0.68 - 0.28 * crust_glaze - 0.62 * sparkle + 0.06 * sugar).clamp(0.04, 0.88)
     _save_triplet(out_dir, "alpine_snow_crust_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  alpine_snow_crust_2k  {time.perf_counter()-t0:.2f}s (sastrugi wind drifts + ice-crystal micro-glint)")
 

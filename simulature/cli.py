@@ -16,6 +16,8 @@ from simulature.matter.architectural import generate_surface_suite
 from simulature.matter.geology_soils import generate_geology_soil_suite
 from simulature.matter.masonry_metals import generate_masonry_metal_suite
 from simulature.matter.export_interop import export_pbr_interop
+from simulature.terrain import generate_biome_terrain, synthesize_terrain_splat_pbr
+from simulature.flora import build_species_tree, SUPPORTED_TREE_SPECIES
 from simulature.climate.weather_fields import ClimateConfig, solve_climate_fields, apply_climate_weathering_to_pack
 from simulature.inverse.photo_to_physics import fit_photo_to_physics
 from simulature.validate.verify import audit
@@ -150,10 +152,22 @@ def main(argv: list[str] | None = None) -> None:
     pw.add_argument("--years", type=float, default=40.0)
     pw.add_argument("--strength", type=float, default=1.0)
 
-    ps = sub.add_parser("surfaces", help="Generate first-principles CUDA surface suites (architectural, geology, masonry, or all)")
+    ps = sub.add_parser("surfaces", help="Generate first-principles CUDA surface suites (arch, geology, masonry, or all)")
     ps.add_argument("--out", type=Path, required=True)
     ps.add_argument("--suite", choices=["arch", "geology", "masonry", "all"], default="arch")
     ps.add_argument("--res", type=int, default=2048)
+
+    pb = sub.add_parser("biome", help="Synthesize geomorphology heightfield + splat PBR for a biome")
+    pb.add_argument("--name", choices=["yosemite_valley", "coastal_bluff", "alpine_cirque", "alluvial_meander"], default="yosemite_valley")
+    pb.add_argument("--res", type=int, default=1024)
+    pb.add_argument("--grid", type=int, default=200)
+    pb.add_argument("--season", choices=["spring", "summer", "autumn", "winter"], default="summer")
+    pb.add_argument("--out", type=Path, required=True)
+
+    pf = sub.add_parser("flora", help="Inspect or synthesize Simulature's 3D tree & understory flora species")
+    pf.add_argument("--list", action="store_true", help="List all supported 3D trees and understory plants")
+    pf.add_argument("--species", choices=list(SUPPORTED_TREE_SPECIES), default=None)
+    pf.add_argument("--seed", type=int, default=101)
 
     pi = sub.add_parser("inverse", help="Differentiable Photo-to-Physics inverse material fit")
     pi.add_argument("--photo", type=Path, required=True)
@@ -172,6 +186,11 @@ def main(argv: list[str] | None = None) -> None:
     pe.add_argument("--stem", default=None, help="Optional triplet stem (e.g. sierra_granite_2k)")
     pe.add_argument("--name", default=None, help="Material prim/node name")
     pe.add_argument("--uv-scale", type=float, default=1.0)
+    pe.add_argument("--ior", type=float, default=1.5)
+    pe.add_argument("--transmission", type=float, default=0.0)
+    pe.add_argument("--clearcoat", type=float, default=0.0)
+    pe.add_argument("--sheen", type=float, default=0.0)
+    pe.add_argument("--anisotropy", type=float, default=0.0)
 
     sub.add_parser("validate", help="Run quantitative PBR seam/cut/scan validation gates")
 
@@ -185,6 +204,26 @@ def main(argv: list[str] | None = None) -> None:
             generate_geology_soil_suite(args.out, res=args.res)
         if args.suite in ("masonry", "all"):
             generate_masonry_metal_suite(args.out, res=args.res)
+    elif args.cmd == "biome":
+        from PIL import Image
+        args.out.mkdir(parents=True, exist_ok=True)
+        ter = generate_biome_terrain(args.name, nx=args.grid, ny=args.grid, extent_m=88.0)
+        splat = synthesize_terrain_splat_pbr(
+            ter["height_m"], ter["flow_accum"], ter["water_depth_m"], float(ter["cell_dx"]),
+            tex_res=args.res, biome=args.name, season=args.season,
+        )
+        alb_s = np.power(np.clip(splat["albedo_lin"], 0.0, 1.0), 1.0 / 2.2)
+        Image.fromarray((alb_s * 255).round().astype(np.uint8)).save(args.out / f"{args.name}_albedo.png")
+        Image.fromarray((np.clip(splat["normal_gl"], 0.0, 1.0) * 255).round().astype(np.uint8)).save(args.out / f"{args.name}_normal.png")
+        mr = np.stack([(np.clip(splat["ao"], 0, 1) * 255).astype(np.uint8), (np.clip(splat["roughness"], 0, 1) * 255).astype(np.uint8), np.zeros((args.res, args.res), np.uint8)], -1)
+        Image.fromarray(mr).save(args.out / f"{args.name}_mr.png")
+        print(json.dumps({"biome": args.name, "season": args.season, "relief_m": round(float(ter["height_m"].max() - ter["height_m"].min()), 2), "out": str(args.out)}, indent=2))
+    elif args.cmd == "flora":
+        if args.list or args.species is None:
+            print(json.dumps({"trees": list(SUPPORTED_TREE_SPECIES), "understory_plants": ["bracken_fern", "bunchgrass", "shelf_fungi"]}, indent=2))
+        else:
+            tr = build_species_tree(args.species, seed=args.seed)
+            print(json.dumps({"species": tr.species, "height_m": tr.height_m, "wood_tris": len(tr.wood_idx) // 3, "bough_instances": len(tr.boughs)}, indent=2))
     elif args.cmd == "weather":
         yy, xx = np.meshgrid(np.linspace(-10.0, 10.0, 256), np.linspace(-10.0, 10.0, 256), indexing="ij")
         h_demo = (0.12 * yy + 0.6 * np.sin(xx * 0.45) * np.cos(yy * 0.35)).astype(np.float32)
@@ -209,6 +248,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "export":
         written = export_pbr_interop(
             args.pack, args.out, fmt=args.format, material_name=args.name, stem=args.stem, uv_scale=args.uv_scale,
+            ior=args.ior, transmission=args.transmission, clearcoat=args.clearcoat, sheen=args.sheen, anisotropy=args.anisotropy,
         )
         print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
     elif args.cmd == "validate":

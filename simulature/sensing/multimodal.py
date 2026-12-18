@@ -54,6 +54,11 @@ SENSOR_PRIORS: dict[str, ClassSensorPriors] = {
     "snow":        ClassSensorPriors(16, 0.24, 0.55, 0.04, 0.72,  260.0, 0.74, 0.09, 0.98, 0.16, -16.5),
     "fabric":      ClassSensorPriors(17, 0.64, 0.70, 0.05, 0.66,  310.0, 0.52, 0.42, 0.94, 0.12, -19.0),
     "road_paint":  ClassSensorPriors(18, 0.62, 0.44,  4.2, 0.05, 2500.0, 0.92, 0.86, 0.90, 0.52, -13.0),
+    "basalt":      ClassSensorPriors(19, 0.76, 0.62, 68.0, 0.04, 3600.0, 0.28, 0.25, 0.92, 0.90,  -8.0),
+    "ice":         ClassSensorPriors(20, 0.08, 0.85,  9.2, 0.03, 4100.0, 0.34, 0.04, 0.97, 0.48, -20.5),
+    "moss":        ClassSensorPriors(21, 0.52, 0.58, 0.02, 0.78,  240.0, 0.62, 0.28, 0.98, 0.16, -15.0),
+    "leather":     ClassSensorPriors(22, 0.58, 0.66, 0.14, 0.42,  680.0, 0.44, 0.38, 0.93, 0.20, -17.5),
+    "ceramic":     ClassSensorPriors(23, 0.48, 0.40, 75.0, 0.02, 4900.0, 0.56, 0.50, 0.90, 0.74, -12.0),
 }
 
 
@@ -210,6 +215,85 @@ def synthesize_contact_audio_wav(
         wf.setframerate(sample_rate)
         wf.writeframes(pcm16.tobytes())
     return out_wav
+
+
+def synthesize_urban_biome_av_groundtruth(
+    grid_n: int = 256,
+    *,
+    wetness: float = 0.45,
+    is_night: bool = False,
+    seed: int = 1501,
+) -> dict[str, np.ndarray]:
+    """Generate synchronized multi-modal AV sensor ground truth directly on Simulature's `urban_street_courtyard` biome.
+
+    Composites weathered asphalt roadbed, retroreflective thermoplastic crosswalk markings, raised broom-concrete
+    curbs/sidewalks, cast-iron storm-drain grates, and rain-gutter hydroplaning puddles into pixel-aligned
+    height, semantic ID, 905/1550 nm LiDAR, 77 GHz Radar RCS, LWIR thermal, and tire-friction maps.
+    """
+    xs = np.linspace(-1.0, 1.0, grid_n, dtype=np.float32)
+    ys = np.linspace(-1.0, 1.0, grid_n, dtype=np.float32)
+    U, V = np.meshgrid(xs, ys)
+
+    # Physical urban street geometry: 2% crowned asphalt roadbed, 16 cm raised concrete curbs & sidewalks, recessed storm drains
+    in_road = np.abs(U) <= 0.34
+    is_sidewalk = ~in_road
+    road_crown = 0.08 * np.maximum(0.0, 1.0 - (U / 0.34) ** 2) * in_road
+    curb_step = 0.16 * (0.5 * (1.0 + np.tanh((np.abs(U) - 0.34) / 0.012)))
+    H = (road_crown + curb_step).astype(np.float32)
+
+    # Zebra crosswalk stripes across road at V in [0.22, 0.44]
+    stripe_band = (V >= 0.22) & (V <= 0.44) & (np.abs(U) <= 0.30)
+    is_crosswalk = stripe_band & (np.sin(U * 38.0) > 0.15)
+    # Double-yellow centerlines
+    is_yellow = (np.abs(np.abs(U) - 0.016) < 0.008) & (V < 0.16)
+    is_paint = is_crosswalk | is_yellow
+    # Cast-iron storm-drain grates recessed along road gutters
+    is_grate = (
+        ((np.abs(U + 0.31) < 0.032) & (np.abs(V - 0.05) < 0.055))
+        | ((np.abs(U - 0.31) < 0.032) & (np.abs(V + 0.35) < 0.055))
+    )
+    H = np.where(is_grate, H - 0.035, H)
+    # Wet curb-gutter puddles pooling right next to the 16 cm curbs!
+    gutter_dist = np.abs(np.abs(U) - 0.30)
+    puddle = np.clip((1.0 - gutter_dist / 0.075) * wetness * (0.6 + 0.4 * np.sin(V * 9.0 + 0.5)), 0.0, 1.0) * in_road
+    moist = np.clip(wetness * 0.55 + puddle * 0.65, 0.0, 1.0).astype(np.float32)
+
+    # Synthesize class-accurate fields and composite cleanly!
+    alb = np.full((grid_n, grid_n, 3), 0.065, dtype=np.float32)
+    rgh = np.full((grid_n, grid_n), 0.78, dtype=np.float32)
+    alb[is_sidewalk] = np.array([0.36, 0.35, 0.32], np.float32)
+    rgh[is_sidewalk] = 0.84
+    alb[is_paint] = np.array([0.74, 0.72, 0.66], np.float32)
+    rgh[is_paint] = 0.56
+    alb[is_grate] = np.array([0.14, 0.12, 0.11], np.float32)
+    rgh[is_grate] = 0.42
+
+    f_asph = synthesize_multimodal_fields(alb, rgh, "asphalt", moisture=moist, puddle_mask=puddle, is_night=is_night)
+    f_conc = synthesize_multimodal_fields(alb, rgh, "concrete", moisture=moist * 0.6, puddle_mask=np.zeros_like(puddle), is_night=is_night)
+    f_pnt  = synthesize_multimodal_fields(alb, rgh, "road_paint", moisture=moist * 0.7, puddle_mask=puddle * 0.5, is_night=is_night)
+    f_met  = synthesize_multimodal_fields(alb, rgh, "metal", moisture=moist, puddle_mask=puddle * 0.4, is_night=is_night)
+
+    out: dict[str, np.ndarray] = {"height_m": H.astype(np.float32), "puddle_mask": puddle.astype(np.float32)}
+    sem = np.full((grid_n, grid_n), SENSOR_PRIORS["asphalt"].semantic_id, dtype=np.int32)
+    sem[is_sidewalk] = SENSOR_PRIORS["concrete"].semantic_id
+    sem[is_paint] = SENSOR_PRIORS["road_paint"].semantic_id
+    sem[is_grate] = SENSOR_PRIORS["metal"].semantic_id
+    out["semantic_id"] = sem
+
+    for key in (
+        "lidar_intensity_905nm",
+        "lidar_intensity_1550nm",
+        "lidar_dropout_prob",
+        "radar_77ghz_rcs_db",
+        "surface_temp_c",
+        "mu_static",
+    ):
+        arr = f_asph[key].detach().cpu().numpy().copy()
+        arr[is_sidewalk] = f_conc[key].detach().cpu().numpy()[is_sidewalk]
+        arr[is_paint] = f_pnt[key].detach().cpu().numpy()[is_paint]
+        arr[is_grate] = f_met[key].detach().cpu().numpy()[is_grate]
+        out[key] = arr.astype(np.float32)
+    return out
 
 
 def save_multimodal_pack(fields: dict[str, torch.Tensor], material_class: str, out_dir: Path) -> Path:

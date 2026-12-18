@@ -71,6 +71,12 @@ def export_materialx(
     stem: str | None = None,
     uv_scale: float = 1.0,
     displacement_m: float = 0.015,
+    ior: float = 1.5,
+    transmission: float = 0.0,
+    clearcoat: float = 0.0,
+    clearcoat_roughness: float = 0.08,
+    sheen: float = 0.0,
+    anisotropy: float = 0.0,
 ) -> Path:
     """Write a spec-compliant MaterialX 1.38 `.mtlx` file referencing all discovered PBR textures."""
     pack_dir = Path(pack_dir)
@@ -157,7 +163,16 @@ def export_materialx(
     sh = ET.SubElement(root, "standard_surface", {"name": sh_name, "type": "surfaceshader"})
     ET.SubElement(sh, "input", {"name": "base", "type": "float", "value": "1.0"})
     ET.SubElement(sh, "input", {"name": "specular", "type": "float", "value": "1.0"})
-    ET.SubElement(sh, "input", {"name": "specular_IOR", "type": "float", "value": "1.5"})
+    ET.SubElement(sh, "input", {"name": "specular_IOR", "type": "float", "value": f"{ior:.4f}"})
+    if transmission > 0.0:
+        ET.SubElement(sh, "input", {"name": "transmission", "type": "float", "value": f"{transmission:.4f}"})
+    if clearcoat > 0.0:
+        ET.SubElement(sh, "input", {"name": "coat", "type": "float", "value": f"{clearcoat:.4f}"})
+        ET.SubElement(sh, "input", {"name": "coat_roughness", "type": "float", "value": f"{clearcoat_roughness:.4f}"})
+    if sheen > 0.0:
+        ET.SubElement(sh, "input", {"name": "sheen", "type": "float", "value": f"{sheen:.4f}"})
+    if anisotropy > 0.0:
+        ET.SubElement(sh, "input", {"name": "specular_anisotropy", "type": "float", "value": f"{anisotropy:.4f}"})
     for in_name, (in_type, out_name) in outputs.items():
         ET.SubElement(sh, "input", {"name": in_name, "type": in_type, "nodegraph": ng_name, "output": out_name})
 
@@ -187,6 +202,10 @@ def export_openusd(
     stem: str | None = None,
     uv_scale: float = 1.0,
     with_preview_mesh: bool = True,
+    ior: float = 1.5,
+    transmission: float = 0.0,
+    clearcoat: float = 0.0,
+    clearcoat_roughness: float = 0.08,
 ) -> Path:
     """Write a spec-compliant OpenUSD ASCII `.usda` material (UsdPreviewSurface + optional preview quad)."""
     pack_dir = Path(pack_dir)
@@ -235,8 +254,13 @@ def export_openusd(
     pbr_inputs: list[str] = [
         '            uniform token info:id = "UsdPreviewSurface"',
         "            int inputs:useSpecularWorkflow = 0",
-        "            float inputs:ior = 1.5",
+        f"            float inputs:ior = {ior:.4f}",
     ]
+    if clearcoat > 0.0:
+        pbr_inputs.append(f"            float inputs:clearcoat = {clearcoat:.4f}")
+        pbr_inputs.append(f"            float inputs:clearcoatRoughness = {clearcoat_roughness:.4f}")
+    if transmission > 0.0:
+        pbr_inputs.append(f"            float inputs:opacity = {max(0.05, 1.0 - transmission):.4f}")
 
     def _add_tex(node: str, rel_file: str, color_space: str, scale: str | None = None, bias: str | None = None) -> None:
         lines.extend([
@@ -319,6 +343,12 @@ def export_pbr_interop(
     material_name: str | None = None,
     stem: str | None = None,
     uv_scale: float = 1.0,
+    ior: float = 1.5,
+    transmission: float = 0.0,
+    clearcoat: float = 0.0,
+    clearcoat_roughness: float = 0.08,
+    sheen: float = 0.0,
+    anisotropy: float = 0.0,
 ) -> dict[str, Path]:
     """Export any Simulature PBR pack to OpenUSD (.usda) and/or MaterialX (.mtlx)."""
     pack_dir = Path(pack_dir)
@@ -327,7 +357,14 @@ def export_pbr_interop(
     mat_id = _sanitize_id(material_name or stem or pack_dir.name)
     written: dict[str, Path] = {}
     if fmt in ("all", "mtlx"):
-        written["mtlx"] = export_materialx(pack_dir, dest / f"{mat_id}.mtlx", material_name=mat_id, stem=stem, uv_scale=uv_scale)
+        written["mtlx"] = export_materialx(
+            pack_dir, dest / f"{mat_id}.mtlx", material_name=mat_id, stem=stem, uv_scale=uv_scale,
+            ior=ior, transmission=transmission, clearcoat=clearcoat,
+            clearcoat_roughness=clearcoat_roughness, sheen=sheen, anisotropy=anisotropy,
+        )
     if fmt in ("all", "usd"):
-        written["usda"] = export_openusd(pack_dir, dest / f"{mat_id}.usda", material_name=mat_id, stem=stem, uv_scale=uv_scale)
+        written["usda"] = export_openusd(
+            pack_dir, dest / f"{mat_id}.usda", material_name=mat_id, stem=stem, uv_scale=uv_scale,
+            ior=ior, transmission=transmission, clearcoat=clearcoat, clearcoat_roughness=clearcoat_roughness,
+        )
     return written

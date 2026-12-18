@@ -5,6 +5,7 @@ from simulature.sensing.multimodal import (
     save_multimodal_pack,
     synthesize_contact_audio_wav,
     synthesize_multimodal_fields,
+    synthesize_urban_biome_av_groundtruth,
 )
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "save_multimodal_pack",
     "synthesize_contact_audio_wav",
     "synthesize_multimodal_fields",
+    "synthesize_urban_biome_av_groundtruth",
 ]

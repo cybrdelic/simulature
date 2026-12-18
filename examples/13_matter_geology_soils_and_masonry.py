@@ -94,15 +94,15 @@ def _bake_spalted_maple_3d(materials: list[dict], images_png: list[bytes], res: 
     u = torch.linspace(0, 1, res, device=device); v = torch.linspace(0, 1, int(res * 0.72), device=device)
     V, U = torch.meshgrid(v, u, indexing="ij")
     out = {}
-    out["flat"] = register_pbr_material(materials, images_png, "SpaltMaple_flat", *_eval(x0 + U * (x1 - x0), y0 + V * (y1 - y0), torch.full_like(U, z1), 0, 0, 1, (x1 - x0) / res, (y1 - y0) / len(v)))
-    out["quarter"] = register_pbr_material(materials, images_png, "SpaltMaple_qtr", *_eval(x0 + U * (x1 - x0), torch.full_like(U, y1), z0 + V * (z1 - z0), 0, 1, 0, (x1 - x0) / res, (z1 - z0) / len(v)))
+    out["flat"] = register_pbr_material(materials, images_png, "SpaltMaple_flat", *_eval(x0 + U * (x1 - x0), y0 + V * (y1 - y0), torch.full_like(U, z1), 0, 0, 1, (x1 - x0) / res, (y1 - y0) / len(v)), clearcoat=0.28, clearcoat_roughness=0.16, anisotropy_strength=0.25)
+    out["quarter"] = register_pbr_material(materials, images_png, "SpaltMaple_qtr", *_eval(x0 + U * (x1 - x0), torch.full_like(U, y1), z0 + V * (z1 - z0), 0, 1, 0, (x1 - x0) / res, (z1 - z0) / len(v)), clearcoat=0.28, clearcoat_roughness=0.16, anisotropy_strength=0.25)
     ue = torch.linspace(0, 1, len(v), device=device); Ve, Ue = torch.meshgrid(ue, ue, indexing="ij")
-    out["end"] = register_pbr_material(materials, images_png, "SpaltMaple_end", *_eval(torch.full_like(Ue, x1), y0 + Ue * (y1 - y0), z0 + Ve * (z1 - z0), 1, 0, 0, (y1 - y0) / len(v), (z1 - z0) / len(v)))
+    out["end"] = register_pbr_material(materials, images_png, "SpaltMaple_end", *_eval(torch.full_like(Ue, x1), y0 + Ue * (y1 - y0), z0 + Ve * (z1 - z0), 1, 0, 0, (y1 - y0) / len(v), (z1 - z0) / len(v)), clearcoat=0.22, clearcoat_roughness=0.20)
     us = torch.linspace(0, 1, res, device=device); vs = torch.linspace(0, 1, res // 2, device=device)
     Vs, Us = torch.meshgrid(vs, us, indexing="ij")
     phi, th = Us * 2.0 * math.pi, Vs * math.pi
     nx_s, ny_s, nz_s = torch.sin(th) * torch.cos(phi), torch.cos(th), -torch.sin(th) * torch.sin(phi)
-    out["sphere"] = register_pbr_material(materials, images_png, "SpaltMaple_sph", *_eval(120.0 + 44.0 * nz_s, 0.0 + 44.0 * nx_s, 66.0 + 44.0 * ny_s, nz_s, nx_s, ny_s, 2.0 * math.pi * 44 / res, math.pi * 44 / (res // 2)))
+    out["sphere"] = register_pbr_material(materials, images_png, "SpaltMaple_sph", *_eval(120.0 + 44.0 * nz_s, 0.0 + 44.0 * nx_s, 66.0 + 44.0 * ny_s, nz_s, nx_s, ny_s, 2.0 * math.pi * 44 / res, math.pi * 44 / (res // 2)), clearcoat=0.32, clearcoat_roughness=0.14, anisotropy_strength=0.28)
     return out
 
 
@@ -152,29 +152,29 @@ def build_expanded_materials_glb(glb_path: Path, tex_res: int = 1024) -> None:
         generate_masonry_metal_suite(mas_dir, res=tex_res)
 
         geo_specs = [
-            ("sierra_granite_2k",    0, 0, 0.0052, 2.2, "cubesphere", 0.0),
-            ("coastal_sandstone_2k", 0, 1, 0.0068, 2.0, "equatorial", 0.0),
-            ("river_cobbles_2k",     0, 2, 0.0065, 3.2, "cubesphere", 0.0),
-            ("forest_duff_2k",       1, 0, 0.0042, 2.4, "cubesphere", 0.0),
-            ("mudflat_clay_2k",      1, 1, 0.0095, 1.8, "cubesphere", 0.0),
-            ("alpine_snow_crust_2k", 1, 2, 0.0058, 2.0, "equatorial", 0.0),
+            ("sierra_granite_2k",    0, 0, 0.0052, 2.2, "cubesphere", 0.0, {}),
+            ("coastal_sandstone_2k", 0, 1, 0.0068, 2.0, "equatorial", 0.0, {}),
+            ("river_cobbles_2k",     0, 2, 0.0065, 3.2, "cubesphere", 0.0, {"clearcoat": 0.78, "clearcoat_roughness": 0.07}),
+            ("forest_duff_2k",       1, 0, 0.0042, 2.4, "cubesphere", 0.0, {}),
+            ("mudflat_clay_2k",      1, 1, 0.0095, 1.8, "cubesphere", 0.0, {}),
+            ("alpine_snow_crust_2k", 1, 2, 0.0062, 1.8, "equatorial", 0.0, {"sheen_color": [0.76, 0.88, 1.0], "sheen_roughness": 0.52, "clearcoat": 0.16, "clearcoat_roughness": 0.22}),
         ]
-        for stem, row, col, disp_m, sig, smode, met_f in geo_specs:
-            m_idx, h01 = register_triplet_pack(materials, images_png, geo_dir, stem, metallic_factor=met_f, normal_scale=1.08, macro_sigma_px=sig)
+        for stem, row, col, disp_m, sig, smode, met_f, extra_pbr in geo_specs:
+            m_idx, h01 = register_triplet_pack(materials, images_png, geo_dir, stem, metallic_factor=met_f, normal_scale=1.08, macro_sigma_px=sig, **extra_pbr)
             px = BAY_A[0] + (col - 1) * 1.78
             pz = BAY_A[1] + (-0.98 if row == 0 else 0.78)
             add_plinth_station(builders, mb_plinth, mb_wall, m_idx, f"Geo_{stem}", h01, px, pz, riser_h=0.28 if row == 0 else 0.0, disp_m=disp_m, sphere_mode=smode)
 
         mas_specs = [
-            ("weathered_brick_2k",      0, 0, 0.0058, 2.0, "equatorial", 0.0),
-            ("terracotta_tiles_2k",     0, 1, 0.0095, 2.2, "equatorial", 0.0),
-            ("peeling_painted_wood_2k", 0, 2, 0.0055, 1.8, "equatorial", 0.0),
-            ("copper_verdigris_2k",     0, 3, 0.0024, 2.0, "cubesphere", 1.0),
-            ("galvanized_steel_2k",     1, 0, 0.0014, 2.0, "cubesphere", 1.0),
-            ("woven_canvas_2k",         1, 1, 0.0022, 2.0, "equatorial", 0.0),
+            ("weathered_brick_2k",      0, 0, 0.0060, 2.0, "arch",       0.0, {}),
+            ("terracotta_tiles_2k",     0, 1, 0.0110, 2.2, "arch",       0.0, {"clearcoat": 0.18, "clearcoat_roughness": 0.26}),
+            ("peeling_painted_wood_2k", 0, 2, 0.0065, 1.8, "arch",       0.0, {}),
+            ("copper_verdigris_2k",     0, 3, 0.0024, 2.0, "cubesphere", 1.0, {"anisotropy_strength": 0.36}),
+            ("galvanized_steel_2k",     1, 0, 0.0014, 1.5, "cubesphere", 1.0, {"anisotropy_strength": 0.68}),
+            ("woven_canvas_2k",         1, 1, 0.0022, 2.0, "arch",       0.0, {"sheen_color": [0.68, 0.64, 0.56], "sheen_roughness": 0.72}),
         ]
-        for stem, row, col, disp_m, sig, smode, met_f in mas_specs:
-            m_idx, h01 = register_triplet_pack(materials, images_png, mas_dir, stem, metallic_factor=met_f, normal_scale=1.08, macro_sigma_px=sig)
+        for stem, row, col, disp_m, sig, smode, met_f, extra_pbr in mas_specs:
+            m_idx, h01 = register_triplet_pack(materials, images_png, mas_dir, stem, metallic_factor=met_f, normal_scale=1.08, macro_sigma_px=sig, **extra_pbr)
             px = BAY_B[0] + (col - 1.5) * 1.76
             pz = BAY_B[1] + (-1.02 if row == 0 else 0.78)
             add_plinth_station(builders, mb_plinth, mb_wall, m_idx, f"Mas_{stem}", h01, px, pz, riser_h=0.28 if row == 0 else 0.0, disp_m=disp_m, sphere_mode=smode)

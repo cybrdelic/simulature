@@ -392,7 +392,7 @@ def test_openusd_and_materialx_interop_export():
 
 
 def test_real_photo_ggx_roughness_calibration():
-    print("[15/15] Testing Inverse GGX Specular-Tail Roughness Disentanglement (Matte vs Glossy Highlight)...")
+    print("[15/20] Testing Inverse GGX Specular-Tail Roughness Disentanglement (Matte vs Glossy Highlight)...")
     from simulature.inverse.photo_to_physics import _estimate_ggx_roughness_base
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gen = torch.Generator(device=device).manual_seed(15)
@@ -406,6 +406,66 @@ def test_real_photo_ggx_roughness_calibration():
     r_glo = _estimate_ggx_roughness_base(glossy_rgb)
     assert r_glo < r_mat - 0.15, f"Expected glossy highlight tail to yield lower GGX roughness: glossy={r_glo:.3f} vs matte={r_mat:.3f}"
     print(f"      OK GGX roughness estimator: matte={r_mat:.3f} vs specular-glint={r_glo:.3f}")
+
+
+def test_wind_krummholz_sloped_water_and_tiled_splat():
+    print("[16/18] Testing Wind-Flagging Krummholz + Terrain-Following Optical Water Mesh + Tiled CUDA Splatting...")
+    from simulature.flora import build_species_tree
+    from simulature.matter import gen_sierra_granite, gen_forest_duff
+    from simulature.terrain import build_terrain_water_mesh, load_material_tile_pack
+    t0 = time.perf_counter()
+    # Verify wind-sheared krummholz coastal bending shifts crown leeward (+X)
+    tr_calm = build_species_tree("ponderosa_pine", height_m=8.0, seed=42, wind_vector_yup=(0.0, 0.0, 0.0))
+    tr_wind = build_species_tree("ponderosa_pine", height_m=8.0, seed=42, wind_vector_yup=(1.0, 0.0, 0.0))
+    assert float(tr_wind.wood_pos[:, 0].mean()) > float(tr_calm.wood_pos[:, 0].mean()) + 0.45
+    for bname in ("yosemite_valley", "coastal_bluff", "alpine_cirque", "alluvial_meander"):
+        ter = generate_biome_terrain(bname, nx=96, ny=96, extent_m=60.0, erode_steps=20, seed=77)
+        H = ter["height_m"]
+        assert H.shape == (96, 96) and np.isfinite(H).all()
+        if bname == "yosemite_valley":
+            wm = build_terrain_water_mesh(H, ter["water_depth_m"], ter["flow_accum"], basin_frac=0.14, creek_mode=True)
+            assert wm is not None and len(wm[4]) > 60
+            assert float(wm[0][:, 1].max() - wm[0][:, 1].min()) > 0.004
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        gen_sierra_granite(tmp, res=256)
+        gen_forest_duff(tmp, res=256)
+        mt = {"ground": load_material_tile_pack(tmp, "forest_duff_2k", tile_res=256), "rock": load_material_tile_pack(tmp, "sierra_granite_2k", tile_res=256)}
+        ter0 = generate_biome_terrain("yosemite_valley", nx=96, ny=96, extent_m=60.0, erode_steps=15, seed=77)
+        sp_tiled = synthesize_terrain_splat_pbr(ter0["height_m"], ter0["flow_accum"], ter0["water_depth_m"], float(ter0["cell_dx"]), tex_res=256, material_tiles=mt, submerged_bed_only=True)
+        assert sp_tiled["albedo_lin"].shape == (256, 256, 3) and float(sp_tiled["normal_gl"].std()) > 0.02
+    print(f"      OK krummholz wind-flagging + sloped water mesh + tiled CUDA splat verified in {time.perf_counter() - t0:.2f}s")
+
+
+def test_urban_av_biome_sensing_groundtruth():
+    print("[17/18] Testing 23-Class Multimodal Sensing + Synchronized Urban Street AV Biome Ground Truth...")
+    from simulature.sensing import synthesize_urban_biome_av_groundtruth
+    assert len(SENSOR_PRIORS) >= 23
+    gt_day = synthesize_urban_biome_av_groundtruth(grid_n=128, wetness=0.55, is_night=False)
+    gt_ngt = synthesize_urban_biome_av_groundtruth(grid_n=128, wetness=0.55, is_night=True)
+    assert set(gt_day["semantic_id"].ravel().tolist()) >= {
+        SENSOR_PRIORS["asphalt"].semantic_id,
+        SENSOR_PRIORS["concrete"].semantic_id,
+        SENSOR_PRIORS["road_paint"].semantic_id,
+        SENSOR_PRIORS["metal"].semantic_id,
+    }
+    assert float(gt_day["surface_temp_c"].mean()) > float(gt_ngt["surface_temp_c"].mean()) + 6.0
+    assert float(gt_day["lidar_dropout_prob"].max()) > 0.25
+    print(f"      OK urban AV groundtruth ({len(SENSOR_PRIORS)} classes): day={gt_day['surface_temp_c'].mean():.1f}C vs night={gt_ngt['surface_temp_c'].mean():.1f}C")
+
+
+def test_optical_pbr_extensions_usd_mtlx():
+    print("[18/18] Testing Optical PBR Extensions (IOR, Transmission, Clearcoat, Sheen, Anisotropy) in USD & MaterialX...")
+    from simulature.matter import gen_river_cobbles
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        gen_river_cobbles(tmp, res=256)
+        w = export_pbr_interop(tmp, fmt="all", stem="river_cobbles_2k", ior=1.309, transmission=0.72, clearcoat=0.65, sheen=0.25, anisotropy=0.15)
+        mtlx_txt = w["mtlx"].read_text(encoding="utf-8")
+        usda_txt = w["usda"].read_text(encoding="utf-8")
+        assert 'value="1.3090"' in mtlx_txt and 'name="transmission"' in mtlx_txt and 'name="coat"' in mtlx_txt and 'name="sheen"' in mtlx_txt
+        assert "inputs:ior = 1.3090" in usda_txt and "inputs:clearcoat = 0.6500" in usda_txt
+    print("      OK optical PBR extensions verified in OpenUSD & MaterialX 1.38")
 
 
 if __name__ == "__main__":
@@ -425,4 +485,7 @@ if __name__ == "__main__":
     test_inverse_masonry_lattice_and_metallic()
     test_openusd_and_materialx_interop_export()
     test_real_photo_ggx_roughness_calibration()
-    print("ALL 15 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_wind_krummholz_sloped_water_and_tiled_splat()
+    test_urban_av_biome_sensing_groundtruth()
+    test_optical_pbr_extensions_usd_mtlx()
+    print("ALL 18 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

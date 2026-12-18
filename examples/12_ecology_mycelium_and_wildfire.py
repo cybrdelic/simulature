@@ -198,7 +198,7 @@ def build_ecology_diorama_glb(glb_path: Path, tex_res: int = 1024) -> None:
             inm = len(images_png); images_png.append(nb)
             fol_map[sp_f] = len(materials)
             materials.append({
-                "name": f"EcoFol_{sp_f}",
+                "name": f"EcoFoliage_{sp_f}",
                 "pbrMetallicRoughness": {"baseColorTexture": {"index": ia}, "baseColorFactor": [1, 1, 1, 1], "metallicFactor": 0.0, "roughnessFactor": 0.50},
                 "normalTexture": {"index": inm, "scale": 1.05}, "alphaMode": "MASK", "alphaCutoff": cut, "doubleSided": True,
             })
