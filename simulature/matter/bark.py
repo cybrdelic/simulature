@@ -261,56 +261,63 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
         def str_p(fx, fy):
             return heterogeneity(x, y, fx, fy)
 
-        # True Monocot Washingtonia filifera Anatomy:
-        # 1. Irregular stacked horizontal annular leaf-base abscission scars (chunky weathered shelves, NOT thin ink lines!)
-        n_rings = 20.0
-        ring_warp = 0.022 * str_p(5, 7) + 0.010 * str_p(16, 20) + 0.005 * str_p(48, 42)
+        # True Monocot Washingtonia filifera Anatomy (high-res crisp fibrous cortex + stepped abscission lips):
+        # 1. Irregular stacked horizontal annular leaf-base abscission scars with ragged fibrous overhang lips
+        n_rings = 22.0
+        ring_warp = 0.020 * str_p(5, 7) + 0.009 * str_p(16, 20) + 0.004 * str_p(48, 42) + 0.002 * str_p(140, 120)
         ring_phase = (y * n_rings + ring_warp * n_rings).remainder(1.0)
-        # Broad rough recessed petiole scar groove modulated by shaggy fiber bridging so rings break naturally!
-        fib_coarse = str_p(120, 14)
-        fib_med = str_p(300, 36)
-        fib_fine = str_p(680, 84)
-        fibers = 0.44 * fib_coarse + 0.34 * fib_med + 0.22 * fib_fine
-        shaggy_bridge = _smoothstep(-0.4, 1.3, fib_coarse * 0.75 + 0.45 * str_p(22, 18))
 
-        ring_cleft_raw = torch.exp(-((ring_phase - 0.10) / 0.14) ** 2) + torch.exp(-((ring_phase - 1.10) / 0.14) ** 2)
-        ring_cleft = (ring_cleft_raw * (1.0 - 0.55 * shaggy_bridge)).clamp(0.0, 1.0)
-        ring_step = _smoothstep(0.14, 0.52, ring_phase) * (1.0 - 0.30 * _smoothstep(0.76, 0.98, ring_phase))
-        ring_var = 0.62 + 0.52 * _smoothstep(-1.4, 1.4, str_p(6, 20) + 0.35 * str_p(18, 12))
+        # Multi-octave vertical monocot vascular bundle fibers extending right down to sub-millimeter splinters!
+        fib_coarse = str_p(140, 16)
+        fib_med    = str_p(420, 48)
+        fib_fine   = str_p(920, 115)
+        fib_micro  = str_p(1480, 195)
+        fibers = 0.34 * fib_coarse + 0.28 * fib_med + 0.22 * fib_fine + 0.16 * fib_micro
+        epidermis_grit = 0.55 * str_p(340, 290) + 0.45 * str_p(1080, 940)
+        shaggy_bridge = _smoothstep(-0.25, 1.25, fib_coarse * 0.65 + 0.45 * fib_med + 0.35 * str_p(24, 18))
 
-        # 2. Vertical desiccation shrinkage fissures cutting across aged annular leaf scars
-        v_check = _smoothstep(1.15, 2.15, -str_p(26, 5) - 0.55 * str_p(68, 12)) * _smoothstep(-0.3, 1.1, str_p(9, 6))
-        cortex_chips = str_p(96, 64)
+        # Crisp narrow abscission crease tucked immediately beneath a stepped, ragged petiole scar lip
+        ring_cleft_raw = torch.exp(-((ring_phase - 0.07) / 0.052) ** 2) + torch.exp(-((ring_phase - 1.07) / 0.052) ** 2)
+        ring_cleft = (ring_cleft_raw * (1.0 - 0.48 * shaggy_bridge)).clamp(0.0, 1.0)
+        # Asymmetric woody petiole shelf: sharp protruding lower lip (0.09..0.24) sloping smoothly upward into stem
+        ring_lip = _smoothstep(0.08, 0.21, ring_phase) * (1.0 - 0.72 * _smoothstep(0.24, 0.88, ring_phase))
+        ring_step = _smoothstep(0.09, 0.26, ring_phase) * (1.0 - 0.32 * _smoothstep(0.72, 0.98, ring_phase))
+        ring_var = 0.65 + 0.48 * _smoothstep(-1.4, 1.4, str_p(7, 22) + 0.35 * str_p(22, 14))
+
+        # 2. Crisp narrow vertical desiccation shrinkage fissures cutting across weathered annular leaf scars
+        v_check = _smoothstep(1.25, 2.25, -str_p(34, 6) - 0.60 * str_p(96, 16) - 0.35 * fib_med) * _smoothstep(-0.2, 1.1, str_p(10, 7))
+        # Torn dry horizontal cortex scale chips
+        cortex_chips = 0.60 * str_p(160, 95) + 0.40 * epidermis_grit
 
         h_mm = (
-            5.2 * ring_step * ring_var
-            - 6.8 * ring_cleft * ring_var
-            + 2.45 * fibers * (0.48 + 0.52 * ring_step)
-            + 0.85 * cortex_chips
-            - 5.8 * v_check
-            + 0.70 * str_p(16, 12)
+            4.2 * ring_step * ring_var
+            + 2.4 * ring_lip * ring_var * (0.65 + 0.55 * shaggy_bridge)
+            - 7.4 * ring_cleft * ring_var
+            + 3.15 * fibers * (0.55 + 0.45 * ring_step)
+            + 1.35 * cortex_chips
+            - 6.4 * v_check
+            + 0.55 * str_p(18, 14)
         )
-        h_mm = _periodic_blur(h_mm, 0.28, 0.28)
 
-        c_silver_tan = torch.tensor([0.50, 0.45, 0.38], device=device) ** 2.2
-        c_warm_fib   = torch.tensor([0.34, 0.26, 0.185], device=device) ** 2.2
-        c_cleft_dark = torch.tensor([0.115, 0.088, 0.064], device=device) ** 2.2
+        c_silver_tan = torch.tensor([0.52, 0.47, 0.40], device=device) ** 2.2
+        c_warm_fib   = torch.tensor([0.33, 0.245, 0.175], device=device) ** 2.2
+        c_cleft_dark = torch.tensor([0.095, 0.072, 0.052], device=device) ** 2.2
 
-        bleach = _smoothstep(-1.3, 1.3, 0.45 * ring_step + 0.50 * fib_coarse + 0.35 * cortex_chips + 0.30 * str_p(8, 8))
+        bleach = _smoothstep(-1.2, 1.2, 0.52 * ring_lip + 0.35 * ring_step + 0.42 * fib_med + 0.40 * cortex_chips + 0.28 * str_p(9, 9))
         albedo_lin = torch.lerp(c_warm_fib, c_silver_tan, bleach[..., None])
-        albedo_lin = albedo_lin * torch.exp((0.30 * fibers + 0.14 * cortex_chips).clamp(-0.68, 0.58)[..., None])
-        crevice_mix = (ring_cleft * 0.72 + v_check * 0.85).clamp(0.0, 0.90)
+        albedo_lin = albedo_lin * torch.exp((0.36 * fibers + 0.22 * epidermis_grit).clamp(-0.74, 0.62)[..., None])
+        crevice_mix = (ring_cleft * 0.78 + v_check * 0.88).clamp(0.0, 0.92)
         albedo_lin = torch.lerp(albedo_lin, c_cleft_dark, crevice_mix[..., None])
 
-        h_blur_s = _periodic_blur(h_mm, 2.8, 2.8)
-        h_blur_l = _periodic_blur(h_mm, 14.0, 14.0)
+        h_blur_s = _periodic_blur(h_mm, 2.2, 2.2)
+        h_blur_l = _periodic_blur(h_mm, 12.0, 12.0)
         ao = torch.clamp(
-            torch.exp(-torch.clamp((h_blur_s - h_mm) * 0.17, min=0.0))
-            * torch.exp(-torch.clamp((h_blur_l - h_mm) * 0.08, min=0.0))
-            * (1.0 - 0.48 * crevice_mix),
-            0.12, 1.0,
+            torch.exp(-torch.clamp((h_blur_s - h_mm) * 0.19, min=0.0))
+            * torch.exp(-torch.clamp((h_blur_l - h_mm) * 0.085, min=0.0))
+            * (1.0 - 0.50 * crevice_mix),
+            0.10, 1.0,
         )
-        roughness = (0.82 + 0.10 * crevice_mix + 0.05 * fib_med).clamp(0.66, 0.98)
+        roughness = (0.83 + 0.09 * crevice_mix + 0.06 * fib_fine - 0.04 * ring_lip).clamp(0.66, 0.98)
         deep_fissure = crevice_mix
         exposed_inner = (1.0 - bleach).clamp(0.0, 1.0)
     else:

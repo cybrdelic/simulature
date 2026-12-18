@@ -473,11 +473,11 @@ def build_species_tree(
         h_u = float(np.clip((p[1] - oy - H * crown_start) / max(H * (1.0 - crown_start), 0.5), 0.0, 1.0))
         is_tip = len(children[i]) == 0
         if species == "ponderosa_pine":
-            n_cl = 3 if is_tip else (1 if (i % 2 == 0) else 0)
+            n_cl = 4 if is_tip else (2 if len(children[i]) <= 1 else (1 if (i % 2 == 0) else 0))
             for k_c in range(n_cl):
-                j_dir = _norm(d + np.array([float(rng.uniform(-0.55, 0.55)), float(rng.uniform(0.05, 0.45)), float(rng.uniform(-0.55, 0.55))], dtype=np.float32))
-                j_pos = p + j_dir * float(rng.uniform(-0.18, 0.22))
-                scl = bough_scale_base * float(rng.uniform(0.90, 1.35)) * (1.05 - 0.20 * h_u)
+                j_dir = _norm(d + np.array([float(rng.uniform(-0.62, 0.62)), float(rng.uniform(0.02, 0.48)), float(rng.uniform(-0.62, 0.62))], dtype=np.float32))
+                j_pos = p + j_dir * float(rng.uniform(-0.22, 0.26))
+                scl = bough_scale_base * 1.16 * float(rng.uniform(0.92, 1.38)) * (1.06 - 0.18 * h_u)
                 boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
         else:
             n_cl = 2 if (is_tip and species == "incense_cedar") else (1 if (is_tip or (len(children[i]) == 1 and (i % 2 == 0))) else 0)

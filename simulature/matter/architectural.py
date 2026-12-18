@@ -272,7 +272,7 @@ def gen_asphalt_weathered(out_dir: Path, res: int = 2048, seed: int = 101):
 # 2. Concrete Broom: Bingham Plastic Mortar + Non-Stationary Multi-Pass Bristles + Efflorescence
 # ---------------------------------------------------------------------------
 
-def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
+def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expansion_joint: bool = True, stem: str = "concrete_broom_2k"):
     """Bingham plastic broom-finished concrete: non-stationary flexible multi-pass brooming, laitance & spalled joint."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
@@ -300,13 +300,20 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
     dy_e = torch.minimum(y_g, 1.0 - y_g)
     e_dist_mm = torch.minimum(dx_e, dy_e) * tile_mm
 
-    spall_n = _multiscale(res, [(24, 24, 0.48), (72, 72, 0.34), (180, 180, 0.18)], gen)
-    spall_chip = _smoothstep(0.95, 1.85, spall_n) * _smoothstep(15.0, 4.5, e_dist_mm)
-    joint_hw = 4.8 + 2.2 * spall_n.clamp(-0.6, 1.2)
-    joint = (1.0 - _smoothstep(joint_hw - 2.0, joint_hw + 1.2, e_dist_mm)).clamp(0.0, 1.0)
-    edger_lip = _smoothstep(5.5, 13.0, e_dist_mm) * (1.0 - _smoothstep(52.0, 70.0, e_dist_mm))
-    joint_bevel = (1.0 - _smoothstep(4.5, 16.0, e_dist_mm)) * (1.0 - joint)
-    broom_mask = (1.0 - 0.90 * edger_lip) * (1.0 - joint)
+    if expansion_joint:
+        spall_n = _multiscale(res, [(24, 24, 0.48), (72, 72, 0.34), (180, 180, 0.18)], gen)
+        spall_chip = _smoothstep(0.95, 1.85, spall_n) * _smoothstep(15.0, 4.5, e_dist_mm)
+        joint_hw = 4.8 + 2.2 * spall_n.clamp(-0.6, 1.2)
+        joint = (1.0 - _smoothstep(joint_hw - 2.0, joint_hw + 1.2, e_dist_mm)).clamp(0.0, 1.0)
+        edger_lip = _smoothstep(5.5, 13.0, e_dist_mm) * (1.0 - _smoothstep(52.0, 70.0, e_dist_mm))
+        joint_bevel = (1.0 - _smoothstep(4.5, 16.0, e_dist_mm)) * (1.0 - joint)
+        broom_mask = (1.0 - 0.90 * edger_lip) * (1.0 - joint)
+    else:
+        spall_chip = torch.zeros_like(e_dist_mm)
+        joint = torch.zeros_like(e_dist_mm)
+        edger_lip = torch.zeros_like(e_dist_mm)
+        joint_bevel = torch.zeros_like(e_dist_mm)
+        broom_mask = torch.ones_like(e_dist_mm)
 
     # 3. Non-Stationary 2D Bingham Plastic Wet-Mortar + Flexible 4-Pass Bristle Ploughing (ZERO 1D Barcode!)
     h_broom, laitance_bleed, bristle_burr = simulate_bingham_broom_mortar(
@@ -333,11 +340,15 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
         f_pits.scatter_reduce_(0, (py * res + px).reshape(-1), crater.reshape(-1), reduce="amax", include_self=True)
 
     # 5. Capillary CaCO3 Efflorescence Crust + Subtle Shrinkage Micro-Crazing (Phase-Field!)
-    wick_n = _multiscale(res, [(9, 9, 0.5), (26, 26, 0.5)], gen)
-    wick_dist = 46.0 + 30.0 * wick_n.clamp(-0.8, 1.3)
-    cap_wick = (1.0 - _smoothstep(7.0, wick_dist, e_dist_mm)) * (1.0 - joint)
-    # Dissolved Ca(OH)2 migrates to evaporation fringe -> crystallizes as raised chalky CaCO3 micro-crust (+0.35 mm!)
-    efflor = _smoothstep(0.18, 0.55, cap_wick) * (1.0 - _smoothstep(0.55, 0.92, cap_wick)) * _smoothstep(-0.1, 1.2, paste_mottle + 0.4 * fine_crystal)
+    if expansion_joint:
+        wick_n = _multiscale(res, [(9, 9, 0.5), (26, 26, 0.5)], gen)
+        wick_dist = 46.0 + 30.0 * wick_n.clamp(-0.8, 1.3)
+        cap_wick = (1.0 - _smoothstep(7.0, wick_dist, e_dist_mm)) * (1.0 - joint)
+        # Dissolved Ca(OH)2 migrates to evaporation fringe -> crystallizes as raised chalky CaCO3 micro-crust (+0.35 mm!)
+        efflor = _smoothstep(0.18, 0.55, cap_wick) * (1.0 - _smoothstep(0.55, 0.92, cap_wick)) * _smoothstep(-0.1, 1.2, paste_mottle + 0.4 * fine_crystal)
+    else:
+        cap_wick = torch.zeros_like(e_dist_mm)
+        efflor = torch.zeros_like(e_dist_mm)
 
     # Sparse curing shrinkage hairline crack via Moulinec-Suquet FFT elasticity + Erdogan-Sih Mode-I criterion
     E_c = (1.0 + 0.65 * _smoothstep(0.1, 0.9, buried_agg_mm)).clamp(0.7, 2.2)
@@ -403,10 +414,10 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
     ).clamp(0.54, 0.96)
     metal = torch.zeros_like(rough)
 
-    _save_triplet(out_dir, "concrete_broom_2k", albedo, normal, ao, rough, metal)
+    _save_triplet(out_dir, stem, albedo, normal, ao, rough, metal)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
-    print(f"  concrete_broom_2k     {time.perf_counter()-t0:.2f}s (Bingham mortar + 4-pass flexible bristles + efflorescence)")
+    print(f"  {stem:<21s} {time.perf_counter()-t0:.2f}s (Bingham mortar + 4-pass flexible bristles + efflorescence)")
 
 
 # ---------------------------------------------------------------------------
@@ -446,15 +457,15 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     )
 
     h_mm = (
-        h_plaster
-        + sand_grit * (0.72 * recess_w + 0.18)
-        - plowed_groove * 1.15
-        + plowed_berm * 0.90
-        + grain_bump * 0.85
-        - pinholes * 1.35
-        - hairline * 2.10
+        h_plaster * 1.18
+        + sand_grit * (0.86 * recess_w + 0.24)
+        - plowed_groove * 0.68
+        + plowed_berm * 0.85
+        + grain_bump * 0.78
+        - pinholes * 0.55
+        - hairline * 1.95
     )
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.28, hbao_strength=1.15, max_radius_mm=22.0)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.28, hbao_strength=1.10, max_radius_mm=22.0)
 
     # 4. Warm Sun-Baked Lime-Cement Plaster Albedo + Gravity Rain-Drip Wash beneath Protruding Trowel Lips
     warm_lime = torch.tensor([0.79, 0.75, 0.675], device=DEVICE)
@@ -464,13 +475,13 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
 
     albedo = albedo * (
         1.0
-        + 0.055 * flatness[..., None]
-        + 0.065 * lip[..., None]
-        + 0.09 * sand_grit[..., None] * recess_w[..., None]
-        + 0.07 * plowed_berm[..., None]
-        + 0.07 * grain_bump[..., None]
-        - 0.19 * _smoothstep(0.15, 1.25, plowed_groove)[..., None]
-        - 0.24 * pinholes[..., None]
+        + 0.060 * flatness[..., None]
+        + 0.070 * lip[..., None]
+        + 0.095 * sand_grit[..., None] * recess_w[..., None]
+        + 0.070 * plowed_berm[..., None]
+        + 0.065 * grain_bump[..., None]
+        - 0.12 * _smoothstep(0.18, 1.25, plowed_groove)[..., None]
+        - 0.11 * pinholes[..., None]
     )
 
     rain_streak = _multiscale(res, [(22, 4, 0.55), (54, 9, 0.45)], gen)

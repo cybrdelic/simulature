@@ -111,24 +111,33 @@ def _skewed_geology_vec(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 def base_valley_height_sim(x: float, y: float) -> float:
     """Base Yosemite valley topography before creek carve and biomechanical root uplift."""
     z = _skewed_geology_scalar(x, y) + cascade_step_sim(x, y)
-    if y > 30.0:
-        dy = y - 30.0
-        blend = min(1.0, dy / 18.0)
+    # Sinuous undulating alpine canyon rim & dendritic granite spurs (zero planar ramp parallel-rill comb!)
+    y_wall = 28.0 + 7.5 * math.sin(x * 0.055 + 0.4) + 3.8 * math.cos(x * 0.125 - 0.9)
+    if y > y_wall:
+        dy = y - y_wall
+        blend = min(1.0, dy / 19.0)
         s = blend * blend * (3.0 - 2.0 * blend)
-        z += 0.105 * (dy ** 1.16) * s + 1.95 * s * math.sin(x * 0.036 + y * 0.015 + 0.7) * math.cos(y * 0.028 - x * 0.012)
+        spurs = (
+            1.85 * math.sin(x * 0.042 + y * 0.018 + 0.7) * math.cos(y * 0.032 - x * 0.016)
+            + 1.35 * math.sin(x * 0.098 + y * 0.045 - 0.5)
+            + 0.65 * math.cos(x * 0.195 - y * 0.085 + 1.1)
+        )
+        z += 0.095 * (dy ** 1.14) * s + s * spurs
     return z
 
 
 def base_valley_height_vec(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     z = _skewed_geology_vec(x, y) + cascade_step_vec(x, y)
-    dy = np.maximum(0.0, y - 30.0)
-    blend = np.minimum(1.0, dy / 18.0)
+    y_wall = 28.0 + 7.5 * np.sin(x * 0.055 + 0.4) + 3.8 * np.cos(x * 0.125 - 0.9)
+    dy = np.maximum(0.0, y - y_wall)
+    blend = np.minimum(1.0, dy / 19.0)
     s = blend * blend * (3.0 - 2.0 * blend)
-    z = z + np.where(
-        y > 30.0,
-        0.105 * (dy ** 1.16) * s + 1.95 * s * np.sin(x * 0.036 + y * 0.015 + 0.7) * np.cos(y * 0.028 - x * 0.012),
-        0.0,
+    spurs = (
+        1.85 * np.sin(x * 0.042 + y * 0.018 + 0.7) * np.cos(y * 0.032 - x * 0.016)
+        + 1.35 * np.sin(x * 0.098 + y * 0.045 - 0.5)
+        + 0.65 * np.cos(x * 0.195 - y * 0.085 + 1.1)
     )
+    z = z + np.where(y > y_wall, 0.095 * (dy ** 1.14) * s + s * spurs, 0.0)
     return z.astype(np.float32)
 
 

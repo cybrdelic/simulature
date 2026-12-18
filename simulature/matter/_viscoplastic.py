@@ -703,15 +703,13 @@ def simulate_polydisperse_aeolian_sand(
         artificially sharp corrugated striping!), and triggers downslope micro-avalanche slump tongues!
     Returns (h_total_mm, heavy_fraction [0..1], slip_face_mask [0..1]).
     """
-    ang = math.radians(76.0)
-    wx = math.cos(ang)
-    wy = math.sin(ang)
+    ang0 = math.radians(74.0)
 
     # Initial random loose polydisperse sand bed (ZERO sine waves!)
-    h_f = 0.06 * torch.randn((sim_r, sim_r), generator=gen, device=DEVICE, dtype=torch.float32)
-    h_f = _periodic_blur(h_f, 1.0, 1.0)
-    # Heavy/coarse fraction starts completely uniform (~0.25) with tiny random grain noise -> sorts purely by physics!
-    h_c = 0.02 * torch.randn((sim_r, sim_r), generator=gen, device=DEVICE, dtype=torch.float32)
+    h_f = 0.08 * torch.randn((sim_r, sim_r), generator=gen, device=DEVICE, dtype=torch.float32)
+    h_f = _periodic_blur(h_f, 1.1, 1.1)
+    # Heavy/coarse fraction starts completely uniform with tiny random grain noise -> sorts purely by physics!
+    h_c = 0.025 * torch.randn((sim_r, sim_r), generator=gen, device=DEVICE, dtype=torch.float32)
 
     yy, xx = torch.meshgrid(
         torch.arange(sim_r, device=DEVICE, dtype=torch.float32),
@@ -719,23 +717,23 @@ def simulate_polydisperse_aeolian_sand(
         indexing="ij",
     )
 
-    # Subtle large-scale wind-gust spatial variation breaks unnatural uniform wavelength periodicity (`REPEAT_PEAK < 0.25`)!
-    gust_var = 1.0 + 0.28 * _multiscale(sim_r, [(2, 2, 0.55), (4, 4, 0.45)], gen).clamp(-1.2, 1.2)
+    # Mild spatial bed-roughness modulation ONLY on hop length (zero stationary flux sink -> no artificial dune heap!)
+    hop_var = 1.0 + 0.14 * _multiscale(sim_r, [(2, 2, 0.55), (5, 5, 0.45)], gen).clamp(-1.0, 1.0)
 
-    L0_f = 5.8
-    L0_c = 2.4   # coarse/heavy grains move primarily by short impact-splash reptation!
-    b_hop = 2.5
-    q0_f = 0.15
-    q0_c = 0.075
+    L0_f = 5.6
+    L0_c = 2.3   # coarse/heavy grains move primarily by short impact-splash reptation!
+    b_hop = 2.1
+    q0_f = 0.14
+    q0_c = 0.068
     tan_shadow = 0.15
     s_repose = 0.55
 
     shelter = torch.zeros_like(h_f)
     avalanche_act = torch.zeros_like(h_f)
 
-    def _scatter_hop(q_mass: torch.Tensor, hop_len: torch.Tensor) -> torch.Tensor:
-        lx = (xx + hop_len * wx).remainder(float(sim_r))
-        ly = (yy + hop_len * wy).remainder(float(sim_r))
+    def _scatter_hop(q_mass: torch.Tensor, hop_len: torch.Tensor, wx_cur: float, wy_cur: float) -> torch.Tensor:
+        lx = (xx + hop_len * wx_cur).remainder(float(sim_r))
+        ly = (yy + hop_len * wy_cur).remainder(float(sim_r))
         ix0 = lx.floor().long() % sim_r
         iy0 = ly.floor().long() % sim_r
         ix1 = (ix0 + 1) % sim_r
@@ -750,27 +748,31 @@ def simulate_polydisperse_aeolian_sand(
         dep.index_add_(0, (iy1 * sim_r + ix1).reshape(-1), qf * (fx * fy).reshape(-1))
         return dep.view(sim_r, sim_r)
 
-    for _ in range(steps):
+    for step_i in range(steps):
+        # Natural time-varying coastal breeze meander (+/- 8 deg) drives organic Y-junction ripple bifurcations
+        ang_t = ang0 + math.radians(7.5 * math.sin(2.0 * math.pi * step_i / 43.0) + 3.5 * math.cos(2.0 * math.pi * step_i / 29.0))
+        wx_t = math.cos(ang_t)
+        wy_t = math.sin(ang_t)
         h_tot = h_f + h_c
 
         # 1. Grazing upwind wind-shadow screening
         max_exc = torch.zeros_like(h_tot)
         for k in (1, 2, 3, 5, 8, 11):
-            sx = int(round(k * wx))
-            sy = int(round(k * wy))
+            sx = int(round(k * wx_t))
+            sy = int(round(k * wy_t))
             h_up = torch.roll(h_tot, shifts=(sy, sx), dims=(0, 1))
             max_exc = torch.maximum(max_exc, (h_up - h_tot) - math.hypot(sx, sy) * tan_shadow)
         shelter = _smoothstep(0.0, 0.45, max_exc)
 
         # 2. Polydisperse mass-conserving saltation (fine quartz) + impact-splash reptation (coarse/heavy lag)
         h_rel = h_tot - h_tot.mean()
-        q_f = q0_f * (1.0 - 0.78 * shelter) * gust_var
-        q_c = q0_c * (1.0 - 0.86 * shelter) * gust_var
-        L_f = (L0_f * gust_var + b_hop * h_rel).clamp(1.8, 13.5)
-        L_c = (L0_c * gust_var + 0.9 * h_rel).clamp(0.8, 6.0)
+        q_f = q0_f * (1.0 - 0.78 * shelter)
+        q_c = q0_c * (1.0 - 0.86 * shelter)
+        L_f = (L0_f * hop_var + b_hop * h_rel).clamp(1.8, 12.5)
+        L_c = (L0_c * hop_var + 0.85 * h_rel).clamp(0.8, 5.5)
 
-        h_f = h_f - q_f + _scatter_hop(q_f, L_f)
-        h_c = h_c - q_c + _scatter_hop(q_c, L_c)
+        h_f = h_f - q_f + _scatter_hop(q_f, L_f, wx_t, wy_t)
+        h_c = h_c - q_c + _scatter_hop(q_c, L_c, wx_t, wy_t)
 
         # 3. Anisotropic reptation creep smoothing along ripple crests
         for arr, kx_c, ky_c in ((h_f, 0.17, 0.065), (h_c, 0.12, 0.045)):
