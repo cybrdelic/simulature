@@ -1,9 +1,17 @@
-"""Reusable Parametric Single-Tree Biomechanical Mesh & Foliage Bough Generator.
+"""Unified Biophysical Single-Tree Morphogenesis Engine (14 Hallé-Oldeman Architectural Species).
 
-Produces a complete, zero-clone 3D Sierra Nevada species tree (root-flared fluted trunk,
-Order 1 & Order 2 gnarled biomechanical branches with proper bark UVs & smooth normals,
-and oriented 3D foliage bough instance transforms calibrated directly to
-`simulature.flora.build_botanical_bough_prototypes()` & `make_botanical_foliage_atlases()`).
+Produces zero-clone, ecologically coupled 3D trees driven by:
+  - Palubicki-Runions 3D Light-Competition Space Colonization
+  - Borchert-Honda Hydraulic Pipe Model (`r_parent = (sum r_child^p)^(1/p)`)
+  - Euler-Bernoulli Wind-Flagging Krummholz & Gravity Whip Deflection (`wind_vector_yup`)
+  - Phototropic Canopy-Gap Leaning (`phototropic_gap_yup`) & Drought Stunting (`moisture_stress`)
+  - Dedicated botanical architectures: excurrent buttressed conifers (`coast_redwood`, `ponderosa_pine`,
+    `incense_cedar`), decurrent broadleaves (`black_oak`, `white_alder`, `quaking_aspen`,
+    `japanese_red_maple`), weeping whip curtains (`weeping_willow`), flat-topped high-sun umbrella
+    (`savanna_acacia`), hydrotropic intertidal aerial stilt prop roots (`red_mangrove`),
+    segmented nodal elastic cantilever culms (`bamboo_grove`), monopodial origami-pleated fan fronds
+    (`california_fan_palm`), dichotomous meristem bifurcation + 3D cupped rosettes (`desert_joshua_tree`),
+    and mechanically wind/lightning-snapped standing snags (`dead_standing_snag`).
 """
 from __future__ import annotations
 
@@ -12,31 +20,76 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from simulature.flora.crown_density import SPECIES_CROWN_SPECS
+SIERRA_TREE_SPECIES = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder")
+EXTENDED_TREE_SPECIES = (
+    "coast_redwood",
+    "quaking_aspen",
+    "weeping_willow",
+    "japanese_red_maple",
+    "savanna_acacia",
+    "bamboo_grove",
+    "red_mangrove",
+    "california_fan_palm",
+    "desert_joshua_tree",
+    "dead_standing_snag",
+)
+SUPPORTED_TREE_SPECIES = (*SIERRA_TREE_SPECIES, *EXTENDED_TREE_SPECIES)
 
-SUPPORTED_TREE_SPECIES = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder")
+# Canonical mapping from tree species -> (bark_preset_key, foliage_atlas_key)
+TREE_MATERIAL_MAP: dict[str, tuple[str, str]] = {
+    "ponderosa_pine":      ("ponderosa_pine",      "pine"),
+    "incense_cedar":       ("incense_cedar",       "cedar"),
+    "black_oak":           ("black_oak",           "oak"),
+    "white_alder":         ("white_alder",         "alder"),
+    "coast_redwood":       ("coast_redwood",       "redwood"),
+    "quaking_aspen":       ("quaking_aspen",       "aspen"),
+    "weeping_willow":      ("weeping_willow",      "willow"),
+    "japanese_red_maple":  ("japanese_red_maple",  "maple"),
+    "savanna_acacia":      ("savanna_acacia",      "acacia"),
+    "bamboo_grove":        ("white_alder",         "bamboo"),
+    "red_mangrove":        ("red_mangrove",        "mangrove"),
+    "california_fan_palm": ("california_fan_palm", "palm_frond"),
+    "desert_joshua_tree":  ("california_fan_palm", "agave_cuticle"),
+    "dead_standing_snag":  ("ponderosa_pine",      "none"),
+}
 
 
 @dataclass
 class SpeciesTreeMesh:
-    """Engine-agnostic Y-up single-tree woody geometry + instanced foliage bough transforms."""
+    """Engine-agnostic Y-up single-tree woody skeleton + instanced foliage boughs or 3D textured fronds."""
 
     species: str
     height_m: float
     dbh_m: float
-    # Woody skeleton (trunk + Order 1/2 gnarled branches) in Y-up meters
     wood_pos: np.ndarray      # (V, 3) float32
     wood_nrm: np.ndarray      # (V, 3) float32
     wood_uv: np.ndarray       # (V, 2) float32
-    wood_col: np.ndarray      # (V, 4) float32 (baked collar/base AO)
+    wood_col: np.ndarray      # (V, 4) float32
     wood_idx: np.ndarray      # (3*T,) uint32
     # Instanced botanical foliage boughs: (proto_local_idx, translation_xyz, quat_xyzw, uniform_scale)
     boughs: list[tuple[int, list[float], list[float], float]]
+    # Optional dedicated 3D UV-mapped foliage mesh (used by origami palm fan fronds & Joshua tree bayonet rosettes!)
+    fol_pos: np.ndarray | None = None
+    fol_nrm: np.ndarray | None = None
+    fol_uv: np.ndarray | None = None
+    fol_col: np.ndarray | None = None
+    fol_idx: np.ndarray | None = None
+    bark_key: str = "ponderosa_pine"
+    foliage_key: str = "pine"
 
 
 def _norm(v: np.ndarray) -> np.ndarray:
     n = float(np.linalg.norm(v))
     return (v / n) if n > 1e-7 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+
+def _smooth_n(P: np.ndarray, I: np.ndarray) -> np.ndarray:
+    N = np.zeros_like(P, dtype=np.float32)
+    tri = I.reshape(-1, 3)
+    fn = np.cross(P[tri[:, 1]] - P[tri[:, 0]], P[tri[:, 2]] - P[tri[:, 0]])
+    np.add.at(N, tri[:, 0], fn); np.add.at(N, tri[:, 1], fn); np.add.at(N, tri[:, 2], fn)
+    ln = np.linalg.norm(N, axis=-1, keepdims=True)
+    return np.where(ln > 1e-7, N / np.maximum(ln, 1e-7), np.array([0.0, 1.0, 0.0], np.float32)).astype(np.float32)
 
 
 def _quat_from_basis(rx: np.ndarray, ry: np.ndarray, rz: np.ndarray) -> list[float]:
@@ -62,19 +115,14 @@ def _quat_from_basis(rx: np.ndarray, ry: np.ndarray, rz: np.ndarray) -> list[flo
 
 
 def _bough_quat_from_dir(forward_yup: np.ndarray, rng: np.random.Generator, roll_jitter: float = 0.35) -> list[float]:
-    """Align a botanical bough prototype (whose shoot grows along +Y in sim / -Z in Y-up) along `forward_yup`."""
-    # `build_botanical_bough_prototypes` builds shoots along +Y in Simulature coords -> (x, z, -y) = -Z in Y-up!
     fwd = _norm(forward_yup)
-    rz = -fwd  # so local -Z points along fwd!
+    rz = -fwd
     up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float32) if abs(float(rz[1])) < 0.92 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
     rx = _norm(np.cross(up_ref, rz))
     ry = _norm(np.cross(rz, rx))
-    # Organic roll around shoot axis
     ang = float(rng.uniform(-roll_jitter, roll_jitter))
     ca, sa = math.cos(ang), math.sin(ang)
-    rx2 = rx * ca + ry * sa
-    ry2 = -rx * sa + ry * ca
-    return _quat_from_basis(rx2, ry2, rz)
+    return _quat_from_basis(rx * ca + ry * sa, -rx * sa + ry * ca, rz)
 
 
 def _sweep_tube(
@@ -88,6 +136,7 @@ def _sweep_tube(
     flute_n: float = 5.0,
     flute_phase: float = 0.0,
     ao_base: float = 0.72,
+    tint_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Sweep a smooth parallel-transport circular/fluted tube along a 3D Y-up polyline."""
     K = len(pts)
@@ -98,7 +147,6 @@ def _sweep_tube(
     for i in range(1, K - 1):
         tang[i] = _norm(pts[i + 1] - pts[i - 1])
 
-    # Parallel-transport Bishop frame along curve to avoid twist kinks
     u_vec = np.zeros_like(pts, dtype=np.float32)
     v_vec = np.zeros_like(pts, dtype=np.float32)
     ref = np.array([1.0, 0.0, 0.0], dtype=np.float32) if abs(float(tang[0, 0])) < 0.85 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
@@ -134,19 +182,257 @@ def _sweep_tube(
             P[idx] = pts[i] + radial_dir * (r0 * fl)
             N[idx] = _norm(radial_dir)
             U[idx] = [uu * uv_u_scale, float(s_len[i]) * uv_v_scale]
-            C[idx, :3] = ao
+            C[idx, 0] = ao * tint_rgb[0]
+            C[idx, 1] = ao * tint_rgb[1]
+            C[idx, 2] = ao * tint_rgb[2]
 
     tris = []
     for i in range(K - 1):
-        row0 = i * stride
-        row1 = (i + 1) * stride
+        row0, row1 = i * stride, (i + 1) * stride
         for s in range(n_sides):
-            a, b = row0 + s, row0 + s + 1
-            c, d = row1 + s, row1 + s + 1
+            a, b, c, d = row0 + s, row0 + s + 1, row1 + s, row1 + s + 1
             tris.extend([a, c, b, b, c, d])
-    I = np.asarray(tris, dtype=np.uint32)
-    return P, N, U, C, I
+    return P, N, U, C, np.asarray(tris, dtype=np.uint32)
 
+
+# ---------------------------------------------------------------------------
+# Specialized Monocot / Dichotomous / Nodal Biophysical Architectures
+# ---------------------------------------------------------------------------
+
+def _build_california_fan_palm(
+    H: float, dbh: float, origin: np.ndarray, wind_v: np.ndarray, gap_v: np.ndarray, rng: np.random.Generator
+) -> SpeciesTreeMesh:
+    """Washingtonia filifera: monopodial ringed trunk + thatched dead-frond skirt + true 3D pleated fan fronds!"""
+    r_base = max(0.18, dbh * 0.52)
+    K = 22
+    ts = np.linspace(0.0, 1.0, K, dtype=np.float32)
+    az = float(rng.uniform(0.0, 2.0 * math.pi))
+    sw = H * 0.085
+    pts = np.stack([
+        origin[0] + sw * math.cos(az) * (ts ** 1.45) + (wind_v[0] * 0.24 + gap_v[0] * 0.16) * H * (ts ** 1.5),
+        origin[1] + ts * H - 0.15,
+        origin[2] + sw * math.sin(az) * (ts ** 1.45) + (wind_v[2] * 0.24 + gap_v[2] * 0.16) * H * (ts ** 1.5),
+    ], axis=-1).astype(np.float32)
+    # Swollen fibrous monocot root bole + ringed constant cylinder + shaggy dried petiole thatch skirt!
+    rads = (r_base * (0.95 + 0.42 * np.exp(-ts * 9.0) - 0.12 * ts)).astype(np.float32)
+    rads = rads * (1.0 + 0.032 * np.sin(ts * K * 3.8))
+    w_chunks = [_sweep_tube(pts, rads, n_sides=20, uv_u_scale=2.0, uv_v_scale=0.65, ao_base=0.64)]
+
+    # Shaggy dried thatched frond beard hanging beneath green crown (characteristic desert Washingtonia!)
+    crown = pts[-1]
+    sk_y0 = crown[1] - H * 0.20
+    sk_pts = np.stack([
+        np.full(8, crown[0], np.float32),
+        np.linspace(sk_y0, crown[1] - 0.15, 8, dtype=np.float32),
+        np.full(8, crown[2], np.float32),
+    ], axis=-1)
+    sk_r = np.linspace(r_base * 1.42, r_base * 1.15, 8, dtype=np.float32) * (1.0 + 0.09 * np.sin(np.linspace(0, 14, 8)))
+    w_chunks.append(_sweep_tube(sk_pts, sk_r, n_sides=18, uv_u_scale=2.0, uv_v_scale=1.2, ao_base=0.52, tint_rgb=(0.68, 0.56, 0.38)))
+
+    # 22 TRUE 3D elastic origami-pleated palmate fan fronds (curved spiny petiole + 18 folded accordion rays!)
+    fol_chunks = []
+    golden = 2.399963229728653
+    n_fronds = 22
+    for fi in range(n_fronds):
+        frac = fi / float(n_fronds - 1)  # 0 = erect young crown fronds -> 1 = drooping outer mature fronds!
+        az_f = fi * golden + float(rng.uniform(-0.14, 0.14))
+        ca, sa = math.cos(az_f), math.sin(az_f)
+        fwd_h = np.array([ca, 0.0, sa], np.float32)
+        side_h = np.array([-sa, 0.0, ca], np.float32)
+        up_v = np.array([0.0, 1.0, 0.0], np.float32)
+        # Wind gently sweeps palm fronds leeward!
+        w_push = np.array([wind_v[0] * 0.25, 0.0, wind_v[2] * 0.25], np.float32)
+        fwd_w = _norm(fwd_h + w_push)
+        side_w = _norm(np.cross(up_v, fwd_w))
+
+        el = math.radians(66.0 - 94.0 * (frac ** 0.92))
+        pet_len = H * float(rng.uniform(0.13, 0.19))
+        p0 = crown + np.array([ca * r_base * 0.55, -0.35 * frac, sa * r_base * 0.55], np.float32)
+        p1 = p0 + fwd_w * (pet_len * 0.55 * math.cos(el)) + up_v * (pet_len * 0.62 * math.sin(el))
+        p2 = p0 + fwd_w * (pet_len * math.cos(el - 0.16)) + up_v * (pet_len * math.sin(el - 0.16))
+        w_chunks.append(_sweep_tube(np.stack([p0, p1, p2]), np.array([0.042, 0.032, 0.024], np.float32), n_sides=6, tint_rgb=(0.65, 0.72, 0.38)))
+
+        # Palmate origami-pleated fan blade (18 radiating V-folded segments springing from hastula `p2`!)
+        f_fwd = _norm(p2 - p1)
+        f_up = _norm(np.cross(side_w, f_fwd))
+        fan_r = H * float(rng.uniform(0.15, 0.21))
+        n_rays = 16
+        n_rings = 5
+        P_f = np.empty(((n_rings + 1) * (n_rays + 1), 3), np.float32)
+        U_f = np.empty(((n_rings + 1) * (n_rays + 1), 2), np.float32)
+        C_f = np.ones(((n_rings + 1) * (n_rays + 1), 4), np.float32)
+        is_aged = frac > 0.84
+        for ri in range(n_rings + 1):
+            t = ri / float(n_rings)
+            for si in range(n_rays + 1):
+                sf = si / float(n_rays)
+                fan_ang = (sf - 0.5) * 2.35  # 135-deg wide circular fan spread!
+                r_dir = _norm(f_fwd * math.cos(fan_ang) + side_w * math.sin(fan_ang))
+                # Alternating accordion V-pleats + elastic gravity tip droop on outer frond segments!
+                pleat_z = (0.042 if (si % 2 == 0) else -0.042) * math.sin(t * math.pi * 0.88) * fan_r * 0.55
+                droop_y = -fan_r * (0.38 + 0.35 * frac) * (t ** 2.2)
+                idx = ri * (n_rays + 1) + si
+                P_f[idx] = p2 + r_dir * (t * fan_r) + f_up * pleat_z + up_v * droop_y
+                U_f[idx] = [sf, t]
+                if is_aged:
+                    C_f[idx] = [0.76, 0.62, 0.34, 1.0]
+                else:
+                    sh = 0.78 + 0.24 * (1.0 - abs(sf - 0.5)) * (0.6 + 0.4 * t)
+                    C_f[idx] = [sh, sh * 1.04, sh * 0.92, 1.0]
+        tris_f = []
+        cols = n_rays + 1
+        for ri in range(n_rings):
+            for si in range(n_rays):
+                a, b = ri * cols + si, ri * cols + si + 1
+                c, d = (ri + 1) * cols + si, (ri + 1) * cols + si + 1
+                tris_f.extend([a, b, c, b, d, c])
+        If = np.asarray(tris_f, np.uint32)
+        fol_chunks.append((P_f, _smooth_n(P_f, If), U_f, C_f, If))
+
+    def _cat(chunks):
+        P, N, U, C, I = [], [], [], [], []
+        off = 0
+        for p, n, u, c, idx in chunks:
+            P.append(p); N.append(n); U.append(u); C.append(c); I.append(idx + off); off += len(p)
+        return np.concatenate(P), np.concatenate(N), np.concatenate(U), np.concatenate(C), np.concatenate(I)
+
+    wp, wn, wu, wc, wi = _cat(w_chunks)
+    fp, fn, fu, fc, fi = _cat(fol_chunks)
+    return SpeciesTreeMesh(
+        species="california_fan_palm", height_m=H, dbh_m=dbh,
+        wood_pos=wp, wood_nrm=wn, wood_uv=wu, wood_col=wc, wood_idx=wi, boughs=[],
+        fol_pos=fp, fol_nrm=fn, fol_uv=fu, fol_col=fc, fol_idx=fi,
+        bark_key="california_fan_palm", foliage_key="palm_frond",
+    )
+
+
+def _build_desert_joshua_tree(
+    H: float, dbh: float, origin: np.ndarray, wind_v: np.ndarray, rng: np.random.Generator
+) -> SpeciesTreeMesh:
+    """Mojave Joshua Tree (Yucca brevifolia): dichotomous meristem bifurcation + 3D cupped fibrous bayonet rosettes!"""
+    r_base = max(0.14, dbh * 0.5)
+    w_chunks, fol_chunks = [], []
+    tips: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def fork_arm(p0: np.ndarray, d0: np.ndarray, length: float, r0: float, depth: int):
+        d = _norm(d0)
+        K = 7
+        pts, rads = [], []
+        for i in range(K):
+            f = i / float(K - 1)
+            # Upward phototropic elbow curve characteristic of Mojave Joshua trees
+            cur_d = _norm(d * (1.0 - 0.55 * f) + np.array([wind_v[0] * 0.15, 0.85, wind_v[2] * 0.15], np.float32) * (0.55 * f))
+            p = p0 + cur_d * (f * length) if i == 0 else pts[-1] + cur_d * (length / float(K - 1))
+            pts.append(p)
+            rads.append(max(0.065, r0 * (1.0 - 0.22 * f)))
+        w_chunks.append(_sweep_tube(np.asarray(pts, np.float32), np.asarray(rads, np.float32), n_sides=12, uv_u_scale=1.5, uv_v_scale=0.9))
+        p_end = pts[-1]
+        if depth >= 2 or (depth == 1 and rng.random() < 0.30):
+            tips.append((p_end, _norm(pts[-1] - pts[-2])))
+            return
+        n_f = 2 if rng.random() < 0.72 else 3
+        az0 = float(rng.uniform(0.0, 2.0 * math.pi))
+        for fi in range(n_f):
+            az = az0 + fi * (2.0 * math.pi / n_f) + float(rng.uniform(-0.35, 0.35))
+            nd = _norm(np.array([math.cos(az) * 0.68, 0.74, math.sin(az) * 0.68], np.float32))
+            fork_arm(p_end - np.array([0.0, 0.04, 0.0], np.float32), nd, length * float(rng.uniform(0.62, 0.82)), rads[-1] * 0.84, depth + 1)
+
+    trunk_h = H * float(rng.uniform(0.36, 0.48))
+    fork_arm(origin - np.array([0.0, 0.12, 0.0], np.float32), np.array([float(rng.uniform(-0.08, 0.08)), 1.0, float(rng.uniform(-0.08, 0.08))], np.float32), trunk_h, r_base, 0)
+
+    # Dense lush spiky Mojave Joshua tree pom-pom rosettes (92 long fibrous daggers + shaggy reflexed straw skirt!)
+    golden = 2.399963229728653
+    for tip_p, tip_d in tips:
+        u_a = _norm(np.cross(tip_d, np.array([1.0, 0.0, 0.0], np.float32) if abs(float(tip_d[0])) < 0.85 else np.array([0.0, 0.0, 1.0], np.float32)))
+        v_a = _norm(np.cross(tip_d, u_a))
+        n_dags = 92
+        for di in range(n_dags):
+            f = di / float(n_dags - 1)  # 0 = apical green daggers -> 1 = lower dried reflexed straw skirt along arm!
+            az = di * golden
+            polar = math.radians(10.0 + 148.0 * f)
+            ldir = _norm(tip_d * math.cos(polar) + (u_a * math.cos(az) + v_a * math.sin(az)) * math.sin(polar))
+            side = _norm(np.cross(ldir, tip_d))
+            if float(np.linalg.norm(side)) < 1e-4:
+                side = u_a
+            up_l = _norm(np.cross(side, ldir))
+            llen = float(rng.uniform(0.48, 0.72)) * (H / 5.6) ** 0.45
+            lw = 0.036
+            p0 = tip_p - tip_d * (0.58 * (f ** 1.15))
+            pm = p0 + ldir * (llen * 0.55)
+            pt = p0 + ldir * llen
+            P = np.array([p0 - side * lw, p0 + up_l * 0.012, p0 + side * lw, pm - side * (lw * 0.65), pm + up_l * 0.008, pm + side * (lw * 0.65), pt], np.float32)
+            U = np.array([[0.05, 1.0], [0.5, 1.0], [0.95, 1.0], [0.1, 0.45], [0.5, 0.45], [0.9, 0.45], [0.5, 0.0]], np.float32)
+            col = [0.64, 0.52, 0.30, 1.0] if f > 0.66 else [0.74, 0.88, 0.56, 1.0]
+            C = np.tile(np.array([col], np.float32), (7, 1))
+            I = np.array([0, 3, 1, 1, 3, 4, 1, 4, 2, 2, 4, 5, 3, 6, 4, 4, 6, 5], np.uint32)
+            fol_chunks.append((P, _smooth_n(P, I), U, C, I))
+
+    def _cat(chunks):
+        P, N, U, C, I = [], [], [], [], []
+        off = 0
+        for p, n, u, c, idx in chunks:
+            P.append(p); N.append(n); U.append(u); C.append(c); I.append(idx + off); off += len(p)
+        return np.concatenate(P), np.concatenate(N), np.concatenate(U), np.concatenate(C), np.concatenate(I)
+
+    wp, wn, wu, wc, wi = _cat(w_chunks)
+    fp, fn, fu, fc, fi = _cat(fol_chunks)
+    return SpeciesTreeMesh(
+        species="desert_joshua_tree", height_m=H, dbh_m=dbh,
+        wood_pos=wp, wood_nrm=wn, wood_uv=wu, wood_col=wc, wood_idx=wi, boughs=[],
+        fol_pos=fp, fol_nrm=fn, fol_uv=fu, fol_col=fc, fol_idx=fi,
+        bark_key="california_fan_palm", foliage_key="agave_cuticle",
+    )
+
+
+def _build_bamboo_grove(
+    H: float, origin: np.ndarray, wind_v: np.ndarray, rng: np.random.Generator
+) -> SpeciesTreeMesh:
+    """Clumping Bamboo Grove (Phyllostachys): 9 segmented nodal elastic-cantilever culms + lanceolate leaf boughs!"""
+    w_chunks = []
+    boughs: list[tuple[int, list[float], list[float], float]] = []
+    n_culms = 9
+    for ci in range(n_culms):
+        az = ci * 2.39996 + float(rng.uniform(-0.25, 0.25))
+        r0 = float(rng.uniform(0.06, 0.65))
+        ch = H * float(rng.uniform(0.76, 1.12))
+        cr = float(rng.uniform(0.028, 0.048))
+        # Elastic cantilever outward droop + prevailing wind sway!
+        lean = float(rng.uniform(0.20, 0.42)) * ch
+        K = 18
+        ts = np.linspace(0.0, 1.0, K, dtype=np.float32)
+        pts = np.stack([
+            origin[0] + math.cos(az) * (r0 + lean * (ts ** 2.2)) + wind_v[0] * ch * 0.24 * (ts ** 1.8),
+            origin[1] + ch * (ts - 0.14 * (ts ** 3.0)) - 0.08,
+            origin[2] + math.sin(az) * (r0 + lean * (ts ** 2.2)) + wind_v[2] * ch * 0.24 * (ts ** 1.8),
+        ], axis=-1).astype(np.float32)
+        # Signature raised bamboo culm node rings every ~45 cm!
+        nodes = 1.0 + 0.16 * np.exp(-((np.mod(ts * 12.0, 1.0) - 0.5) / 0.09) ** 2)
+        rads = (cr * (1.0 - 0.68 * ts) * nodes).astype(np.float32)
+        w_chunks.append(_sweep_tube(pts, rads, n_sides=10, uv_u_scale=1.0, uv_v_scale=0.5, tint_rgb=(0.48, 0.66, 0.24)))
+        # Attach slender leafy bamboo boughs at upper culm nodes (t > 0.48)
+        for ni in range(int(K * 0.48), K, 2):
+            p = pts[ni]
+            tang = _norm(pts[min(K - 1, ni + 1)] - pts[max(0, ni - 1)])
+            for sgn in (-1.0, 1.0):
+                baz = az + sgn * 1.1 + float(rng.uniform(-0.4, 0.4))
+                bdir = _norm(np.array([math.cos(baz) * 0.85, 0.35, math.sin(baz) * 0.85], np.float32) + tang * 0.25)
+                boughs.append((int(rng.integers(0, 3)), p.tolist(), _bough_quat_from_dir(bdir, rng), float(rng.uniform(0.62, 0.92)) * (ch / 7.5) ** 0.45))
+
+    P, N, U, C, I = [], [], [], [], []
+    off = 0
+    for p, n, u, c, idx in w_chunks:
+        P.append(p); N.append(n); U.append(u); C.append(c); I.append(idx + off); off += len(p)
+    return SpeciesTreeMesh(
+        species="bamboo_grove", height_m=H, dbh_m=0.08,
+        wood_pos=np.concatenate(P), wood_nrm=np.concatenate(N), wood_uv=np.concatenate(U),
+        wood_col=np.concatenate(C), wood_idx=np.concatenate(I), boughs=boughs,
+        bark_key="white_alder", foliage_key="bamboo",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unified Palubicki-Runions Space Colonization + Borchert-Honda Pipe Engine
+# ---------------------------------------------------------------------------
 
 def _sample_crown_attractors(
     species: str,
@@ -157,34 +443,47 @@ def _sample_crown_attractors(
     origin: np.ndarray,
     rng: np.random.Generator,
 ) -> np.ndarray:
-    """Sample 3D light-competition bud attractors inside species-authentic botanical crown envelopes."""
+    """Sample 3D light-competition bud attractors inside species-authentic Hallé-Oldeman crown envelopes."""
     pts = []
     y0 = H * crown_start
     y1 = H * 1.02
     tries = 0
-    while len(pts) < n_attr and tries < n_attr * 20:
+    while len(pts) < n_attr and tries < n_attr * 22:
         tries += 1
-        u = float(rng.uniform(0.0, 1.0))  # normalized height inside crown [0..1]
+        u = float(rng.uniform(0.0, 1.0))
         y = y0 + u * (y1 - y0)
         if species == "ponderosa_pine":
-            # Tall open irregular tiered pine crown: broader mid-upper dome, open below!
             r_env = crown_rad * (0.25 + 0.85 * math.sin(min(1.0, (1.0 - u) ** 0.65) * math.pi * 0.78))
-            # Subtle irregular tiered branch whorls (characteristic mature Sierra Ponderosa!)
-            tier_mod = 0.78 + 0.28 * math.sin(u * math.pi * 7.0)
-            r_max = r_env * tier_mod
+            r_max = r_env * (0.78 + 0.28 * math.sin(u * math.pi * 7.0))
         elif species == "incense_cedar":
-            # Lush tapering conical spire extending low on trunk
             r_max = crown_rad * ((1.0 - 0.86 * u) ** 0.75) * (0.85 + 0.25 * math.sin(u * math.pi * 5.0))
+        elif species == "coast_redwood":
+            # Monumental tall narrow spire extending high above clear massive buttressed trunk!
+            r_max = crown_rad * ((1.0 - 0.84 * (u ** 0.88)) ** 0.72) * (0.82 + 0.26 * math.sin(u * math.pi * 9.0))
+        elif species == "quaking_aspen":
+            # Slender narrow columnar trembling oval spire
+            r_max = crown_rad * (0.28 + 0.74 * math.sin(max(0.05, u) * math.pi * 0.96))
+        elif species == "savanna_acacia":
+            # Iconic African flat-topped high-sun umbrella canopy: ascending V-scaffold limbs opening into wide flat crown table!
+            u = 0.38 + 0.62 * (float(rng.uniform(0.0, 1.0)) ** 0.42)
+            y = y0 + u * (y1 - y0)
+            r_max = crown_rad * (0.28 + 0.78 * ((u - 0.32) / 0.68) ** 0.48)
+        elif species == "weeping_willow":
+            # Broad arching dome with cascading outer weeping crown skirt
+            r_max = crown_rad * (0.48 + 0.62 * math.sin(max(0.05, u) * math.pi * 0.86))
+        elif species == "japanese_red_maple":
+            # Sculptural layered horizontal umbrella tiers
+            tier = 0.65 + 0.40 * math.sin(u * math.pi * 4.5)
+            r_max = crown_rad * math.sqrt(max(0.08, 1.0 - ((u - 0.52) / 0.58) ** 2)) * tier
         elif species == "black_oak":
-            # Wide gnarled spreading deciduous dome (wider than tall crown!)
             r_max = crown_rad * math.sqrt(max(0.05, 1.0 - ((u - 0.45) / 0.62) ** 2))
-        else:  # white_alder
-            # Slender airy ascending riparian oval crown
+        elif species == "red_mangrove":
+            r_max = crown_rad * (0.42 + 0.64 * math.sin(max(0.06, u) * math.pi * 0.90))
+        else:  # white_alder / dead_standing_snag
             r_max = crown_rad * (0.35 + 0.72 * math.sin(max(0.04, u) * math.pi * 0.92))
 
         rad = r_max * math.sqrt(float(rng.uniform(0.06, 1.0)))
         az = float(rng.uniform(0.0, 2.0 * math.pi))
-        # Slight sun-seeking lateral asymmetry (real trees compete for light!)
         pts.append(origin + np.array([rad * math.cos(az), y, rad * math.sin(az)], dtype=np.float32))
     return np.asarray(pts, dtype=np.float32)
 
@@ -198,124 +497,107 @@ def build_species_tree(
     crown_density: float = 1.0,
     origin_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
     wind_vector_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    phototropic_gap_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    moisture_stress: float = 0.0,
 ) -> SpeciesTreeMesh:
-    """Build a self-organizing 3D Sierra tree via Palubicki-Runions Space Colonization + Borchert-Honda Pipe Model."""
+    """Build any of Simulature's 14 biophysical 3D trees coupled to local wind, light gap & moisture stress."""
     if species not in SUPPORTED_TREE_SPECIES:
         raise ValueError(f"Unknown tree species={species!r}; expected one of {SUPPORTED_TREE_SPECIES}")
 
     rng = np.random.default_rng(seed)
     ox, oy, oz = map(float, origin_yup)
     origin = np.array([ox, oy, oz], dtype=np.float32)
-    r_base = max(0.06, float(dbh_m) * 0.5)
-    H = max(2.5, float(height_m))
-    dens = float(np.clip(crown_density, 0.5, 1.8))
-
-    # Species-specific architectural & phototropic parameters
-    if species == "ponderosa_pine":
-        crown_start = 0.36
-        trunk_top_frac = 0.93
-        n_protos = 6
-        crown_rad = H * 0.32
-        n_attr = int(round(260 * dens))
-        step_len = H * 0.048
-        d_inf = H * 0.24
-        d_kill = H * 0.078
-        photo_up = 0.14
-        droop_w = -0.10
-        flute_amp = 0.11
-        bough_scale_base = 1.38 * (H / 8.5) ** 0.52
-        trunk_crook = 0.14
-    elif species == "incense_cedar":
-        crown_start = 0.20
-        trunk_top_frac = 0.95
-        n_protos = 3
-        crown_rad = H * 0.29
-        n_attr = int(round(240 * dens))
-        step_len = H * 0.048
-        d_inf = H * 0.22
-        d_kill = H * 0.078
-        photo_up = 0.05
-        droop_w = -0.20
-        flute_amp = 0.18
-        bough_scale_base = 1.15 * (H / 8.5) ** 0.52
-        trunk_crook = 0.09
-    elif species == "black_oak":
-        crown_start = 0.30
-        trunk_top_frac = 0.44  # decurrent deciduous trunk splits into wide gnarled scaffold limbs!
-        n_protos = 3
-        crown_rad = H * 0.46
-        n_attr = int(round(285 * dens))
-        step_len = H * 0.050
-        d_inf = H * 0.34
-        d_kill = H * 0.088
-        photo_up = 0.24
-        droop_w = 0.02
-        flute_amp = 0.13
-        bough_scale_base = 1.12 * (H / 7.5) ** 0.52
-        trunk_crook = 0.36
-    else:  # white_alder
-        crown_start = 0.28
-        trunk_top_frac = 0.54
-        n_protos = 3
-        crown_rad = H * 0.38
-        n_attr = int(round(255 * dens))
-        step_len = H * 0.048
-        d_inf = H * 0.30
-        d_kill = H * 0.086
-        photo_up = 0.28
-        droop_w = 0.0
-        flute_amp = 0.08
-        bough_scale_base = 1.02 * (H / 7.5) ** 0.52
-        trunk_crook = 0.28
-
     wind_v = np.asarray(wind_vector_yup, dtype=np.float32)
+    gap_v = np.asarray(phototropic_gap_yup, dtype=np.float32)
+    stress = float(np.clip(moisture_stress, 0.0, 1.0))
+
+    # Drought / moisture stress naturally stunts crown size & thins foliage density
+    H = max(2.2, float(height_m) * (1.0 - 0.18 * stress))
+    r_base = max(0.055, float(dbh_m) * 0.5)
+    dens = float(np.clip(crown_density * (1.0 - 0.35 * stress), 0.45, 1.8))
+
+    # Dedicated monocot / dichotomous / nodal species
+    if species == "california_fan_palm":
+        return _build_california_fan_palm(H, dbh_m, origin, wind_v, gap_v, rng)
+    if species == "desert_joshua_tree":
+        return _build_desert_joshua_tree(H, dbh_m, origin, wind_v, rng)
+    if species == "bamboo_grove":
+        return _build_bamboo_grove(H, origin, wind_v, rng)
+
+    bark_key, fol_key = TREE_MATERIAL_MAP[species]
+
+    # Species Hallé-Oldeman architectural parameters
+    # (crown_start, trunk_top_frac, n_protos, crown_rad_f, n_attr, photo_up, droop_w, flute_amp, bough_base, trunk_crook, excurrent)
+    arch_table = {
+        "ponderosa_pine":     (0.36, 0.93, 6, 0.32, 260, 0.14, -0.10, 0.11, 1.38, 0.14, True),
+        "incense_cedar":      (0.20, 0.95, 3, 0.29, 240, 0.05, -0.20, 0.18, 1.15, 0.09, True),
+        "coast_redwood":      (0.38, 0.96, 3, 0.24, 300, 0.04, -0.22, 0.24, 1.32, 0.06, True),
+        "quaking_aspen":      (0.34, 0.88, 3, 0.25, 220, 0.28,  0.02, 0.04, 0.94, 0.10, True),
+        "black_oak":          (0.30, 0.44, 3, 0.46, 285, 0.24,  0.02, 0.13, 1.12, 0.36, False),
+        "white_alder":        (0.28, 0.54, 3, 0.38, 255, 0.28,  0.00, 0.08, 1.02, 0.28, False),
+        "weeping_willow":     (0.28, 0.46, 3, 0.50, 275, 0.16, -0.34, 0.14, 1.35, 0.34, False),
+        "japanese_red_maple": (0.24, 0.36, 3, 0.52, 255, 0.18, -0.06, 0.08, 0.98, 0.42, False),
+        "savanna_acacia":     (0.42, 0.56, 3, 0.66, 280, 0.28,  0.02, 0.10, 1.24, 0.30, False),
+        "red_mangrove":       (0.34, 0.56, 3, 0.44, 230, 0.22, -0.04, 0.10, 1.06, 0.30, False),
+        "dead_standing_snag": (0.34, 0.84, 0, 0.26, 130, 0.10, -0.14, 0.14, 0.00, 0.22, True),
+    }
+    crown_start, trunk_top_frac, n_protos, crad_f, n_attr_b, photo_up, droop_w, flute_amp, bough_base, trunk_crook, excurrent = arch_table[species]
+    crown_rad = H * crad_f * (1.0 - 0.16 * stress)
+    n_attr = int(round(n_attr_b * dens))
+    step_len = H * 0.048
+    d_inf = H * (0.24 if excurrent else (0.50 if species == "savanna_acacia" else 0.35))
+    d_kill = H * 0.082
+    bough_scale_base = bough_base * (H / 8.2) ** 0.52
     wind_mag = float(np.linalg.norm(wind_v))
 
-    # 1. Initialize Order-0 Apical Trunk Nodes (excurrent tall leader for conifers, decurrent bole for oak/alder)
+    # 1. Order-0 Apical Trunk (bent physically by both local wind_vector_yup AND phototropic_gap_yup!)
     nodes_pos: list[np.ndarray] = []
     nodes_par: list[int] = []
     nodes_dir: list[np.ndarray] = []
     nodes_ord: list[int] = []
 
-    n_trunk = 16 if species in ("ponderosa_pine", "incense_cedar") else 9
+    n_trunk = 16 if excurrent else 9
     lean_az = float(rng.uniform(0.0, 2.0 * math.pi))
-    lean_x, lean_z = math.cos(lean_az) * trunk_crook, math.sin(lean_az) * trunk_crook
+    lean_x = math.cos(lean_az) * trunk_crook
+    lean_z = math.sin(lean_az) * trunk_crook
+    # Combined horizontal biomechanical lean from prevailing wind + light-seeking phototropism!
+    env_x = float(wind_v[0]) * 0.22 + float(gap_v[0]) * 0.14
+    env_z = float(wind_v[2]) * 0.22 + float(gap_v[2]) * 0.14
     for i in range(n_trunk):
         f = i / float(n_trunk - 1)
         y = f * H * trunk_top_frac
         sway = math.sin(f * math.pi * 1.45) * trunk_crook * 0.45
         p = origin + np.array([
-            lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2) + wind_v[0] * H * 0.22 * (f ** 1.55),
-            y * (1.0 - 0.14 * min(1.0, wind_mag) * f),
-            lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2) + wind_v[2] * H * 0.22 * (f ** 1.55),
+            lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2) + env_x * H * (f ** 1.55),
+            y * (1.0 - 0.14 * min(1.0, wind_mag) * f) - (0.14 if i == 0 else 0.0),
+            lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2) + env_z * H * (f ** 1.55),
         ], dtype=np.float32)
         nodes_pos.append(p)
         nodes_par.append(i - 1)
         nodes_dir.append(np.array([0.0, 1.0, 0.0], dtype=np.float32) if i == 0 else _norm(p - nodes_pos[i - 1]))
         nodes_ord.append(0)
 
-    # 2. Runions-Palubicki 3D Space Colonization (light-competition branching skeleton + optional coastal wind-flagging!)
+    # 2. Palubicki-Runions 3D Light-Competition Space Colonization
     attr = _sample_crown_attractors(species, H, crown_start, crown_rad, n_attr, origin, rng)
+    hf = np.clip((attr[:, 1] - oy) / max(H, 1.0), 0.0, 1.2)
     if wind_mag > 1e-3:
-        # Authentic Monterey coastal krummholz wind-shearing: crown attractors drift strongly leeward with height!
-        hf = np.clip((attr[:, 1] - oy) / max(H, 1.0), 0.0, 1.2)
         attr[:, 0] += wind_v[0] * H * 0.42 * (hf ** 1.35)
         attr[:, 2] += wind_v[2] * H * 0.42 * (hf ** 1.35)
         attr[:, 1] -= 0.12 * min(1.0, wind_mag) * H * hf
+    if float(np.linalg.norm(gap_v)) > 1e-3:
+        # Phototropic canopy reach shifts light buds toward adjacent canopy gap!
+        attr[:, 0] += gap_v[0] * H * 0.26 * (hf ** 1.15)
+        attr[:, 2] += gap_v[2] * H * 0.26 * (hf ** 1.15)
     alive_attr = np.ones(len(attr), dtype=bool)
 
-    # For conifers, only trunk nodes above crown_start can bud lateral limbs!
     can_bud = [
-        (nodes_pos[i][1] - oy >= H * (crown_start - 0.04)) if species in ("ponderosa_pine", "incense_cedar")
-        else (i >= n_trunk - 3)
+        (nodes_pos[i][1] - oy >= H * (crown_start - 0.04)) if excurrent else (i >= n_trunk - 3)
         for i in range(len(nodes_pos))
     ]
-
-    max_nodes = 460
+    max_nodes = 440 if species != "dead_standing_snag" else 170
     for _it in range(42):
         if not np.any(alive_attr) or len(nodes_pos) >= max_nodes:
             break
-        n_cur = len(nodes_pos)
         P_nodes = np.asarray(nodes_pos, dtype=np.float32)
         bud_idx = np.nonzero(can_bud)[0]
         if len(bud_idx) == 0:
@@ -324,27 +606,21 @@ def build_species_tree(
         A_act_idx = np.nonzero(alive_attr)[0]
         A_pos = attr[A_act_idx]
 
-        # Vectorized distance matrix (N_attr_active, N_bud_nodes)
         diff = A_pos[:, None, :] - P_bud[None, :, :]
         dist2 = np.sum(diff * diff, axis=-1)
         nearest_local = np.argmin(dist2, axis=1)
         nearest_d = np.sqrt(dist2[np.arange(len(A_pos)), nearest_local])
 
-        # Kill attractors reached by growing shoots
         reached = nearest_d < d_kill
         if np.any(reached):
             alive_attr[A_act_idx[reached]] = False
-
-        # Assign remaining attractors within d_inf to their closest competing node
         in_range = (~reached) & (nearest_d < d_inf)
         if not np.any(in_range):
             break
 
-        # Accumulate average attraction direction per winning node
         pull_sum: dict[int, np.ndarray] = {}
         pull_cnt: dict[int, int] = {}
-        act_rows = np.nonzero(in_range)[0]
-        for r_i in act_rows:
+        for r_i in np.nonzero(in_range)[0]:
             g_node = int(bud_idx[nearest_local[r_i]])
             v_dir = _norm(diff[r_i, nearest_local[r_i]])
             if g_node not in pull_sum:
@@ -359,109 +635,107 @@ def build_species_tree(
             if len(nodes_pos) >= max_nodes:
                 break
             g_dir = _norm(v_sum / float(pull_cnt[g_node]))
-            # Biomechanical persistence + phototropism (+Y) + subtle self-weight droop + organic gnarl
             p_dir = nodes_dir[g_node]
-            # Lateral distance from trunk increases self-weight gravitropic droop on long conifer limbs
             lat_r = math.hypot(float(nodes_pos[g_node][0] - ox), float(nodes_pos[g_node][2] - oz))
-            droop = droop_w * min(1.0, lat_r / max(crown_rad * 0.7, 0.5))
-            gnarl = rng.normal(0.0, 0.14, size=3).astype(np.float32)
+            droop = droop_w * min(1.0, lat_r / max(crown_rad * 0.65, 0.5))
+            gnarl = rng.normal(0.0, 0.14 + 0.08 * stress, size=3).astype(np.float32)
             step_dir = _norm(
                 g_dir * 0.68
                 + p_dir * (0.28 if nodes_ord[g_node] > 0 else 0.08)
-                + np.array([wind_v[0] * 0.34, photo_up + droop, wind_v[2] * 0.34], dtype=np.float32)
+                + np.array([wind_v[0] * 0.34 + gap_v[0] * 0.18, photo_up + droop, wind_v[2] * 0.34 + gap_v[2] * 0.18], dtype=np.float32)
                 + gnarl
             )
             new_p = nodes_pos[g_node] + step_dir * step_len
-            # Prevent branches from dipping underground
             if new_p[1] < oy + H * 0.16:
                 new_p[1] = oy + H * 0.16
             nodes_pos.append(new_p)
             nodes_par.append(g_node)
             nodes_dir.append(step_dir)
-            # Increment branch order if emerging from trunk or diverging sharply (>28 deg)
             is_fork = (nodes_ord[g_node] == 0) or (float(np.dot(step_dir, p_dir)) < 0.88)
             nodes_ord.append(min(3, nodes_ord[g_node] + (1 if is_fork else 0)))
             can_bud.append(True)
             new_added += 1
-
         if new_added == 0:
             break
 
-    # 3. Borchert-Honda Pipe Model (r_parent = (sum(r_child^p))^(1/p), p=2.35) bottom-up!
+    # 3. Borchert-Honda Hydraulic Pipe Model (bottom-up area conservation!)
     N = len(nodes_pos)
     children: list[list[int]] = [[] for _ in range(N)]
     for i in range(1, N):
         children[nodes_par[i]].append(i)
 
     pipe_exp = 2.35
-    r_twig = 0.0085 if species != "black_oak" else 0.011
+    r_twig = 0.009 if species != "black_oak" else 0.012
     rads = np.full(N, r_twig, dtype=np.float32)
     for i in range(N - 1, -1, -1):
         if children[i]:
-            s_p = sum(float(rads[c]) ** pipe_exp for c in children[i])
-            rads[i] = max(r_twig, s_p ** (1.0 / pipe_exp))
-    # Calibrate pipe-model radii strictly to target physical DBH at trunk base + root flare!
+            rads[i] = max(r_twig, sum(float(rads[c]) ** pipe_exp for c in children[i]) ** (1.0 / pipe_exp))
     pipe_scale = r_base / max(float(rads[0]), 1e-4)
     rads = np.clip(rads * pipe_scale, 0.008, r_base * 1.15)
-    # Apply physical fluted root buttress flare near base of Order-0 trunk
     for i in range(n_trunk):
         f = i / float(max(1, n_trunk - 1))
-        flare = 1.0 + 0.62 * math.exp(-f * 8.5)
+        flare = 1.0 + (0.95 if species == "coast_redwood" else 0.62) * math.exp(-f * 7.5)
         rads[i] = max(float(rads[i]), r_base * (1.0 - 0.80 * f) * 0.85) * flare
 
-    # 4. Decompose Tree Graph into Continuous Maximal Polyline Chains & Sweep Smooth Bark-UV Tubes!
+    # 4. Sweep Smooth Bark-UV Tubes + Root Buttresses (or Hydrotropic Aerial Stilt Prop Roots for Red Mangrove!)
     pos_chunks, nrm_chunks, uv_chunks, col_chunks, idx_chunks = [], [], [], [], []
     v_offset = 0
 
     def push_tube(P, Nm, U, C, I):
         nonlocal v_offset
-        pos_chunks.append(P)
-        nrm_chunks.append(Nm)
-        uv_chunks.append(U)
-        col_chunks.append(C)
-        idx_chunks.append(I + v_offset)
+        pos_chunks.append(P); nrm_chunks.append(Nm); uv_chunks.append(U); col_chunks.append(C); idx_chunks.append(I + v_offset)
         v_offset += len(P)
 
+    wood_tint = (0.76, 0.75, 0.72) if species == "dead_standing_snag" else (1.0, 1.0, 1.0)
     visited = [False] * N
-    # Always trace Order-0 main trunk first as one smooth fluted spline
-    trunk_pts = np.asarray(nodes_pos[:n_trunk], dtype=np.float32)
-    trunk_r = rads[:n_trunk]
     for i in range(n_trunk):
         visited[i] = True
     push_tube(*_sweep_tube(
-        trunk_pts, trunk_r, n_sides=24,
-        uv_u_scale=max(1.0, round(2.0 * math.pi * r_base / 0.65)),
-        uv_v_scale=0.58,
-        flute_amp=flute_amp, flute_n=float(rng.integers(5, 8)),
-        flute_phase=float(rng.uniform(0.0, 2.0 * math.pi)),
-        ao_base=0.66,
+        np.asarray(nodes_pos[:n_trunk], dtype=np.float32), rads[:n_trunk], n_sides=24,
+        uv_u_scale=max(1.0, round(2.0 * math.pi * r_base / 0.65)), uv_v_scale=0.58,
+        flute_amp=flute_amp, flute_n=float(rng.integers(5, 9)), flute_phase=float(rng.uniform(0.0, 2.0 * math.pi)),
+        ao_base=0.66, tint_rgb=wood_tint,
     ))
 
-    # 4b. Gnarled 3D Biomechanical Surface Buttress Root Flares (eliminates "straight pole plugged into box" tell!)
-    n_butt = int(rng.integers(4, 7))
-    butt_base_az = float(rng.uniform(0.0, 2.0 * math.pi))
-    for bi in range(n_butt):
-        az = butt_base_az + bi * (2.0 * math.pi / n_butt) + float(rng.uniform(-0.34, 0.34))
-        b_len = r_base * float(rng.uniform(2.2, 3.6))
-        b_h0 = r_base * float(rng.uniform(1.4, 2.4))
-        b_r0 = r_base * float(rng.uniform(0.32, 0.46))
-        bend_a = float(rng.uniform(-0.35, 0.35))
-        r_pts = []
-        r_rads = []
-        for s_i in range(6):
-            sf = s_i / 5.0
-            ang_s = az + bend_a * (sf ** 1.4)
-            rad_out = r_base * 0.55 + sf * b_len
-            y_r = oy + b_h0 * ((1.0 - sf) ** 1.95) - 0.04 * (sf ** 1.5)
-            r_pts.append(np.array([ox + math.cos(ang_s) * rad_out, y_r, oz + math.sin(ang_s) * rad_out], dtype=np.float32))
-            r_rads.append(max(0.022, b_r0 * ((1.0 - 0.80 * sf) ** 1.15)))
-        push_tube(*_sweep_tube(
-            np.asarray(r_pts, dtype=np.float32),
-            np.asarray(r_rads, dtype=np.float32),
-            n_sides=8, uv_u_scale=1.0, uv_v_scale=0.9, ao_base=0.58,
-        ))
+    if species == "red_mangrove":
+        # Genuine hydrotropic arching intertidal aerial stilt prop roots (Rhizophora mangle)!
+        n_prop = 16
+        for pi in range(n_prop):
+            az = pi * 2.39996 + float(rng.uniform(-0.22, 0.22))
+            att_h = float(rng.uniform(0.55, min(2.1, H * 0.30)))
+            reach = att_h * float(rng.uniform(0.85, 1.45)) + r_base * 1.4
+            ca, sa = math.cos(az), math.sin(az)
+            r_pts = []
+            r_rads = []
+            for s_i in range(9):
+                sf = s_i / 8.0
+                rr_out = r_base * 0.65 + reach * math.sin(sf * math.pi * 0.5)
+                # Arch outward then plunge vertically into tidal mud/water!
+                yy_r = oy + att_h * ((1.0 - sf) ** 1.45) - 0.35 * (sf ** 2.2)
+                r_pts.append(np.array([ox + ca * rr_out, yy_r, oz + sa * rr_out], np.float32))
+                r_rads.append(max(0.022, r_base * 0.24 * (1.0 - 0.35 * sf)))
+            push_tube(*_sweep_tube(np.asarray(r_pts, np.float32), np.asarray(r_rads, np.float32), n_sides=8, uv_u_scale=1.0, uv_v_scale=1.0, ao_base=0.56))
+    else:
+        # Gnarled 3D surface buttress root flares (dramatic massive buttresses for Coast Redwood!)
+        n_butt = int(rng.integers(6, 9)) if species == "coast_redwood" else int(rng.integers(4, 7))
+        butt_base_az = float(rng.uniform(0.0, 2.0 * math.pi))
+        for bi in range(n_butt):
+            az = butt_base_az + bi * (2.0 * math.pi / n_butt) + float(rng.uniform(-0.32, 0.32))
+            b_len = r_base * float(rng.uniform(2.8, 4.4) if species == "coast_redwood" else rng.uniform(2.2, 3.6))
+            b_h0 = r_base * float(rng.uniform(2.0, 3.2) if species == "coast_redwood" else rng.uniform(1.4, 2.4))
+            b_r0 = r_base * float(rng.uniform(0.36, 0.52))
+            bend_a = float(rng.uniform(-0.32, 0.32))
+            r_pts, r_rads = [], []
+            for s_i in range(6):
+                sf = s_i / 5.0
+                ang_s = az + bend_a * (sf ** 1.4)
+                rad_out = r_base * 0.55 + sf * b_len
+                y_r = oy + b_h0 * ((1.0 - sf) ** 1.95) - 0.12 * (sf ** 1.5)
+                r_pts.append(np.array([ox + math.cos(ang_s) * rad_out, y_r, oz + math.sin(ang_s) * rad_out], dtype=np.float32))
+                r_rads.append(max(0.022, b_r0 * ((1.0 - 0.78 * sf) ** 1.15)))
+            push_tube(*_sweep_tube(np.asarray(r_pts, np.float32), np.asarray(r_rads, np.float32), n_sides=8, uv_u_scale=1.0, uv_v_scale=0.9, ao_base=0.58, tint_rgb=wood_tint))
 
-    # Extract maximal smooth branch chains (always following thickest child at forks -> continuous wood grain!)
+    # Extract maximal Chaikin-smoothed branch chains
     for start_i in range(1, N):
         if visited[start_i]:
             continue
@@ -479,71 +753,79 @@ def build_species_tree(
         c_pts = np.asarray([nodes_pos[k] for k in chain], dtype=np.float32)
         c_rads = np.asarray([rads[k] for k in chain], dtype=np.float32)
         c_rads[0] = min(c_rads[0], c_rads[1] * 1.25)
-        # Chaikin corner-cutting spline pass -> silky smooth natural wood limbs (zero angular polyline kinks!)
         if len(c_pts) >= 3:
-            sp = [c_pts[0]]
-            sr = [c_rads[0]]
+            sp, sr = [c_pts[0]], [c_rads[0]]
             for ci in range(len(c_pts) - 1):
-                p_a, p_b = c_pts[ci], c_pts[ci + 1]
-                r_a, r_b = c_rads[ci], c_rads[ci + 1]
+                p_a, p_b, r_a, r_b = c_pts[ci], c_pts[ci + 1], c_rads[ci], c_rads[ci + 1]
                 if ci > 0:
-                    sp.append(0.75 * p_a + 0.25 * p_b)
-                    sr.append(0.75 * r_a + 0.25 * r_b)
+                    sp.append(0.75 * p_a + 0.25 * p_b); sr.append(0.75 * r_a + 0.25 * r_b)
                 if ci < len(c_pts) - 2:
-                    sp.append(0.25 * p_a + 0.75 * p_b)
-                    sr.append(0.25 * r_a + 0.75 * r_b)
-            sp.append(c_pts[-1])
-            sr.append(c_rads[-1])
+                    sp.append(0.25 * p_a + 0.75 * p_b); sr.append(0.25 * r_a + 0.75 * r_b)
+            sp.append(c_pts[-1]); sr.append(c_rads[-1])
             c_pts = np.asarray(sp, dtype=np.float32)
             c_rads = np.asarray(sr, dtype=np.float32)
         n_s = 10 if float(c_rads[0]) > 0.055 else (8 if float(c_rads[0]) > 0.025 else 6)
-        push_tube(*_sweep_tube(c_pts, c_rads, n_sides=n_s, uv_u_scale=1.0, uv_v_scale=0.88, ao_base=0.64))
+        push_tube(*_sweep_tube(c_pts, c_rads, n_sides=n_s, uv_u_scale=1.0, uv_v_scale=0.88, ao_base=0.64, tint_rgb=wood_tint))
 
-    # 5. Dense Sun-Calibrated Botanical Foliage Bough Placement along Colonized Terminal & Mid-Crown Shoots!
+    # 5. Botanical Foliage Bough Placement along Colonized Terminal & Mid-Crown Shoots!
     boughs: list[tuple[int, list[float], list[float], float]] = []
-    for i in range(n_trunk, N):
-        p = nodes_pos[i]
-        d = nodes_dir[i]
-        h_u = float(np.clip((p[1] - oy - H * crown_start) / max(H * (1.0 - crown_start), 0.5), 0.0, 1.0))
-        is_tip = len(children[i]) == 0
-        if species == "ponderosa_pine":
-            n_cl = 4 if is_tip else (2 if len(children[i]) <= 1 else (1 if (i % 2 == 0) else 0))
-            for k_c in range(n_cl):
-                j_dir = _norm(d + np.array([float(rng.uniform(-0.62, 0.62)), float(rng.uniform(0.02, 0.48)), float(rng.uniform(-0.62, 0.62))], dtype=np.float32))
-                j_pos = p + j_dir * float(rng.uniform(-0.22, 0.26))
-                scl = bough_scale_base * 1.16 * float(rng.uniform(0.92, 1.38)) * (1.06 - 0.18 * h_u)
-                boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
-        elif species == "incense_cedar":
-            n_cl = 3 if is_tip else (2 if len(children[i]) <= 1 else 1)
-            for _ in range(n_cl):
-                j_dir = _norm(d + np.array([float(rng.uniform(-0.48, 0.48)), float(rng.uniform(-0.22, 0.18)), float(rng.uniform(-0.48, 0.48))], dtype=np.float32))
-                j_pos = p + j_dir * float(rng.uniform(-0.14, 0.18))
-                scl = bough_scale_base * float(rng.uniform(0.90, 1.32)) * (1.06 - 0.20 * h_u)
-                boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
-        else:
-            n_cl = 1 if (is_tip or (len(children[i]) == 1 and (i % 2 == 0))) else 0
-            for _ in range(n_cl):
-                j_dir = _norm(d + np.array([float(rng.uniform(-0.35, 0.35)), float(rng.uniform(0.0, 0.30)), float(rng.uniform(-0.35, 0.35))], dtype=np.float32))
-                scl = bough_scale_base * float(rng.uniform(0.85, 1.25)) * (1.02 - 0.16 * h_u)
-                boughs.append((int(rng.integers(0, n_protos)), p.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
+    if n_protos > 0:
+        for i in range(n_trunk, N):
+            p = nodes_pos[i]
+            d = nodes_dir[i]
+            h_u = float(np.clip((p[1] - oy - H * crown_start) / max(H * (1.0 - crown_start), 0.5), 0.0, 1.0))
+            is_tip = len(children[i]) == 0
+            if species == "ponderosa_pine":
+                n_cl = 4 if is_tip else (2 if len(children[i]) <= 1 else (1 if (i % 2 == 0) else 0))
+                for _ in range(n_cl):
+                    j_dir = _norm(d + np.array([float(rng.uniform(-0.62, 0.62)), float(rng.uniform(0.02, 0.48)), float(rng.uniform(-0.62, 0.62))], np.float32))
+                    j_pos = p + j_dir * float(rng.uniform(-0.22, 0.26))
+                    scl = bough_scale_base * 1.16 * float(rng.uniform(0.92, 1.38)) * (1.06 - 0.18 * h_u)
+                    boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
+            elif species in ("incense_cedar", "coast_redwood"):
+                n_cl = 3 if is_tip else (2 if len(children[i]) <= 1 else 1)
+                for _ in range(n_cl):
+                    j_dir = _norm(d + np.array([float(rng.uniform(-0.48, 0.48)), float(rng.uniform(-0.22, 0.14)), float(rng.uniform(-0.48, 0.48))], np.float32))
+                    j_pos = p + j_dir * float(rng.uniform(-0.14, 0.18))
+                    scl = bough_scale_base * float(rng.uniform(0.90, 1.32)) * (1.08 - 0.22 * h_u)
+                    boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
+            elif species == "weeping_willow":
+                # Hanging curtains drape vertically downward from outer arching crown branches!
+                if is_tip or (len(children[i]) == 1 and (i % 2 == 0)):
+                    # Keep willow curtain aligned upright (local -Z = horizontal outward, so hanging -Y curtains point straight down!)
+                    h_dir = _norm(np.array([d[0] + float(rng.uniform(-0.3, 0.3)), 0.05, d[2] + float(rng.uniform(-0.3, 0.3))], np.float32))
+                    scl = bough_scale_base * float(rng.uniform(0.95, 1.38))
+                    boughs.append((int(rng.integers(0, n_protos)), p.tolist(), _bough_quat_from_dir(h_dir, rng, roll_jitter=0.12), scl))
+            elif species == "savanna_acacia":
+                # Flat horizontal umbrella plates strictly across upper table crown!
+                if is_tip or (len(children[i]) == 1 and h_u > 0.55):
+                    h_dir = _norm(np.array([d[0] + float(rng.uniform(-0.4, 0.4)), 0.08, d[2] + float(rng.uniform(-0.4, 0.4))], np.float32))
+                    scl = bough_scale_base * float(rng.uniform(1.05, 1.48))
+                    boughs.append((int(rng.integers(0, n_protos)), p.tolist(), _bough_quat_from_dir(h_dir, rng, roll_jitter=0.18), scl))
+            else:
+                n_cl = 1 if (is_tip or (len(children[i]) == 1 and (i % 2 == 0))) else 0
+                for _ in range(n_cl):
+                    j_dir = _norm(d + np.array([float(rng.uniform(-0.35, 0.35)), float(rng.uniform(0.0, 0.30)), float(rng.uniform(-0.35, 0.35))], np.float32))
+                    scl = bough_scale_base * float(rng.uniform(0.88, 1.28)) * (1.02 - 0.16 * h_u)
+                    boughs.append((int(rng.integers(0, n_protos)), p.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
 
-    # Apex crown rosette ensuring full top silhouette
-    apex = nodes_pos[n_trunk - 1]
-    if species in ("ponderosa_pine", "incense_cedar"):
-        for k_ap in range(6):
-            az = k_ap * 2.39996 + float(rng.uniform(-0.2, 0.2))
-            ap_dir = _norm(np.array([0.48 * math.cos(az), 0.84, 0.48 * math.sin(az)], dtype=np.float32))
-            ap_p = apex + np.array([0.16 * math.cos(az), -0.22 + 0.12 * k_ap, 0.16 * math.sin(az)], dtype=np.float32)
-            boughs.append((int(rng.integers(0, n_protos)), ap_p.tolist(), _bough_quat_from_dir(ap_dir, rng), bough_scale_base * float(rng.uniform(0.80, 1.12))))
+        # Apex rosette for excurrent conifers
+        if species in ("ponderosa_pine", "incense_cedar", "coast_redwood"):
+            apex = nodes_pos[n_trunk - 1]
+            for k_ap in range(6):
+                az = k_ap * 2.39996 + float(rng.uniform(-0.2, 0.2))
+                ap_dir = _norm(np.array([0.48 * math.cos(az), 0.84, 0.48 * math.sin(az)], np.float32))
+                ap_p = apex + np.array([0.16 * math.cos(az), -0.22 + 0.12 * k_ap, 0.16 * math.sin(az)], np.float32)
+                boughs.append((int(rng.integers(0, n_protos)), ap_p.tolist(), _bough_quat_from_dir(ap_dir, rng), bough_scale_base * float(rng.uniform(0.80, 1.12))))
 
     return SpeciesTreeMesh(
-        species=species,
-        height_m=H,
-        dbh_m=dbh_m,
+        species=species, height_m=H, dbh_m=dbh_m,
         wood_pos=np.concatenate(pos_chunks, axis=0),
         wood_nrm=np.concatenate(nrm_chunks, axis=0),
         wood_uv=np.concatenate(uv_chunks, axis=0),
         wood_col=np.concatenate(col_chunks, axis=0),
         wood_idx=np.concatenate(idx_chunks, axis=0),
         boughs=boughs,
+        bark_key=bark_key,
+        foliage_key=fol_key,
     )

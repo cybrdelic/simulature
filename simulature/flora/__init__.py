@@ -1,8 +1,13 @@
-"""Botanical morphogenesis, tree biomechanics & pure-procedural 3D/Ada-OMM foliage synthesis."""
+"""Unified Biophysical Flora Morphogenesis, Supersampled Botanical Atlases & Non-Woody Plant Physics."""
 from simulature.flora.foliage import (
     build_botanical_bough_prototypes,
     build_understory_flora_prototypes,
     make_botanical_foliage_atlases,
+)
+from simulature.flora.botanical_atlases import (
+    build_global_bough_prototypes,
+    make_cactus_and_plant_pbr_maps,
+    make_global_tree_atlases,
 )
 from simulature.flora.crown_density import (
     CrownDensitySpec,
@@ -10,19 +15,36 @@ from simulature.flora.crown_density import (
     compute_crown_lai,
 )
 from simulature.flora.tree_builder import (
+    EXTENDED_TREE_SPECIES,
+    SIERRA_TREE_SPECIES,
     SUPPORTED_TREE_SPECIES,
+    TREE_MATERIAL_MAP,
     SpeciesTreeMesh,
     build_species_tree,
+)
+from simulature.flora.botanical_plants import (
+    SUPPORTED_BOTANICAL_PLANTS,
+    BiophysicalPlantMesh,
+    build_botanical_plant,
 )
 
 __all__ = [
     "build_botanical_bough_prototypes",
     "build_understory_flora_prototypes",
     "make_botanical_foliage_atlases",
+    "build_global_bough_prototypes",
+    "make_cactus_and_plant_pbr_maps",
+    "make_global_tree_atlases",
     "CrownDensitySpec",
     "SPECIES_CROWN_SPECS",
     "compute_crown_lai",
+    "SIERRA_TREE_SPECIES",
+    "EXTENDED_TREE_SPECIES",
     "SUPPORTED_TREE_SPECIES",
+    "TREE_MATERIAL_MAP",
     "SpeciesTreeMesh",
     "build_species_tree",
+    "SUPPORTED_BOTANICAL_PLANTS",
+    "BiophysicalPlantMesh",
+    "build_botanical_plant",
 ]

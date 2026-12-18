@@ -85,6 +85,54 @@ BARK_PRESETS = {
         "plate_scale": 11.0,
         "fissure_mm":  13.5,
     },
+    "coast_redwood": {
+        "outer_rgb":   (0.36, 0.18, 0.10),   # deep thick fibrous Sequoia sempervirens cinnamon-red ridges
+        "inner_rgb":   (0.48, 0.22, 0.11),   # bright terracotta-cinnamon freshly split fibrous inner bark
+        "fissure_rgb": (0.095, 0.048, 0.032),# very deep vertical protective fire-resistant furrows
+        "aniso_ratio": 8.2,                  # long sweeping vertical shredded fibrous ridges
+        "plate_scale": 11.0,
+        "fissure_mm":  26.0,
+    },
+    "quaking_aspen": {
+        "outer_rgb":   (0.76, 0.74, 0.68),   # chalky cream-white Populus tremuloides photosynthetic periderm!
+        "inner_rgb":   (0.58, 0.57, 0.50),   # greenish-tan waxy sub-periderm
+        "fissure_rgb": (0.10, 0.095, 0.088), # iconic black horizontal branch-scar eyes & basal checks
+        "aniso_ratio": 1.4,
+        "plate_scale": 18.0,
+        "fissure_mm":  7.5,
+    },
+    "savanna_acacia": {
+        "outer_rgb":   (0.31, 0.27, 0.22),   # sun-baked grey-brown furrowed Vachellia tortilis bark
+        "inner_rgb":   (0.38, 0.28, 0.19),   # warm ochre sub-bark
+        "fissure_rgb": (0.09, 0.075, 0.060), # deep longitudinal dry-season fissures
+        "aniso_ratio": 4.4,
+        "plate_scale": 15.0,
+        "fissure_mm":  18.5,
+    },
+    "red_mangrove": {
+        "outer_rgb":   (0.32, 0.26, 0.21),   # salt-weathered reddish-grey Rhizophora mangle intertidal cortex
+        "inner_rgb":   (0.42, 0.20, 0.14),   # tannin-rich red inner cortex
+        "fissure_rgb": (0.11, 0.085, 0.065), # tidal salt checks & pneumatophore lenticels
+        "aniso_ratio": 2.4,
+        "plate_scale": 16.5,
+        "fissure_mm":  11.0,
+    },
+    "weeping_willow": {
+        "outer_rgb":   (0.28, 0.26, 0.22),   # deeply interlacing braided diamond-ridge Salix bark
+        "inner_rgb":   (0.24, 0.21, 0.16),
+        "fissure_rgb": (0.085, 0.078, 0.065),
+        "aniso_ratio": 3.4,
+        "plate_scale": 14.5,
+        "fissure_mm":  19.5,
+    },
+    "japanese_red_maple": {
+        "outer_rgb":   (0.34, 0.33, 0.31),   # smooth sculptural grey-taupe Acer palmatum bark
+        "inner_rgb":   (0.28, 0.26, 0.23),
+        "fissure_rgb": (0.12, 0.11, 0.10),
+        "aniso_ratio": 1.8,
+        "plate_scale": 20.0,
+        "fissure_mm":  6.0,
+    },
 }
 
 
@@ -163,7 +211,7 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
     #       lenticel bands, pale crustose lichen thalli, and shallow lower-trunk checks (NOT pine jigsaw plates!)
     #     - California Fan Palm (Washingtonia filifera): monocot horizontal annular leaf-base abscission rings
     #       interlaced with coarse vertical vascular fiber bundles and vertical desiccation checks!
-    if recipe.species == "white_alder":
+    if recipe.species in ("white_alder", "quaking_aspen"):
         y, x = axes(R)
         x, y = x.roll(shift_px[0], 1), y.roll(shift_px[1], 0)
         width, height = recipe.trunk_circumference_mm, recipe.trunk_height_mm
@@ -234,13 +282,14 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
         )
         h_mm = _periodic_blur(h_mm, 0.18, 0.18)
 
-        # Smooth pale silver-ash / warm dove-grey alder periderm + crisp lenticels + papery peels + sage/pale-grey crustose lichens
-        c_periderm = torch.tensor([0.55, 0.53, 0.49], device=device) ** 2.2
-        c_band_dark = torch.tensor([0.33, 0.31, 0.27], device=device) ** 2.2
-        c_peel_pale = torch.tensor([0.66, 0.63, 0.56], device=device) ** 2.2
-        c_lent_lip = torch.tensor([0.50, 0.43, 0.34], device=device) ** 2.2
-        c_lent_slit = torch.tensor([0.13, 0.090, 0.062], device=device) ** 2.2
-        c_chk = torch.tensor([0.11, 0.095, 0.078], device=device) ** 2.2
+        # Smooth pale silver-ash alder OR chalk-white quaking aspen periderm + crisp lenticels + papery peels
+        is_aspen = (recipe.species == "quaking_aspen")
+        c_periderm = (torch.tensor([0.84, 0.82, 0.77], device=device) if is_aspen else torch.tensor([0.55, 0.53, 0.49], device=device)) ** 2.2
+        c_band_dark = (torch.tensor([0.62, 0.61, 0.54], device=device) if is_aspen else torch.tensor([0.33, 0.31, 0.27], device=device)) ** 2.2
+        c_peel_pale = (torch.tensor([0.90, 0.88, 0.83], device=device) if is_aspen else torch.tensor([0.66, 0.63, 0.56], device=device)) ** 2.2
+        c_lent_lip = (torch.tensor([0.28, 0.25, 0.21], device=device) if is_aspen else torch.tensor([0.50, 0.43, 0.34], device=device)) ** 2.2
+        c_lent_slit = (torch.tensor([0.07, 0.065, 0.058], device=device) if is_aspen else torch.tensor([0.13, 0.090, 0.062], device=device)) ** 2.2
+        c_chk = (torch.tensor([0.08, 0.075, 0.068], device=device) if is_aspen else torch.tensor([0.11, 0.095, 0.078], device=device)) ** 2.2
         c_lich_sage = torch.tensor([0.46, 0.51, 0.37], device=device) ** 2.2
         c_lich_pale = torch.tensor([0.64, 0.65, 0.58], device=device) ** 2.2
         c_prothallus = torch.tensor([0.18, 0.19, 0.16], device=device) ** 2.2
