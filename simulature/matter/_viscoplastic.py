@@ -83,7 +83,10 @@ def _multiscale(res: int, specs: list[tuple[int, int, float]], gen: torch.Genera
     w2 = 0.0
     for fx, fy, w in specs:
         grid = torch.randn((fy, fx), generator=gen, device=DEVICE, dtype=torch.float32)
-        acc = acc + w * _sample_periodic(grid, x, y)
+        # Random toroidal phase offset per octave breaks coherent Catmull-Rom grid-edge alignment at x=0 / y=0!
+        ox = float(torch.rand((), generator=gen, device=DEVICE).item())
+        oy = float(torch.rand((), generator=gen, device=DEVICE).item())
+        acc = acc + w * _sample_periodic(grid, x + ox, y + oy)
         w2 += w * w
     return acc / max(math.sqrt(w2), 1e-6)
 

@@ -1,6 +1,7 @@
 """Botanical morphogenesis, tree biomechanics & pure-procedural 3D/Ada-OMM foliage synthesis."""
 from simulature.flora.foliage import (
     build_botanical_bough_prototypes,
+    build_understory_flora_prototypes,
     make_botanical_foliage_atlases,
 )
 from simulature.flora.crown_density import (
@@ -16,6 +17,7 @@ from simulature.flora.tree_builder import (
 
 __all__ = [
     "build_botanical_bough_prototypes",
+    "build_understory_flora_prototypes",
     "make_botanical_foliage_atlases",
     "CrownDensitySpec",
     "SPECIES_CROWN_SPECS",

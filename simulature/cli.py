@@ -13,6 +13,8 @@ import torch
 from simulature.matter.wood import WoodRecipe, generate_wood_pbr, SPECIES_PRESETS
 from simulature.matter.bark import BarkRecipe, generate_bark_pbr, generate_bark_suite, BARK_PRESETS
 from simulature.matter.architectural import generate_surface_suite
+from simulature.matter.geology_soils import generate_geology_soil_suite
+from simulature.matter.masonry_metals import generate_masonry_metal_suite
 from simulature.climate.weather_fields import ClimateConfig, solve_climate_fields, apply_climate_weathering_to_pack
 from simulature.inverse.photo_to_physics import fit_photo_to_physics
 from simulature.validate.verify import audit
@@ -41,6 +43,7 @@ def _run_matter(args) -> None:
             finish=args.finish,
             wear_level=args.wear,
             drying_checks=args.checks,
+            spalting=args.spalting,
             seed=args.seed,
         )
         jobs.append((name, generate_wood_pbr, rec))
@@ -127,6 +130,7 @@ def main(argv: list[str] | None = None) -> None:
     pm.add_argument("--finish", choices=["raw", "oiled_varnish", "heavy_lacquer"], default="oiled_varnish")
     pm.add_argument("--wear", type=float, default=0.45)
     pm.add_argument("--checks", type=float, default=0.5)
+    pm.add_argument("--spalting", type=float, default=0.0, help="Volumetric fungal spalting intensity [0..1]")
     pm.add_argument("--knots", type=int, default=2)
     pm.add_argument("--flaking", type=float, default=0.55)
     pm.add_argument("--lichen", type=float, default=0.22)
@@ -145,14 +149,17 @@ def main(argv: list[str] | None = None) -> None:
     pw.add_argument("--years", type=float, default=40.0)
     pw.add_argument("--strength", type=float, default=1.0)
 
-    ps = sub.add_parser("surfaces", help="Generate the 9-pack 2K architectural & terrain surface suite")
+    ps = sub.add_parser("surfaces", help="Generate first-principles CUDA surface suites (architectural, geology, masonry, or all)")
     ps.add_argument("--out", type=Path, required=True)
+    ps.add_argument("--suite", choices=["arch", "geology", "masonry", "all"], default="arch")
+    ps.add_argument("--res", type=int, default=2048)
 
     pi = sub.add_parser("inverse", help="Differentiable Photo-to-Physics inverse material fit")
     pi.add_argument("--photo", type=Path, required=True)
     pi.add_argument("--out", type=Path, required=True)
     pi.add_argument("--steps", type=int, default=140)
     pi.add_argument("--res", type=int, default=1024)
+    pi.add_argument("--archetype", choices=["auto", "fissured", "granular", "masonry", "fibrous", "corroded"], default="auto")
     pi.add_argument("--wetness", type=float, default=0.0)
     pi.add_argument("--aging", type=float, default=0.0)
     pi.add_argument("--char", type=float, default=0.0)
@@ -163,7 +170,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "matter":
         _run_matter(args)
     elif args.cmd == "surfaces":
-        generate_surface_suite(args.out)
+        if args.suite in ("arch", "all"):
+            generate_surface_suite(args.out)
+        if args.suite in ("geology", "all"):
+            generate_geology_soil_suite(args.out, res=args.res)
+        if args.suite in ("masonry", "all"):
+            generate_masonry_metal_suite(args.out, res=args.res)
     elif args.cmd == "weather":
         yy, xx = np.meshgrid(np.linspace(-10.0, 10.0, 256), np.linspace(-10.0, 10.0, 256), indexing="ij")
         h_demo = (0.12 * yy + 0.6 * np.sin(xx * 0.45) * np.cos(yy * 0.35)).astype(np.float32)
@@ -179,6 +191,7 @@ def main(argv: list[str] | None = None) -> None:
             args.out,
             export_res=args.res,
             steps=args.steps,
+            archetype=args.archetype,
             wetness=args.wetness,
             aging=args.aging,
             char_intensity=args.char,

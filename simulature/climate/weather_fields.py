@@ -158,6 +158,10 @@ def solve_climate_fields(
     ).clamp(0.0, 1.0)
 
     sun_bleaching = (solar_aspect * (1.0 - 0.55 * soil_moisture) * (0.35 + 0.65 * years_f)).clamp(0.0, 1.0)
+    # Freeze-thaw spalling & morning frost/rime accumulation (peaks when cool, damp, and exposed!)
+    cold_factor = torch.sigmoid(torch.tensor((4.5 - cfg.mean_temp_c) * 0.45, device=device, dtype=torch.float32))
+    freeze_thaw = (cold_factor * soil_moisture.pow(0.85) * (0.35 + 0.65 * (1.0 - C)) * (0.35 + 0.65 * years_f)).clamp(0.0, 1.0)
+    frost_rime = (cold_factor * (1.0 - 0.72 * solar_aspect) * (0.45 + 0.55 * soil_moisture) * (0.40 + 0.60 * gust_exposure.clamp(0.0, 1.4))).clamp(0.0, 1.0)
     # Stream-power incision erosion estimate (meters over cfg.years)
     erosion_delta_m = (-0.018 * years_f * runoff_flux.pow(0.65) * slope.pow(1.15) * (1.0 - 0.68 * C)).clamp(-1.5, 0.0)
 
@@ -171,6 +175,8 @@ def solve_climate_fields(
         "moss_colonization": moss_colonization,
         "salt_corrosion": salt_corrosion,
         "sun_bleaching": sun_bleaching,
+        "freeze_thaw": freeze_thaw,
+        "frost_rime": frost_rime,
         "erosion_delta_m": erosion_delta_m,
     }
 
@@ -237,13 +243,15 @@ def _simulate_odla_moss_cushions(
         grow = 0.28 * biomass * (1.0 - biomass) * nutrient
         biomass = (biomass + 0.22 * lap + grow - 0.045 * biomass * (1.0 - nutrient).clamp_min(0.0)).clamp(0.0, 1.0)
 
-    # Upsample discrete colony footprints & couple with crisp velvety micro-leaflet relief!
+    # Upsample discrete colony footprints & couple with crisp velvety micro-leaflet gametophyte tufts!
     col_hi = F.interpolate(biomass[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
-    micro_tuft = _periodic_weather_fbm(H, W, [(42, 0.34), (110, 0.38), (240, 0.28)], seed=4159, device=device)
-    # Sharp lobed colony edge + plump hemispherical cushion dome (0..3.6 mm) + tiny leafy velvet sprouts
-    edge = torch.sigmoid((col_hi + 0.22 * (micro_tuft - 0.5) - 0.22) * 14.0) * (moss_drive > 0.02).float()
-    cushion_cov = (edge * (0.45 + 0.55 * torch.sqrt(col_hi.clamp_min(1e-5)))).clamp(0.0, 0.96)
-    moss_h_mm = cushion_cov * (1.8 + 1.8 * micro_tuft)
+    micro_tuft = _periodic_weather_fbm(H, W, [(48, 0.30), (128, 0.36), (290, 0.34)], seed=4159, device=device)
+    fuzz_grain = _periodic_weather_fbm(H, W, [(180, 0.45), (380, 0.55)], seed=4181, device=device)
+    # Plump hemispherical cushions (0..4.8 mm) with lobed velvet borders rather than thin green spiderweb veins!
+    edge = torch.sigmoid((col_hi + 0.24 * (micro_tuft - 0.45) - 0.16) * 16.0) * (moss_drive > 0.015).float()
+    cushion_dome = torch.sqrt(col_hi.clamp_min(1e-5))
+    cushion_cov = (edge * (0.58 + 0.42 * cushion_dome)).clamp(0.0, 0.98)
+    moss_h_mm = cushion_cov * (2.4 + 2.1 * micro_tuft + 0.75 * fuzz_grain)
     return cushion_cov, moss_h_mm
 
 
@@ -285,40 +293,65 @@ def apply_climate_weathering(
     silver_warm = torch.tensor([0.52, 0.49, 0.45], device=device).view(1, 1, 3) ** 2.2
     bleached = torch.lerp(alb, 0.55 * luma + 0.45 * silver_warm, (0.42 * bleach * (1.0 - 0.6 * moist)).clamp(0.0, 0.65).unsqueeze(-1))
 
-    # 2. Porous moisture darkening (Beer-Lambert internal reflections) + water-film gloss drop
-    wet_darken = torch.pow(bleached.clamp_min(1e-4), 1.0 + 0.68 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1))
-    wet_albedo = torch.lerp(bleached, wet_darken * (1.0 - 0.28 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1)), moist.clamp(0.0, 1.0).unsqueeze(-1))
+    # 2. Porosity-aware moisture darkening + CONCAVE-ONLY puddle menisci (zero uniform obsidian mirror!)
+    crev_conc = (1.0 - ao_t).clamp(0.0, 1.0)
+    micro_dep = _periodic_weather_fbm(H, W, [(12, 0.45), (36, 0.35), (96, 0.20)], seed=4093, device=device)
+    # Standing water puddles pool strictly inside concave troughs with crisp capillary shore rims
+    puddle_mask = torch.sigmoid(((water_film * 1.15 + 0.45 * crev_conc - 0.48 * micro_dep) - 0.36) * 14.0) * (water_film > 0.04).float()
+    capillary_rim = torch.sigmoid(((water_film * 1.15 + 0.45 * crev_conc - 0.48 * micro_dep) - 0.22) * 10.0) * (1.0 - puddle_mask)
+    damp_w = (moist * 0.65 + 0.45 * capillary_rim + 0.65 * puddle_mask).clamp(0.0, 1.0)
+    wet_darken = torch.pow(bleached.clamp_min(1e-4), 1.0 + 0.62 * porosity * damp_w.unsqueeze(-1))
+    wet_albedo = torch.lerp(bleached, wet_darken * (1.0 - 0.24 * porosity * damp_w.unsqueeze(-1)), damp_w.unsqueeze(-1))
 
-    # 3. Desbenoit ODLA 3D Bryophyte Moss Cushion Growth (real 3D tuft height + velvety color gradient!)
+    # 3. Desbenoit ODLA 3D Bryophyte Moss Cushions + Co-Occurring Crustose Lichen Rosettes!
     if float(moss.max().item()) > 1e-4:
         moss_w, moss_h_mm = _simulate_odla_moss_cushions(moss, ao_t, device)
     else:
         moss_w = torch.zeros_like(moss)
         moss_h_mm = torch.zeros_like(moss)
-    moss_tip = (moss_h_mm / 3.2).clamp(0.0, 1.0)
-    moss_deep = torch.tensor([0.075, 0.145, 0.036], device=device).view(1, 1, 3) ** 2.2   # shadowed cushion base
-    moss_mid  = torch.tensor([0.165, 0.265, 0.068], device=device).view(1, 1, 3) ** 2.2   # healthy chlorophyll olive
-    moss_sun  = torch.tensor([0.335, 0.390, 0.125], device=device).view(1, 1, 3) ** 2.2   # sunlit velvety moss tips
+    moss_tip = (moss_h_mm / 4.2).clamp(0.0, 1.0)
+    moss_deep = torch.tensor([0.055, 0.110, 0.024], device=device).view(1, 1, 3) ** 2.2   # deep damp peat base
+    moss_mid  = torch.tensor([0.165, 0.285, 0.058], device=device).view(1, 1, 3) ** 2.2   # lush chlorophyll cushion
+    moss_sun  = torch.tensor([0.395, 0.465, 0.115], device=device).view(1, 1, 3) ** 2.2   # bright sunlit yellow-green tips
     moss_col = torch.where(
-        (moss_tip < 0.55)[..., None],
-        torch.lerp(moss_deep, moss_mid, (moss_tip / 0.55).clamp(0, 1)[..., None]),
-        torch.lerp(moss_mid, moss_sun, ((moss_tip - 0.55) / 0.45).clamp(0, 1)[..., None]),
+        (moss_tip < 0.52)[..., None],
+        torch.lerp(moss_deep, moss_mid, (moss_tip / 0.52).clamp(0, 1)[..., None]),
+        torch.lerp(moss_mid, moss_sun, ((moss_tip - 0.52) / 0.48).clamp(0, 1)[..., None]),
     )
-    weathered = torch.lerp(wet_albedo, moss_col, moss_w.unsqueeze(-1))
+    # Companion crustose pale-sage / silver-ochre lichen thalli growing on exposed stone shoulders adjacent to moss!
+    lich_f = _periodic_weather_fbm(H, W, [(16, 0.40), (48, 0.36), (140, 0.24)], seed=4199, device=device)
+    lich_drive = (moss * 1.45 * ao_t * (1.0 - moss_w)).clamp(0.0, 1.0)
+    lichen_w = (torch.sigmoid((lich_f - 0.58) * 16.0) * (lich_drive > 0.06).float() * (0.45 + 0.55 * lich_drive)).clamp(0.0, 0.78)
+    lichen_rim = torch.exp(-((lich_f - 0.58) / 0.032) ** 2) * (lich_drive > 0.06).float() * 0.42
+    c_lich = torch.tensor([0.56, 0.60, 0.46], device=device).view(1, 1, 3) ** 2.2
+    c_lrim = torch.tensor([0.18, 0.19, 0.15], device=device).view(1, 1, 3) ** 2.2
+    weathered = torch.lerp(wet_albedo, c_lrim, lichen_rim[..., None])
+    weathered = torch.lerp(weathered, c_lich, lichen_w[..., None])
+    weathered = torch.lerp(weathered, moss_col, moss_w.unsqueeze(-1))
 
-    # 4. Dorsey Capillary Evaporation Crystalline Salt Efflorescence (nucleates around pores & high-curvature ridges!)
-    salt_micro = _periodic_weather_fbm(H, W, [(16, 0.28), (48, 0.38), (128, 0.34)], seed=4207, device=device)
-    # Capillary evaporation accelerates along pore rims (local gradient of AO!) and windward exposed ridges
+    # 4. Coastal Salt-Spray Subflorescence Blistering, Spalled Mortar, Rainwater Runnels & Fastener Rust Bleed!
+    salt_micro = _periodic_weather_fbm(H, W, [(18, 0.28), (56, 0.38), (160, 0.34)], seed=4207, device=device)
+    streak_n = _periodic_weather_fbm(H, W, [(24, 0.50), (72, 0.50)], seed=4231, device=device)
+    # Vertical gravity drip streaks (blurred vertically along Y)
+    drip_streak = _gauss_blur(streak_n, sigma=1.2)
     ao_lap = (
         torch.roll(ao_t, 1, dims=0) + torch.roll(ao_t, -1, dims=0)
         + torch.roll(ao_t, 1, dims=1) + torch.roll(ao_t, -1, dims=1) - 4.0 * ao_t
     ).abs()
     pore_rim = (ao_lap * 14.0).clamp(0.0, 1.0)
-    cryst_bloom = torch.sigmoid((salt_micro + 0.35 * pore_rim - 0.44) * 7.5)
-    salt_w = (salt * (0.38 + 0.62 * ao_t) * (0.35 + 1.15 * cryst_bloom) * 0.68).clamp(0.0, 0.86)
-    salt_h_mm = salt_w * (0.45 + 0.85 * salt_micro)
-    salt_col = torch.tensor([0.88, 0.87, 0.83], device=device).view(1, 1, 3) ** 2.2
-    out_alb = torch.lerp(weathered, salt_col, salt_w.unsqueeze(-1)).clamp(0.0, 1.0)
+    cryst_bloom = torch.sigmoid((salt_micro + 0.35 * pore_rim - 0.44) * 8.0)
+    salt_w = (salt * (0.38 + 0.62 * ao_t) * (0.35 + 1.15 * cryst_bloom) * 0.72).clamp(0.0, 0.88)
+    # Subflorescence crystal expansion blisters & spalls outer plaster/paint, exposing warmer sandy substrate beneath!
+    spall_p = torch.sigmoid((salt_micro - 0.66) * 14.0) * (salt > 0.16).float() * salt.clamp(0.0, 1.0)
+    drip_stain = (salt * torch.sigmoid((drip_streak - 0.54) * 9.0) * 0.48).clamp(0.0, 0.55)
+    salt_h_mm = salt_w * (0.55 + 0.95 * salt_micro) - spall_p * 1.85 + lichen_w * 0.35
+
+    salt_col = torch.tensor([0.91, 0.90, 0.85], device=device).view(1, 1, 3) ** 2.2
+    spall_mortar = torch.tensor([0.44, 0.36, 0.27], device=device).view(1, 1, 3) ** 2.2
+    rust_runnel = torch.tensor([0.32, 0.16, 0.085], device=device).view(1, 1, 3) ** 2.2
+    out_alb = torch.lerp(weathered, spall_mortar, (spall_p * 0.72)[..., None])
+    out_alb = torch.lerp(out_alb, rust_runnel, (drip_stain * 0.55)[..., None])
+    out_alb = torch.lerp(out_alb, salt_col, (salt_w * (1.0 - 0.6 * spall_p)).unsqueeze(-1)).clamp(0.0, 1.0)
 
     # 5. Physical 3D Height Displacement -> Tangent Normal Perturbation (RNM) + Cushion Self-Occlusion AO!
     delta_h_mm = moss_h_mm + salt_h_mm
@@ -334,13 +367,14 @@ def apply_climate_weathering(
         if base_n.max() > 1.5:
             base_n = base_n / 255.0
         bn = base_n * 2.0 - 1.0
-        # Reoriented Normal Mapping (RNM) combines substrate relief with 3D moss/salt crystal normals!
         t = torch.stack([bn[..., 0], bn[..., 1], bn[..., 2] + 1.0], dim=-1)
         u = torch.stack([-dn[..., 0], -dn[..., 1], dn[..., 2]], dim=-1)
         dot_tu = (t * u).sum(dim=-1, keepdim=True)
         rnm = t * (dot_tu / t[..., 2:3].clamp_min(1e-4)) - u
-        # Thick moss cushions blanket underlying stone normals smoothly while thin salt follows substrate
-        rnm = torch.lerp(rnm, dn, (moss_w * 0.72).clamp(0.0, 0.80)[..., None])
+        rnm = torch.lerp(rnm, dn, (moss_w * 0.78).clamp(0.0, 0.84)[..., None])
+        # Smooth flat water-surface meniscus normal inside standing puddles ONLY
+        flat_n = torch.tensor([0.0, 0.0, 1.0], device=device).view(1, 1, 3)
+        rnm = torch.lerp(rnm, flat_n, (puddle_mask * 0.90)[..., None])
         rnm = rnm / torch.linalg.norm(rnm, dim=-1, keepdim=True).clamp_min(1e-5)
         out_nrm = (rnm * 0.5 + 0.5).clamp(0.0, 1.0)
     else:
@@ -348,14 +382,15 @@ def apply_climate_weathering(
 
     # Cushion contact shadow AO: raised moss pads cast real ambient occlusion around their base margins!
     h_blur = _gauss_blur(delta_h_mm, sigma=max(1.5, float(H) / 180.0))
-    pad_ao = torch.exp(-(h_blur - delta_h_mm).clamp_min(0.0) * 0.42).clamp(0.42, 1.0)
-    out_ao = (ao_t * pad_ao * (1.0 - 0.14 * moss_w * (1.0 - moss_tip))).clamp(0.05, 1.0)
-    # Couple cushion contact shadow subtly into albedo crevices
+    pad_ao = torch.exp(-(h_blur - delta_h_mm).clamp_min(0.0) * 0.45).clamp(0.38, 1.0)
+    out_ao = (ao_t * pad_ao * (1.0 - 0.16 * moss_w * (1.0 - moss_tip))).clamp(0.05, 1.0)
     out_alb = (out_alb * (0.76 + 0.24 * pad_ao[..., None])).clamp(0.0, 1.0)
 
-    wet_rgh = torch.lerp(rgh, (rgh * 0.30).clamp(0.04, 0.35), (0.65 * moist + 0.75 * water_film).clamp(0.0, 1.0))
-    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.94), moss_w * 0.85)
-    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.91), salt_w * 0.72).clamp(0.03, 0.99)
+    # Porosity-calibrated wet roughness: merely damp stone stays satin (0.36-0.55); ONLY concave puddles drop to 0.06!
+    damp_rgh = torch.lerp(rgh, (rgh * 0.52).clamp(0.24, 0.58), damp_w)
+    wet_rgh = torch.lerp(damp_rgh, torch.full_like(rgh, 0.06), puddle_mask)
+    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.95), moss_w * 0.88)
+    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.92), (salt_w * 0.72 + lichen_w * 0.55).clamp(0.0, 0.92)).clamp(0.05, 0.99)
 
     return {
         "albedo_lin": out_alb,
@@ -364,8 +399,11 @@ def apply_climate_weathering(
         "ao": out_ao,
         "delta_h_mm": delta_h_mm,
         "moss_mask": moss_w,
+        "lichen_mask": lichen_w,
         "salt_mask": salt_w,
-        "wet_mask": moist.clamp(0.0, 1.0),
+        "spall_mask": spall_p,
+        "puddle_mask": puddle_mask,
+        "wet_mask": damp_w.clamp(0.0, 1.0),
     }
 
 
@@ -417,4 +455,141 @@ def apply_climate_weathering_to_pack(
         "mean_wet": round(float(res["wet_mask"].mean().item()), 4),
         "mean_roughness_before": round(float(rgh.mean()), 4),
         "mean_roughness_after": round(float(rgh_out.mean()), 4),
+    }
+
+
+def simulate_snowpack_accumulation(
+    height_m: np.ndarray | torch.Tensor,
+    climate_fields: dict[str, torch.Tensor],
+    *,
+    snow_depth_m: float = 1.25,
+    freezing_frac: float = 0.28,
+    wind_drift: float = 0.72,
+    solar_melt: float = 0.38,
+    cell_size_m: float = 0.50,
+) -> dict[str, torch.Tensor]:
+    """GPU wind-drifted snowpack, avalanche shedding & solar-aspect ablation solver.
+
+    Models elevation lapse-rate freezing line, steep-cliff avalanche sloughing (>38 deg),
+    windward scour -> leeward cornice drift advection, and south-slope solar meltwater slush.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    H = torch.as_tensor(np.ascontiguousarray(height_m, dtype=np.float32) if isinstance(height_m, np.ndarray) else height_m, dtype=torch.float32, device=device)
+    ny, nx = H.shape
+
+    def _fit(t: torch.Tensor) -> torch.Tensor:
+        t = t.to(device=device, dtype=torch.float32)
+        if t.shape != (ny, nx):
+            t = F.interpolate(t[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
+        return t
+
+    wx = _fit(climate_fields["wind_x"])
+    wy = _fit(climate_fields["wind_y"])
+    gust = _fit(climate_fields["gust_exposure"])
+
+    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    dh_dx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(cell_size_m, 1e-3))
+    dh_dy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(cell_size_m, 1e-3))
+    slope = torch.sqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1e-8)
+    slope_deg = torch.atan(slope) * (180.0 / math.pi)
+    # Normal vector for solar aspect insolation (south-facing slopes +Y receive more sun -> faster melt!)
+    inv_l = torch.rsqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1.0)
+    n_south = (-dh_dy * inv_l).clamp(-1.0, 1.0)
+
+    h_min = H.min()
+    h_span = (H.max() - h_min).clamp_min(1e-4)
+    h_norm = (H - h_min) / h_span
+
+    # 1. Elevation thermal accumulation factor (temperature drops with altitude -> freezing line at freezing_frac)
+    elev_acc = torch.sigmoid((h_norm - freezing_frac) * 10.5)
+    # 2. Steep rock-face avalanche shedding (cliffs > 36-50 deg slough snow into talus hollows)
+    hold_frac = 1.0 - torch.sigmoid((slope_deg - 38.0) * 0.24)
+    # 3. Wind-leeward drift deposition vs windward ridge scour (dot(wind, grad H) < 0 -> leeward shelter!)
+    w_mag = torch.sqrt(wx * wx + wy * wy + 1e-6)
+    lee_shelter = (-(wx * dh_dx + wy * dh_dy) / (w_mag * (slope + 0.35))).clamp(-1.0, 1.0)
+    # Curvature concavity collects deep snowdrifts
+    h_sm = _gauss_blur(H, sigma=max(2.0, nx / 40.0))
+    concavity = ((h_sm - H) / h_span.clamp_min(0.25) * 6.0).clamp(-1.0, 1.5)
+    drift_mult = (1.0 + wind_drift * (0.62 * lee_shelter + 0.48 * concavity - 0.58 * gust)).clamp(0.08, 2.35)
+
+    # 4. Solar aspect ablation (south-facing slopes melt faster than shaded north couloirs!)
+    solar_loss = (solar_melt * (0.55 + 0.45 * n_south) * (1.15 - 0.75 * h_norm)).clamp(0.0, 1.2)
+    snow_d = (snow_depth_m * elev_acc * hold_frac * drift_mult - snow_depth_m * solar_loss * 0.75).clamp_min(0.0)
+
+    # Iterative wind-drift smoothing + avalanche talus redistribution (10 GPU steps)
+    for _ in range(10):
+        sn_p = F.pad(snow_d[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+        lap_s = 0.25 * (sn_p[1:-1, 2:] + sn_p[1:-1, :-2] + sn_p[2:, 1:-1] + sn_p[:-2, 1:-1]) - snow_d
+        # Advect slightly downwind & shed from steep faces
+        snow_d = (snow_d + 0.22 * lap_s * (0.35 + 0.65 * wind_drift)).clamp_min(0.0) * (0.12 + 0.88 * hold_frac)
+
+    snow_mask = (1.0 - torch.exp(-snow_d / max(0.08, snow_depth_m * 0.16))).clamp(0.0, 1.0)
+    # Wind-scoured exposed snow crusts harden into glazed ice; melting fringes produce wet dark slush!
+    ice_crust = (snow_mask * torch.sigmoid((gust - 0.42) * 8.0)).clamp(0.0, 1.0)
+    slush_melt = (torch.exp(-((snow_mask - 0.32) / 0.22) ** 2) * (solar_melt > 0.15) * (0.4 + 0.6 * solar_loss)).clamp(0.0, 1.0)
+
+    return {
+        "snow_depth_m": snow_d,
+        "snow_mask": snow_mask,
+        "ice_crust_mask": ice_crust,
+        "slush_melt_mask": slush_melt,
+        "height_with_snow_m": H + snow_d * 0.45,
+    }
+
+
+def synthesize_water_pbr(
+    water_depth_m: np.ndarray | torch.Tensor,
+    flow_accum: np.ndarray | torch.Tensor,
+    height_m: np.ndarray | torch.Tensor,
+    cell_dx: float,
+    *,
+    tex_res: int = 512,
+    turbidity: float = 0.18,
+    seed: int = 515,
+) -> dict[str, np.ndarray]:
+    """First-principles shallow-water optical Beer-Lambert absorption, flow ripples & Froude riffle foam PBR."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    WD = torch.as_tensor(np.ascontiguousarray(water_depth_m, dtype=np.float32) if isinstance(water_depth_m, np.ndarray) else water_depth_m, dtype=torch.float32, device=device)
+    FL = torch.as_tensor(np.ascontiguousarray(flow_accum, dtype=np.float32) if isinstance(flow_accum, np.ndarray) else flow_accum, dtype=torch.float32, device=device)
+    H = torch.as_tensor(np.ascontiguousarray(height_m, dtype=np.float32) if isinstance(height_m, np.ndarray) else height_m, dtype=torch.float32, device=device)
+
+    wd_hi = F.interpolate(WD[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0].clamp_min(0.0)
+    fl_hi = F.interpolate(FL[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0].clamp_min(0.0)
+    h_hi = F.interpolate(H[None, None], size=(tex_res, tex_res), mode="bicubic", align_corners=False)[0, 0]
+
+    dx_hi = cell_dx * (float(H.shape[1]) / float(tex_res))
+    hp = F.pad(h_hi[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    gx = (hp[1:-1, 2:] - hp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
+    gy = (hp[2:, 1:-1] - hp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    slope = torch.sqrt(gx * gx + gy * gy + 1e-8)
+
+    # Beer-Lambert spectral attenuation: red absorbs 5x faster than blue-cyan in clear alpine snowmelt!
+    sigma_rgb = torch.tensor([0.52 + 0.65 * turbidity, 0.16 + 0.42 * turbidity, 0.08 + 0.35 * turbidity], device=device).view(1, 1, 3)
+    depth_eff = (wd_hi / wd_hi.quantile(0.98).clamp_min(1e-4)).clamp(0.0, 2.5) * 1.65
+    trans = torch.exp(-depth_eff[..., None] * sigma_rgb).clamp(0.04, 1.0)
+    c_bed = torch.tensor([0.24, 0.21, 0.17], device=device).view(1, 1, 3) ** 2.2
+    c_deep = torch.tensor([0.025, 0.095, 0.145], device=device).view(1, 1, 3) ** 2.2 * (1.0 - 0.35 * turbidity) + torch.tensor([0.09, 0.10, 0.06], device=device).view(1, 1, 3) ** 2.2 * turbidity
+    water_alb = c_bed * trans + c_deep * (1.0 - trans)
+
+    # Aerated whitewater riffle foam where fast flow crosses steep rocky steps (proxy for Froude number > 0.7)
+    fl_n = fl_hi / fl_hi.quantile(0.97).clamp_min(1e-4)
+    rip = _periodic_weather_fbm(tex_res, tex_res, [(22, 0.45), (64, 0.35), (160, 0.20)], seed=seed, device=device)
+    foam = (torch.sigmoid((slope * fl_n * 3.8 + 0.45 * rip - 0.82) * 9.0) * (depth_eff > 0.12).float()).clamp(0.0, 0.92)
+    c_foam = torch.tensor([0.82, 0.84, 0.86], device=device).view(1, 1, 3) ** 2.2
+    water_alb = torch.lerp(water_alb, c_foam, foam[..., None])
+
+    # Capillary flow-aligned ripple normal perturbation
+    rp = F.pad(rip[None, None], (1, 1, 1, 1), mode="circular")[0, 0]
+    rx = (rp[1:-1, 2:] - rp[1:-1, :-2]) * (0.28 + 0.55 * foam)
+    ry = (rp[2:, 1:-1] - rp[:-2, 1:-1]) * (0.28 + 0.55 * foam)
+    inv_r = torch.rsqrt(rx * rx + ry * ry + 1.0)
+    nrm = (0.5 + 0.5 * torch.stack([-rx * inv_r, ry * inv_r, inv_r], dim=-1)).clamp(0.0, 1.0)
+    rgh = (0.05 + 0.52 * foam + 0.06 * rip.clamp(0, 1)).clamp(0.04, 0.72)
+
+    return {
+        "albedo_lin": water_alb.detach().cpu().numpy().astype(np.float32),
+        "normal_gl": nrm.detach().cpu().numpy().astype(np.float32),
+        "roughness": rgh.detach().cpu().numpy().astype(np.float32),
+        "foam_mask": foam.detach().cpu().numpy().astype(np.float32),
+        "transmission": trans.detach().cpu().numpy().astype(np.float32),
     }

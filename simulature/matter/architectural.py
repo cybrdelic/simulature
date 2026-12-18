@@ -366,17 +366,17 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expan
     h_mm = (
         0.85 * macro
         + 0.32 * paste_mottle
-        + 0.24 * fine_crystal
-        + h_broom
-        + agg_tip * 0.65
-        + efflor * 0.38
-        - air_pits * 1.45
-        - spall_chip * 3.6
-        - joint_bevel * 1.6
+        + 0.26 * fine_crystal
+        + h_broom * 1.28
+        + agg_tip * 0.78
+        + efflor * 0.44
+        - air_pits * 1.55
+        - spall_chip * 3.8
+        - joint_bevel * 1.7
         - joint * 9.2
-        - hairline * 2.2
+        - hairline * 2.4
     )
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.30, hbao_strength=1.12, max_radius_mm=22.0)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.26, hbao_strength=1.16, max_radius_mm=22.0)
 
     # 6. Weathered Coastal California Hydrated Portland Concrete Albedo (linear RGB)
     c_dry = torch.tensor([0.43, 0.41, 0.37], device=DEVICE)
@@ -386,7 +386,7 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expan
     albedo = torch.lerp(albedo, c_laitance, (laitance_bleed * 0.28)[..., None])
 
     # Micro-contrast from raised Bingham paste burrs vs carved non-stationary bristle troughs
-    relief_mod = (h_broom * 0.10 + bristle_burr * 0.08 + fine_crystal * 0.07).clamp(-0.24, 0.24)
+    relief_mod = (h_broom * 0.14 + bristle_burr * 0.11 + fine_crystal * 0.08).clamp(-0.28, 0.28)
     albedo = albedo * (1.0 + relief_mod[..., None])
 
     # Exposed dark basalt/granite grit specks + deeply shadowed burst air voids
@@ -451,45 +451,47 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     E_s = (1.0 + 0.55 * flatness).clamp(0.7, 1.9)
     Gc_s = (1.45 + 0.42 * macro - 0.32 * (h_plaster / h_plaster.std().clamp_min(1e-3)).clamp(-1.5, 1.5)).clamp(0.55, 2.6)
     hairline, _ = solve_phase_field_fracture(
-        E_s, Gc_s, sim_res=192, strain_max=(0.52, 0.34, 0.12),
-        eq_iters=8, n_flaws=1, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=0.85, trace_steps=125,
+        E_s, Gc_s, sim_res=192, strain_max=(0.56, 0.38, 0.15),
+        eq_iters=8, n_flaws=2, gen=gen, out_res=res, tile_mm=tile_mm,
+        crack_width_mm=0.85, trace_steps=145,
     )
 
     h_mm = (
-        h_plaster * 1.18
-        + sand_grit * (0.86 * recess_w + 0.24)
-        - plowed_groove * 0.68
-        + plowed_berm * 0.85
-        + grain_bump * 0.78
-        - pinholes * 0.55
-        - hairline * 1.95
+        h_plaster * 1.32
+        + sand_grit * (1.05 * recess_w + 0.28)
+        - plowed_groove * 0.82
+        + plowed_berm * 0.98
+        + grain_bump * 0.90
+        - pinholes * 0.65
+        - hairline * 2.25
     )
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.28, hbao_strength=1.10, max_radius_mm=22.0)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.24, hbao_strength=1.18, max_radius_mm=22.0)
 
-    # 4. Warm Sun-Baked Lime-Cement Plaster Albedo + Gravity Rain-Drip Wash beneath Protruding Trowel Lips
-    warm_lime = torch.tensor([0.79, 0.75, 0.675], device=DEVICE)
-    cool_mineral = torch.tensor([0.63, 0.60, 0.545], device=DEVICE)
+    # 4. Warm Sun-Baked Lime-Cement Plaster Albedo + Silica Mineral Specks + Rain-Drip Wash beneath Trowel Lips
+    warm_lime = torch.tensor([0.79, 0.74, 0.655], device=DEVICE)
+    cool_mineral = torch.tensor([0.60, 0.57, 0.51], device=DEVICE)
     mottle = _smoothstep(-1.4, 1.4, macro * 0.60 + 0.48 * _multiscale(res, [(7, 7, 0.55), (19, 19, 0.45)], gen))
     albedo = torch.lerp(cool_mineral, warm_lime, mottle[..., None])
+    silica_glint = (torch.rand((res, res), generator=gen, device=DEVICE) > 0.965).float() * recess_w
 
     albedo = albedo * (
         1.0
-        + 0.060 * flatness[..., None]
-        + 0.070 * lip[..., None]
-        + 0.095 * sand_grit[..., None] * recess_w[..., None]
-        + 0.070 * plowed_berm[..., None]
-        + 0.065 * grain_bump[..., None]
-        - 0.12 * _smoothstep(0.18, 1.25, plowed_groove)[..., None]
-        - 0.11 * pinholes[..., None]
+        + 0.075 * flatness[..., None]
+        + 0.088 * lip[..., None]
+        + 0.115 * sand_grit[..., None] * recess_w[..., None]
+        + 0.085 * plowed_berm[..., None]
+        + 0.075 * grain_bump[..., None]
+        + 0.090 * silica_glint[..., None]
+        - 0.14 * _smoothstep(0.18, 1.25, plowed_groove)[..., None]
+        - 0.13 * pinholes[..., None]
     )
 
     rain_streak = _multiscale(res, [(22, 4, 0.55), (54, 9, 0.45)], gen)
     drip_src = _periodic_blur(lip, sigma_y=max(2.0, 16.0 * px_per_mm), sigma_x=max(0.8, 3.0 * px_per_mm))
-    drip_stain = _smoothstep(0.08, 0.42, drip_src) * _smoothstep(-0.2, 1.2, rain_streak) * 0.13
-    albedo = albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.48 * hairline[..., None]) * (0.56 + 0.44 * ao[..., None])
+    drip_stain = _smoothstep(0.08, 0.42, drip_src) * _smoothstep(-0.2, 1.2, rain_streak) * 0.16
+    albedo = albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.52 * hairline[..., None]) * (0.54 + 0.46 * ao[..., None])
 
-    rough = (0.91 - 0.19 * flatness + 0.06 * recess_w * sand_grit.clamp_min(0.0) + 0.05 * plowed_groove.clamp(0, 1)).clamp(0.60, 0.97)
+    rough = (0.91 - 0.22 * flatness - 0.36 * silica_glint + 0.06 * recess_w * sand_grit.clamp_min(0.0) + 0.05 * plowed_groove.clamp(0, 1)).clamp(0.42, 0.97)
     metal = torch.zeros_like(rough)
 
     _save_triplet(out_dir, "stucco_2k", albedo, normal, ao, rough, metal)
@@ -684,14 +686,14 @@ def gen_cast_iron(out_dir: Path, res: int = 1024, seed: int = 606):
     surf_col = torch.lerp(surf_col, c_magnetite * 1.15, (spall * 0.55)[..., None])
     albedo = surf_col * (1.0 - 0.50 * gas_pore[..., None]) * (0.50 + 0.50 * ao[..., None])
 
-    # Continuous physical metallic & roughness stratification (bare iron = 0.94 metallic; patina = partial; thick rust = 0.0!)
-    ox_dielectric = (thick_crust * 0.92 + thin_patina * 0.58 + bloom_w * 0.45).clamp(0.0, 1.0)
-    metallic = torch.lerp(0.62 + 0.32 * worn_bare, torch.zeros_like(worn_bare), ox_dielectric).clamp(0.0, 0.95)
+    # Continuous physical metallic & roughness stratification (bare abraded iron = 0.96 metallic, 0.18 rgh; mill-scale = 0.46; powdery rust = 0.96!)
+    ox_dielectric = (thick_crust * 0.94 + thin_patina * 0.56 + bloom_w * 0.52).clamp(0.0, 1.0)
+    metallic = torch.lerp(0.66 + 0.30 * worn_bare, torch.zeros_like(worn_bare), ox_dielectric).clamp(0.0, 0.96)
     rough = torch.lerp(
-        0.56 - 0.28 * worn_bare - 0.06 * wear_scuff * worn_bare,
-        0.82 + 0.13 * bloom_w + 0.05 * spall,
+        0.52 - 0.30 * worn_bare - 0.06 * wear_scuff * worn_bare,
+        0.80 + 0.16 * bloom_w + 0.06 * spall - 0.10 * curl_lip,
         ox_dielectric,
-    ).clamp(0.22, 0.96)
+    ).clamp(0.17, 0.97)
 
     _save_triplet(out_dir, "cast_iron_2k", albedo, normal, ao, rough, metallic)
     if torch.cuda.is_available():
@@ -771,8 +773,11 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
     albedo = torch.lerp(albedo, c_shell, shell_w[..., None])
     albedo = albedo * (0.68 + 0.32 * ao[..., None])
 
-    quartz_glint = (grain_u > 0.968).float() * (0.65 + 0.35 * crest_norm)
-    rough = (0.89 - 0.05 * crest_norm - 0.44 * quartz_glint - 0.12 * is_shell.float() + 0.04 * slip_mask).clamp(0.32, 0.96)
+    # Individual micro-facet quartz & biotite crystal glints (breaks plastic/carved-wax wave look under raking light!)
+    quartz_glint = (grain_u > 0.952).float() * (0.55 + 0.45 * crest_norm)
+    mica_glint = (grain_v > 0.985).float()
+    albedo = albedo * (1.0 + 0.16 * quartz_glint[..., None] + 0.24 * mica_glint[..., None]).clamp(0.0, 1.0)
+    rough = (0.91 - 0.05 * crest_norm - 0.62 * quartz_glint - 0.70 * mica_glint - 0.14 * is_shell.float() + 0.04 * slip_mask).clamp(0.16, 0.97)
     metal = torch.zeros_like(rough)
 
     _save_triplet(out_dir, "coastal_sand_2k", albedo, normal, ao, rough, metal)

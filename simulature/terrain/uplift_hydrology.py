@@ -228,76 +228,86 @@ def simulate_hydraulic_erosion_gpu(
     ny, nx = H.shape
     dx = max(0.5 * (cell_dx + cell_dy), 0.1)
 
-    # Seed subtle geological fracture heterogeneity so hydraulic rills branch dendritically!
+    # Seed stratified geological fracture & lithology hardness so rills branch dendritically (zero sawtooth bank comb!)
     gen = torch.Generator(device=device).manual_seed(1872)
     h_rock = torch.randn((ny, nx), generator=gen, device=device)
     k3 = torch.tensor([[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], device=device).view(1, 1, 3, 3) / 16.0
-    for _ in range(3):
+    for _ in range(4):
         h_rock = F.conv2d(F.pad(h_rock[None, None], (1, 1, 1, 1), mode="replicate"), k3)[0, 0]
-    erodibility = (1.0 + 0.35 * torch.tanh(h_rock * 1.4)).clamp(0.45, 1.55)
-    H = H + 0.035 * h_rock
+    # Horizontal geological strata bands + fracture toughness modulate erodibility realistically
+    strata = torch.sin(H * 2.1 + 1.4 * h_rock)
+    erodibility = (0.95 + 0.30 * torch.tanh(h_rock * 1.4) + 0.18 * strata).clamp(0.38, 1.55)
+    H = H + 0.025 * h_rock
 
     W = torch.zeros_like(H)
     S = torch.zeros_like(H)
-    fL = torch.zeros_like(H)
-    fR = torch.zeros_like(H)
-    fT = torch.zeros_like(H)
-    fB = torch.zeros_like(H)
+    # 8-Direction Isotropic Virtual Pipes (4 cardinals + 4 1/sqrt(2)-weighted diagonals -> zero axis-aligned bank comb!)
+    fL = torch.zeros_like(H); fR = torch.zeros_like(H)
+    fT = torch.zeros_like(H); fB = torch.zeros_like(H)
+    fTL = torch.zeros_like(H); fTR = torch.zeros_like(H)
+    fBL = torch.zeros_like(H); fBR = torch.zeros_like(H)
     flow_acc = torch.zeros_like(H)
 
-    dt = 0.18
+    dt = 0.16
+    inv_sqrt2 = 0.70710678
     pipe_k = dt * 9.81 / dx
+    pipe_kd = pipe_k * inv_sqrt2
     tan_talus = math.tan(math.radians(talus_angle_deg)) * dx
+    tan_talus_d = tan_talus * 1.41421356
+    yy_g, xx_g = torch.meshgrid(
+        torch.arange(ny, device=device, dtype=torch.float32),
+        torch.arange(nx, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
 
     for _ in range(steps):
         # 1. Rainfall increment
         W = W + rain_rate * dt
 
-        # 2. Virtual-pipes hydrostatic outflow flux update
+        # 2. 8-Pipe isotropic hydrostatic outflow flux update
         surf = H + W
         sp = F.pad(surf[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-        dL = surf - sp[1:-1, :-2]
-        dR = surf - sp[1:-1, 2:]
-        dT = surf - sp[:-2, 1:-1]
-        dB = surf - sp[2:, 1:-1]
+        dL  = surf - sp[1:-1, :-2]; dR  = surf - sp[1:-1, 2:]
+        dT  = surf - sp[:-2, 1:-1]; dB  = surf - sp[2:, 1:-1]
+        dTL = surf - sp[:-2, :-2];  dTR = surf - sp[:-2, 2:]
+        dBL = surf - sp[2:, :-2];   dBR = surf - sp[2:, 2:]
 
-        fL = (fL + pipe_k * dL).clamp_min(0.0)
-        fR = (fR + pipe_k * dR).clamp_min(0.0)
-        fT = (fT + pipe_k * dT).clamp_min(0.0)
-        fB = (fB + pipe_k * dB).clamp_min(0.0)
+        fL  = (fL  + pipe_k  * dL).clamp_min(0.0);  fR  = (fR  + pipe_k  * dR).clamp_min(0.0)
+        fT  = (fT  + pipe_k  * dT).clamp_min(0.0);  fB  = (fB  + pipe_k  * dB).clamp_min(0.0)
+        fTL = (fTL + pipe_kd * dTL).clamp_min(0.0); fTR = (fTR + pipe_kd * dTR).clamp_min(0.0)
+        fBL = (fBL + pipe_kd * dBL).clamp_min(0.0); fBR = (fBR + pipe_kd * dBR).clamp_min(0.0)
         # Zero flux across outer borders
-        fL[:, 0] = 0.0
-        fR[:, -1] = 0.0
-        fT[0, :] = 0.0
-        fB[-1, :] = 0.0
+        fL[:, 0] = 0.0; fTL[:, 0] = 0.0; fBL[:, 0] = 0.0
+        fR[:, -1] = 0.0; fTR[:, -1] = 0.0; fBR[:, -1] = 0.0
+        fT[0, :] = 0.0; fTL[0, :] = 0.0; fTR[0, :] = 0.0
+        fB[-1, :] = 0.0; fBL[-1, :] = 0.0; fBR[-1, :] = 0.0
 
-        # Conservation scaling K prevents water depth from going negative
-        sum_out = (fL + fR + fT + fB).clamp_min(1e-8)
+        sum_out = (fL + fR + fT + fB + fTL + fTR + fBL + fBR).clamp_min(1e-8)
         K = torch.minimum(torch.ones_like(W), (W * dx * dx) / (sum_out * dt + 1e-8))
         fL, fR, fT, fB = fL * K, fR * K, fT * K, fB * K
+        fTL, fTR, fBL, fBR = fTL * K, fTR * K, fBL * K, fBR * K
 
-        inflow = (
-            F.pad(fR[:, :-1], (1, 0, 0, 0))
-            + F.pad(fL[:, 1:], (0, 1, 0, 0))
-            + F.pad(fB[:-1, :], (0, 0, 1, 0))
-            + F.pad(fT[1:, :], (0, 0, 0, 1))
-        )
-        outflow = fL + fR + fT + fB
+        in_L  = F.pad(fR[:, :-1], (1, 0, 0, 0))
+        in_R  = F.pad(fL[:, 1:], (0, 1, 0, 0))
+        in_T  = F.pad(fB[:-1, :], (0, 0, 1, 0))
+        in_B  = F.pad(fT[1:, :], (0, 0, 0, 1))
+        in_TL = F.pad(fBR[:-1, :-1], (1, 0, 1, 0))
+        in_TR = F.pad(fBL[:-1, 1:], (0, 1, 1, 0))
+        in_BL = F.pad(fTR[1:, :-1], (1, 0, 0, 1))
+        in_BR = F.pad(fTL[1:, 1:], (0, 1, 0, 1))
+
+        inflow = in_L + in_R + in_T + in_B + in_TL + in_TR + in_BL + in_BR
+        outflow = fL + fR + fT + fB + fTL + fTR + fBL + fBR
         W_new = (W + dt * (inflow - outflow) / (dx * dx)).clamp_min(0.0)
         w_mid = 0.5 * (W + W_new)
 
-        # 3. Shallow-water velocity field (vx, vy)
-        in_L = F.pad(fR[:, :-1], (1, 0, 0, 0))
-        in_R = F.pad(fL[:, 1:], (0, 1, 0, 0))
-        in_T = F.pad(fB[:-1, :], (0, 0, 1, 0))
-        in_B = F.pad(fT[1:, :], (0, 0, 0, 1))
-        qx = 0.5 * ((in_L - fL) + (fR - in_R))
-        qy = 0.5 * ((in_T - fT) + (fB - in_B))
-        vmag = torch.sqrt(qx * qx + qy * qy + 1e-10) / (dx * w_mid.clamp_min(0.015))
-        vmag = vmag.clamp(0.0, 4.0)
+        # 3. Isotropic 8-pipe shallow-water velocity field (vx, vy)
+        qx = 0.5 * ((in_L - fL) + (fR - in_R)) + 0.35355 * ((in_TL - fTL) + (in_BL - fBL) + (fTR - in_TR) + (fBR - in_BR))
+        qy = 0.5 * ((in_T - fT) + (fB - in_B)) + 0.35355 * ((in_TL - fTL) + (in_TR - fTR) + (fBL - in_BL) + (fBR - in_BR))
+        vmag = (torch.sqrt(qx * qx + qy * qy + 1e-10) / (dx * w_mid.clamp_min(0.015))).clamp(0.0, 4.0)
         flow_acc = flow_acc + vmag * w_mid
 
-        # 4. Stream-power sediment transport capacity + erosion/deposition
+        # 4. Stream-power sediment transport capacity + bedrock-moderated erosion/deposition
         Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
         hx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * dx)
         hy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * dx)
@@ -306,28 +316,26 @@ def simulate_hydraulic_erosion_gpu(
 
         erode = (cap - S).clamp_min(0.0) * dissolve_k * erodibility
         deposit = (S - cap).clamp_min(0.0) * deposit_k
-        dh_hyd = (deposit - erode).clamp(-0.04, 0.04)
+        dh_hyd = (deposit - erode).clamp(-0.032, 0.032)
         H = H + dh_hyd
         S = (S - dh_hyd).clamp_min(0.0)
 
         # 5. Semi-Lagrangian sediment advection
         vx = (qx / (dx * w_mid.clamp_min(0.02))).clamp(-1.5, 1.5)
         vy = (qy / (dx * w_mid.clamp_min(0.02))).clamp(-1.5, 1.5)
-        yy, xx = torch.meshgrid(
-            torch.arange(ny, device=device, dtype=torch.float32),
-            torch.arange(nx, device=device, dtype=torch.float32),
-            indexing="ij",
-        )
-        sx_g = (xx - vx * dt / dx).clamp(0.0, float(nx - 1)) / max(float(nx - 1), 1.0) * 2.0 - 1.0
-        sy_g = (yy - vy * dt / dx).clamp(0.0, float(ny - 1)) / max(float(ny - 1), 1.0) * 2.0 - 1.0
+        sx_g = (xx_g - vx * dt / dx).clamp(0.0, float(nx - 1)) / max(float(nx - 1), 1.0) * 2.0 - 1.0
+        sy_g = (yy_g - vy * dt / dx).clamp(0.0, float(ny - 1)) / max(float(ny - 1), 1.0) * 2.0 - 1.0
         S = F.grid_sample(S[None, None], torch.stack([sx_g, sy_g], dim=-1)[None], mode="bilinear", align_corners=True)[0, 0]
 
-        # 6. Thermal talus slumping (34 deg repose angle prevents steep spikes!)
+        # 6. 8-Neighbor isotropic thermal talus slumping (34 deg repose angle eliminates steep bank sawtooth!)
         Hp2 = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
         flux_t = torch.zeros_like(H)
         for nb in (Hp2[1:-1, :-2], Hp2[1:-1, 2:], Hp2[:-2, 1:-1], Hp2[2:, 1:-1]):
             diff = nb - H
-            flux_t = flux_t + 0.14 * (diff.abs() - tan_talus).clamp_min(0.0) * torch.sign(diff)
+            flux_t = flux_t + 0.11 * (diff.abs() - tan_talus).clamp_min(0.0) * torch.sign(diff)
+        for nb in (Hp2[:-2, :-2], Hp2[:-2, 2:], Hp2[2:, :-2], Hp2[2:, 2:]):
+            diff = nb - H
+            flux_t = flux_t + 0.078 * (diff.abs() - tan_talus_d).clamp_min(0.0) * torch.sign(diff)
         H = H + flux_t
 
         # 7. Evaporation
@@ -393,35 +401,38 @@ class UnifiedRootUpliftTerrain:
             r2 = gx * gx + gy * gy
             r = np.sqrt(r2 + 1e-6)
 
-            # Broad organic root-collar soil mound (asymmetric elliptical heave)
-            collar = mh * 0.68 * np.exp(-r2 / ((mr * 0.92) ** 2))
+            # Broad organic root-collar soil mound + subtle windthrow pit-and-mound hummock (zero cartoon starfish!)
+            ell_ang = float(rng_m.uniform(0.0, math.pi))
+            ce, se = math.cos(ell_ang), math.sin(ell_ang)
+            ex = gx * ce + gy * se
+            ey = -gx * se + gy * ce
+            collar = mh * 0.72 * np.exp(-(ex * ex / ((mr * 1.18) ** 2) + ey * ey / ((mr * 0.88) ** 2)))
+            # Subtle leeward pit depression adjacent to older root mounds (authentic forest pit-and-mound micro-relief)
+            pit = -mh * 0.16 * np.exp(-(((ex - mr * 1.15) ** 2 + (ey * 1.2) ** 2) / ((mr * 0.85) ** 2)))
             ridge_acc = np.zeros_like(collar)
 
             # Trace N individual curved, tapering, slightly sinuous biomechanical surface roots!
             for rk in range(n_roots):
-                # Uneven golden-jittered root emergence azimuth (real roots are NEVER equally spaced stars!)
-                az = float(lph) + rk * (2.0 * math.pi / n_roots) + float(rng_m.uniform(-0.42, 0.42))
-                r_len = mr * float(rng_m.uniform(1.15, 2.35))
-                r_w0 = max(0.28, mr * float(rng_m.uniform(0.16, 0.28)))
-                r_amp = mh * float(rng_m.uniform(0.32, 0.62))
-                bend1 = float(rng_m.uniform(-0.48, 0.48))
-                bend2 = float(rng_m.uniform(-0.28, 0.28))
+                az = float(lph) + rk * (2.0 * math.pi / n_roots) + float(rng_m.uniform(-0.48, 0.48))
+                r_len = mr * float(rng_m.uniform(1.10, 2.25))
+                r_w0 = max(0.36, mr * float(rng_m.uniform(0.24, 0.38)))
+                r_amp = mh * float(rng_m.uniform(0.22, 0.44))
+                bend1 = float(rng_m.uniform(-0.55, 0.55))
+                bend2 = float(rng_m.uniform(-0.32, 0.32))
 
                 ca, sa = math.cos(az), math.sin(az)
-                # Local along-root (s) and lateral (t) coords with quadratic + sinusoidal biomechanical meandering!
                 s = gx * ca + gy * sa
                 t_raw = -gx * sa + gy * ca
                 s_norm = np.clip(s / max(r_len, 0.2), 0.0, 1.5)
-                curve_off = r_len * (bend1 * (s_norm ** 2) * 0.45 + bend2 * np.sin(s_norm * math.pi * 1.4) * 0.16)
+                curve_off = r_len * (bend1 * (s_norm ** 2) * 0.48 + bend2 * np.sin(s_norm * math.pi * 1.5) * 0.18)
                 t = t_raw - curve_off
-                # Width & height taper organically from root buttress collar out into soil
-                w_loc = r_w0 * (1.0 - 0.52 * np.clip(s_norm, 0.0, 1.0))
-                along_env = np.where((s > -r_w0 * 0.6) & (s < r_len * 1.15), np.exp(-((np.maximum(0.0, s) / r_len) ** 1.65)), 0.0)
+                w_loc = r_w0 * (1.0 - 0.45 * np.clip(s_norm, 0.0, 1.0))
+                along_env = np.where((s > -r_w0 * 0.6) & (s < r_len * 1.15), np.exp(-((np.maximum(0.0, s) / r_len) ** 1.55)), 0.0)
                 along_env = along_env * np.clip((s + r_w0 * 0.6) / max(r_w0, 0.1), 0.0, 1.0)
-                r_h = r_amp * along_env * np.exp(-((t / np.maximum(w_loc, 0.12)) ** 2))
+                r_h = r_amp * along_env * np.exp(-((t / np.maximum(w_loc, 0.14)) ** 2))
                 ridge_acc = np.maximum(ridge_acc, r_h)
 
-            self.grid_uplift[iy0 : iy1 + 1, ix0 : ix1 + 1] += (collar + ridge_acc).astype(np.float32)
+            self.grid_uplift[iy0 : iy1 + 1, ix0 : ix1 + 1] += (collar + pit + ridge_acc).astype(np.float32)
 
         # Suppress root heave cleanly inside creek thalweg & compacted trail center
         cy_g = creek_center_y_vec(XX)
@@ -489,3 +500,260 @@ class UnifiedRootUpliftTerrain:
         with open(out_path, "wb") as f:
             f.write(struct.pack("<4sIIffff", b"SV18", self.nx, self.ny, self.x0, self.x1, self.y0, self.y1))
             f.write(self.grid_z.astype(np.float32).tobytes())
+
+
+def generate_biome_terrain(
+    biome: str = "yosemite_valley",
+    *,
+    nx: int = 256,
+    ny: int = 256,
+    extent_m: float = 120.0,
+    erode_steps: int = 85,
+    seed: int = 2026,
+) -> dict[str, np.ndarray]:
+    """Biome-agnostic CUDA geomorphology generator (`yosemite_valley`, `coastal_bluff`, `alpine_cirque`, `alluvial_meander`)."""
+    rng = np.random.default_rng(seed)
+    xs = np.linspace(-0.5 * extent_m, 0.5 * extent_m, nx, dtype=np.float32)
+    ys = np.linspace(-0.5 * extent_m, 0.5 * extent_m, ny, dtype=np.float32)
+    X, Y = np.meshgrid(xs, ys)
+    u = X / max(0.5 * extent_m, 1.0)
+    v = Y / max(0.5 * extent_m, 1.0)
+
+    # Multi-octave spectral tectonic fBm
+    fy = np.fft.fftfreq(ny)[:, None]
+    fx = np.fft.rfftfreq(nx)[None, :]
+    kr = np.sqrt(fx * fx + fy * fy)
+    ph = rng.uniform(0.0, 2.0 * math.pi, size=kr.shape)
+    spec = np.exp(1j * ph) / np.maximum(kr, 1e-3) ** 1.68
+    spec[0, 0] = 0.0
+    fbm = np.fft.irfft2(spec, s=(ny, nx)).astype(np.float32)
+    fbm /= max(float(fbm.std()), 1e-5)
+
+    if biome == "coastal_bluff":
+        cliff_edge = 0.12 + 0.14 * np.sin(u * 2.6 + 0.4) + 0.06 * np.cos(u * 5.8 - 0.7)
+        bluff = 9.5 * 0.5 * (1.0 + np.tanh((v - cliff_edge) / 0.16))
+        arroyo = -2.4 * np.exp(-((u - 0.18 * np.sin(v * 2.8)) ** 2) / 0.05) * np.clip((v - cliff_edge + 0.1) * 2.2, 0.0, 1.0)
+        H0 = bluff + arroyo + 1.15 * fbm
+    elif biome == "alpine_cirque":
+        r_c = np.sqrt((u * 0.95) ** 2 + ((v - 0.25) * 0.85) ** 2)
+        bowl = 16.0 * np.clip(r_c, 0.0, 1.5) ** 1.45 * (0.45 + 0.55 * np.clip(v + 0.55, 0.0, 1.0))
+        spurs = 3.2 * np.abs(np.sin(np.arctan2(v - 0.25, u) * 3.0 + 0.7)) * np.clip(r_c, 0.0, 1.2)
+        H0 = bowl + spurs + 1.85 * fbm
+    elif biome == "alluvial_meander":
+        meander = 0.28 * np.sin(u * 3.1 + 0.3) + 0.12 * np.sin(u * 6.4 - 0.8)
+        d_ch = np.abs(v - meander)
+        valley = 2.8 * (v * v) - 1.35 * np.exp(-((d_ch / 0.11) ** 2.4))
+        oxbow = -0.65 * np.exp(-(((u + 0.35) ** 2 + (v + 0.38) ** 2) / 0.035))
+        H0 = valley + oxbow + 0.55 * fbm
+    else:  # yosemite_valley
+        H0 = terrain_height_no_roots_vec(X, Y + 12.0) + 0.42 * fbm
+
+    dx = extent_m / float(max(nx - 1, 1))
+    hyd = simulate_hydraulic_erosion_gpu(H0.astype(np.float32), dx, dx, steps=erode_steps)
+    hyd["biome"] = np.array(biome)
+    hyd["cell_dx"] = np.array(dx, dtype=np.float32)
+    return hyd
+
+
+def synthesize_terrain_splat_pbr(
+    height_m: np.ndarray,
+    flow_accum: np.ndarray,
+    water_depth: np.ndarray,
+    cell_dx: float,
+    *,
+    tex_res: int = 1024,
+    biome: str = "yosemite_valley",
+    season: str = "summer",                 # spring | summer | autumn | winter
+    snow_mask: np.ndarray | None = None,
+    wildfire_scar: np.ndarray | None = None,
+    seed: int = 2027,
+) -> dict[str, np.ndarray]:
+    """Physically splat multi-lithology geology, scree/talus, forest duff, Beer-Lambert stream water, snow & seasonal states."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    H = torch.as_tensor(np.ascontiguousarray(height_m, dtype=np.float32), dtype=torch.float32, device=device)
+    FL = torch.as_tensor(np.ascontiguousarray(flow_accum, dtype=np.float32), dtype=torch.float32, device=device)
+    WD = torch.as_tensor(np.ascontiguousarray(water_depth, dtype=np.float32), dtype=torch.float32, device=device)
+
+    H_hi = F.interpolate(H[None, None], size=(tex_res, tex_res), mode="bicubic", align_corners=False)[0, 0]
+    FL_hi = F.interpolate(FL[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
+    WD_hi = F.interpolate(WD[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
+
+    dx_hi = cell_dx * (float(H.shape[1]) / float(tex_res))
+    Hp = F.pad(H_hi[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    gx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
+    gy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    slope = torch.sqrt(gx * gx + gy * gy + 1e-8)
+    slope_deg = torch.atan(slope) * (180.0 / math.pi)
+    lap = Hp[1:-1, 2:] + Hp[1:-1, :-2] + Hp[2:, 1:-1] + Hp[:-2, 1:-1] - 4.0 * H_hi
+
+    # Macro-scale elevation & smoothed slope (prevents tiny 30 cm root mounds from turning into bright cliff rock!)
+    H_mac = F.avg_pool2d(F.pad(H_hi[None, None], (16, 16, 16, 16), mode="replicate"), 33, stride=1)[0, 0]
+    H_mp = F.pad(H_mac[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    mgx = (H_mp[1:-1, 2:] - H_mp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
+    mgy = (H_mp[2:, 1:-1] - H_mp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    macro_slope_deg = torch.atan(torch.sqrt(mgx * mgx + mgy * mgy + 1e-8)) * (180.0 / math.pi)
+    h_norm = (H_hi - H_hi.min()) / (H_hi.max() - H_hi.min()).clamp_min(1e-4)
+
+    # Multi-scale geological grain noise on GPU
+    gen = torch.Generator(device=device).manual_seed(seed)
+    def _n(f: int) -> torch.Tensor:
+        g = torch.randn((1, 1, f, f), generator=gen, device=device)
+        return F.interpolate(g, size=(tex_res, tex_res), mode="bicubic", align_corners=False)[0, 0]
+
+    n_mac = 0.55 * _n(12) + 0.45 * _n(28)
+    n_med = 0.50 * _n(64) + 0.50 * _n(140)
+    n_mic = 0.55 * _n(280) + 0.45 * _n(512)
+    strata = torch.sin(H_hi * 3.8 + 0.85 * n_mac + 0.35 * n_med)
+
+    def _ss(e0: float, e1: float, x: torch.Tensor) -> torch.Tensor:
+        t = ((x - e0) / max(e1 - e0, 1e-5)).clamp(0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
+
+    # Physical geomorphological material weights (spatially continuous drainage channels, zero noisy hillslope speckles!)
+    FL_sm = F.avg_pool2d(F.pad(FL_hi[None, None], (3, 3, 3, 3), mode="replicate"), 7, stride=1)[0, 0]
+    WD_sm = F.avg_pool2d(F.pad(WD_hi[None, None], (3, 3, 3, 3), mode="replicate"), 7, stride=1)[0, 0]
+    fl_norm = FL_sm / (FL_sm.quantile(0.96).clamp_min(1e-4))
+    wd_norm = WD_sm / (WD_sm.quantile(0.97).clamp_min(1e-4))
+    # Spring snowmelt swells rivers; summer drought drops waterlines cleanly
+    water_boost = 1.40 if season == "spring" else (0.78 if season == "summer" else 1.0)
+    # Continuous water ONLY inside genuine valley/basin bottoms or major incised drainage thalwegs (never dry ridges!)
+    valley_gate = _ss(0.36, 0.12, h_norm)
+    chan_flow = (_ss(0.75, 1.85, fl_norm) * _ss(0.58, 0.25, h_norm)).clamp(0.0, 1.0)
+    low_chan = _ss(0.16, 0.04, h_norm) * _ss(14.0, 4.0, macro_slope_deg)
+    water_drive = ((wd_norm * 0.85 + 0.65 * fl_norm) * valley_gate + chan_flow * 0.95 + low_chan * 1.15) * water_boost
+    water_mask = (_ss(0.52, 1.08, water_drive) * _ss(20.0, 7.0, macro_slope_deg)).clamp(0.0, 1.0)
+    riparian = (_ss(0.16, 0.64, water_drive * 1.15 + 0.45 * low_chan) * (1.0 - 0.78 * water_mask) * _ss(28.0, 11.0, macro_slope_deg)).clamp(0.0, 1.0)
+    # Require BOTH steep local face AND macro landform prominence (so root mounds stay forest duff!)
+    eff_cliff_slope = 0.62 * macro_slope_deg + 0.38 * slope_deg
+    cliff_rock = _ss(17.5, 30.0, eff_cliff_slope + 3.5 * n_mac) * _ss(0.14, 0.36, h_norm)
+    scree_talus = (_ss(11.0, 22.0, eff_cliff_slope + 2.5 * n_med) * (1.0 - cliff_rock) * _ss(0.12, 0.32, h_norm)).clamp(0.0, 1.0)
+
+    if biome == "coastal_bluff":
+        c_duff  = torch.tensor([0.34, 0.29, 0.18], device=device) ** 2.2   # sun-cured golden coastal bluff grass & loam
+        c_rock  = torch.tensor([0.52, 0.41, 0.28], device=device) ** 2.2   # stratified Monterey sandstone cliff
+        c_talus = torch.tensor([0.42, 0.36, 0.26], device=device) ** 2.2   # crumbled sandstone scree
+        c_rip   = torch.tensor([0.16, 0.24, 0.11], device=device) ** 2.2   # coastal sage & wet intertidal kelp/scrub
+        c_water_deep = torch.tensor([0.022, 0.115, 0.165], device=device) ** 2.2
+    elif biome == "alpine_cirque":
+        c_duff  = torch.tensor([0.22, 0.24, 0.15], device=device) ** 2.2   # high-alpine tundra & sedge
+        c_rock  = torch.tensor([0.38, 0.39, 0.41], device=device) ** 2.2   # dark glacial-carved granite arêtes
+        c_talus = torch.tensor([0.30, 0.30, 0.31], device=device) ** 2.2   # angular moraine boulder scree
+        c_rip   = torch.tensor([0.14, 0.25, 0.12], device=device) ** 2.2   # wet alpine tarn moss
+        c_water_deep = torch.tensor([0.025, 0.145, 0.215], device=device) ** 2.2  # glacial-flour turquoise tarn!
+    elif biome == "alluvial_meander":
+        c_duff  = torch.tensor([0.20, 0.25, 0.11], device=device) ** 2.2   # fertile green alluvial floodplain meadow
+        c_rock  = torch.tensor([0.34, 0.30, 0.24], device=device) ** 2.2   # cutbank silt/clay terrace
+        c_talus = torch.tensor([0.46, 0.40, 0.29], device=device) ** 2.2   # sandy gravel point bars
+        c_rip   = torch.tensor([0.11, 0.26, 0.08], device=device) ** 2.2   # lush marsh willow/sedge wetlands
+        c_water_deep = torch.tensor([0.045, 0.115, 0.105], device=device) ** 2.2
+    else:  # yosemite_valley
+        c_duff  = torch.tensor([0.27, 0.19, 0.115], device=device) ** 2.2  # warm Sierra pine-needle duff & humus
+        c_rock  = torch.tensor([0.50, 0.49, 0.465], device=device) ** 2.2  # bright Sierra exfoliating granite domes!
+        c_talus = torch.tensor([0.36, 0.335, 0.295], device=device) ** 2.2 # granitic grus scree & angular talus
+        c_rip   = torch.tensor([0.145, 0.265, 0.078], device=device) ** 2.2# vivid emerald streamside moss & sedge meadow
+        c_water_deep = torch.tensor([0.028, 0.130, 0.175], device=device) ** 2.2
+
+    # Seasonal chlorophyll & meadow tint shifts
+    if season == "spring":
+        c_rip = torch.tensor([0.16, 0.34, 0.085], device=device) ** 2.2
+    elif season == "autumn":
+        c_rip = torch.tensor([0.48, 0.28, 0.065], device=device) ** 2.2    # golden-amber autumn sedge & oak leaf carpet!
+        c_duff = torch.tensor([0.36, 0.22, 0.095], device=device) ** 2.2
+    elif season == "winter":
+        c_rip = torch.tensor([0.18, 0.17, 0.12], device=device) ** 2.2     # dormant winter marsh grass
+
+    c_cobble = torch.tensor([0.22, 0.21, 0.19], device=device) ** 2.2
+
+    # Compose layered geological albedo in linear space
+    alb = c_duff.view(1, 1, 3) * (0.84 + 0.32 * _ss(-1.4, 1.4, n_mac + 0.5 * n_med)[..., None])
+    alb = alb * (1.0 + 0.16 * n_mic[..., None]).clamp(0.55, 1.38)
+    talus_rgb = c_talus.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.2, 1.2, n_med + 0.65 * n_mic)[..., None])
+    alb = torch.lerp(alb, talus_rgb, scree_talus[..., None])
+    rock_rgb = c_rock.view(1, 1, 3) * (0.82 + 0.22 * strata[..., None] + 0.18 * n_mic[..., None]).clamp(0.45, 1.38)
+    alb = torch.lerp(alb, rock_rgb, cliff_rock[..., None])
+    rip_rgb = c_rip.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.1, 1.1, n_med + 0.4 * n_mic)[..., None])
+    alb = torch.lerp(alb, rip_rgb, (riparian * 0.86)[..., None])
+
+    # Beer-Lambert shallow-to-deep optical water transmission + aerated whitewater riffle foam!
+    cob_rgb = c_cobble.view(1, 1, 3) * (0.72 + 0.52 * _ss(-1.2, 1.2, n_med * 0.6 + n_mic * 0.8)[..., None])
+    wet_bank = _ss(0.10, 0.52, water_drive + 0.45 * low_chan)
+    alb = alb * (1.0 - 0.34 * wet_bank[..., None])
+    depth_opt = (water_mask * (0.35 + 1.45 * wd_norm.clamp(0.0, 2.0))).clamp(0.0, 2.5)
+    sigma_w = torch.tensor([0.58, 0.18, 0.09], device=device).view(1, 1, 3)
+    trans_w = torch.exp(-depth_opt[..., None] * sigma_w).clamp(0.08, 1.0)
+    water_col = cob_rgb * trans_w + c_water_deep.view(1, 1, 3) * (1.0 - trans_w)
+    # Whitewater riffles ONLY where high-discharge channel water plunges over steep rocky steps!
+    riffle_foam = (water_mask * _ss(0.70, 1.65, fl_norm) * _ss(7.5, 16.5, slope_deg) * _ss(-0.1, 1.1, n_mic)).clamp(0.0, 0.80)
+    c_foam = torch.tensor([0.82, 0.85, 0.87], device=device).view(1, 1, 3) ** 2.2
+    water_col = torch.lerp(water_col, c_foam, riffle_foam[..., None])
+    alb = torch.lerp(alb, water_col, water_mask[..., None])
+
+    # Optional wildfire burn-scar charcoal & wood-ash overlay (e.g., Autumn post-fire season!)
+    if wildfire_scar is not None:
+        wf = torch.as_tensor(np.ascontiguousarray(wildfire_scar, dtype=np.float32), dtype=torch.float32, device=device)
+        if wf.shape != (tex_res, tex_res):
+            wf = F.interpolate(wf[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
+        wf = (wf * (1.0 - water_mask)).clamp(0.0, 1.0)
+        c_char = torch.tensor([0.025, 0.023, 0.022], device=device).view(1, 1, 3)
+        c_ash = torch.tensor([0.44, 0.43, 0.41], device=device).view(1, 1, 3) ** 2.2
+        ash_w = (_ss(0.55, 1.35, n_med + 0.5 * n_mic) * wf * 0.55).clamp(0.0, 0.65)
+        alb = torch.lerp(alb, c_char, (wf * 0.88)[..., None])
+        alb = torch.lerp(alb, c_ash, ash_w[..., None])
+
+    # Optional GPU wind-drifted snowpack with Beer-Lambert glacier-blue shadow troughs!
+    sn_hi = torch.zeros((tex_res, tex_res), device=device)
+    if snow_mask is not None:
+        sn = torch.as_tensor(np.ascontiguousarray(snow_mask, dtype=np.float32), dtype=torch.float32, device=device)
+        if sn.shape != (tex_res, tex_res):
+            sn = F.interpolate(sn[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
+        sn_hi = sn.clamp(0.0, 1.0)
+        c_sn_hi = torch.tensor([0.82, 0.84, 0.86], device=device).view(1, 1, 3)
+        c_sn_sh = torch.tensor([0.54, 0.68, 0.84], device=device).view(1, 1, 3)
+        sast = _ss(-0.8, 1.1, n_mac * 0.6 + n_med * 0.4)
+        snow_rgb = torch.lerp(c_sn_sh, c_sn_hi, sast[..., None])
+        # Meltwater slush rim right along thawing snow edges
+        alb = torch.lerp(alb, snow_rgb, sn_hi[..., None])
+
+    # Micro-detail height perturbation -> tangent normal & terrain cavity AO
+    dh_micro = (
+        0.048 * cliff_rock * (0.6 * strata + 0.4 * n_mic)
+        + 0.028 * scree_talus * n_mic
+        + 0.020 * (1.0 - water_mask) * (1.0 - 0.7 * sn_hi) * n_mic
+        + 0.014 * sn_hi * n_med
+    )
+    h_tot = H_hi + dh_micro
+    htp = F.pad(h_tot[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    tx = (htp[1:-1, 2:] - htp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
+    ty = (htp[2:, 1:-1] - htp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    # Smooth capillary ripple normals inside flowing stream channels
+    tx = torch.lerp(tx, tx * 0.08 + (0.04 + 0.14 * riffle_foam) * n_mic, water_mask)
+    ty = torch.lerp(ty, ty * 0.08 + (0.04 + 0.14 * riffle_foam) * n_med, water_mask)
+    inv_l = torch.rsqrt(tx * tx + ty * ty + 1.0)
+    normal_gl = (0.5 + 0.5 * torch.stack([-tx * inv_l, ty * inv_l, inv_l], dim=-1)).clamp(0.0, 1.0)
+
+    k5 = torch.ones((1, 1, 5, 5), device=device) / 25.0
+    h_sm = F.conv2d(F.pad(H_hi[None, None], (2, 2, 2, 2), mode="replicate"), k5)[0, 0]
+    ao = torch.exp(-(h_sm - H_hi).clamp_min(0.0) * 1.3).clamp(0.32, 1.0)
+    alb = (alb * (0.64 + 0.36 * ao[..., None])).clamp(0.0, 0.88)
+
+    rough = (0.91 - 0.14 * cliff_rock - 0.26 * wet_bank * (1.0 - water_mask)).clamp(0.38, 0.96)
+    rough = torch.lerp(rough, 0.06 + 0.48 * riffle_foam, water_mask)
+    # Ice-glaze / snowpack crystal sheen
+    if snow_mask is not None:
+        ice_sparkle = (torch.rand((tex_res, tex_res), generator=gen, device=device) > 0.965).float()
+        snow_rgh = (0.62 - 0.50 * ice_sparkle).clamp(0.10, 0.78)
+        rough = torch.lerp(rough, snow_rgh, sn_hi)
+    rough = rough.clamp(0.05, 0.96)
+
+    return {
+        "albedo_lin": alb.detach().cpu().numpy().astype(np.float32),
+        "normal_gl": normal_gl.detach().cpu().numpy().astype(np.float32),
+        "roughness": rough.detach().cpu().numpy().astype(np.float32),
+        "ao": ao.detach().cpu().numpy().astype(np.float32),
+        "water_mask": water_mask.detach().cpu().numpy().astype(np.float32),
+        "cliff_mask": cliff_rock.detach().cpu().numpy().astype(np.float32),
+        "riparian_mask": riparian.detach().cpu().numpy().astype(np.float32),
+    }

@@ -1,4 +1,4 @@
-"""Run all 9 Simulature standalone module examples and print a summary table."""
+"""Run Simulature standalone module examples (`01`..`09`, plus optional `--with-3d` for `10`..`15`)."""
 from __future__ import annotations
 
 import argparse
@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 EXAMPLES_DIR = Path(__file__).resolve().parent
-SCRIPTS = [
+SCRIPTS_CORE = [
     "01_matter_wood_and_bark.py",
     "02_matter_architectural.py",
     "03_flora_foliage_and_crown.py",
@@ -19,16 +19,27 @@ SCRIPTS = [
     "08_sensing_multimodal.py",
     "09_validate_physics_gates.py",
 ]
+SCRIPTS_3D_RT = [
+    "10_greybox_3d_lookdev.py",
+    "11_mechanics_fracture_and_wear_3d.py",
+    "12_ecology_mycelium_and_wildfire.py",
+    "13_matter_geology_soils_and_masonry.py",
+    "14_inverse_real_photo_relighting.py",
+    "15_sensing_robotics_av_suite.py",
+    "16_biomes_and_seasons_3d.py",
+]
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run all Simulature standalone module examples")
+    ap = argparse.ArgumentParser(description="Run Simulature standalone module examples")
+    ap.add_argument("--with-3d", action="store_true", help="Also run Vulkan 1.3 Hardware RT 3D examples (10..15)")
     ap.add_argument("--pause", action="store_true", help="Wait for Enter before exiting")
     args = ap.parse_args()
 
+    scripts = SCRIPTS_CORE + (SCRIPTS_3D_RT if args.with_3d else [])
     t_all = time.perf_counter()
     results: list[tuple[str, bool, float]] = []
-    for name in SCRIPTS:
+    for name in scripts:
         script = EXAMPLES_DIR / name
         t0 = time.perf_counter()
         proc = subprocess.run([sys.executable, str(script)], cwd=str(EXAMPLES_DIR))
@@ -39,7 +50,7 @@ def main() -> int:
     print("\n=== Simulature Examples Summary ===")
     passed = sum(1 for _, ok, _ in results if ok)
     for name, ok, dt in results:
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name:<36s} {dt:6.2f}s")
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name:<42s} {dt:6.2f}s")
     print(f"Total: {passed}/{len(results)} passed in {time.perf_counter() - t_all:.2f}s")
     print(f"Outputs: {EXAMPLES_DIR / 'out'}")
 

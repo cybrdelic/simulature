@@ -27,6 +27,7 @@ class WoodRecipe:
     finish: str = "oiled_varnish"    # raw | oiled_varnish | heavy_lacquer
     wear_level: float = 0.45         # 0..1 traffic rub + scratches
     drying_checks: float = 0.50      # 0..1 intensity of drying stress cracks
+    spalting: float = 0.0            # 0..1 3D volumetric fungal antagonism zone lines + white-rot bleaching
     seed: int = 747
 
 
@@ -252,7 +253,10 @@ def anatomy(recipe, x3, y3, z3):
         pores = pore_raw * (0.55 + 0.45 * (1.0 - rise)) * spec["pore_strength"] * 1.6
     else:
         pores = pore_raw * (0.25 + 0.75 * (1.0 - rise)) * spec["pore_strength"] * 2.4
-    ray = field(x3,ay,az,1.7,.23,4.6)
+    # Crisp ribbon-like medullary rays (thin tangentially, elongated radially -> authentic oak flecking!)
+    ray_sheet = field(x3, ay, az, 1.4, 0.095, 5.8)
+    ray_fleck = _smoothstep(0.65, 1.85, ray_sheet) * (0.45 + 0.55 * _smoothstep(-0.6, 1.2, field(x3, ay, az, 4.5, 0.35, 14.0)))
+    ray = ray_fleck * 1.45 - 0.18 * (1.0 - ray_fleck)
     # Reorient tracheid sampling onto the inclined branch axis. Mix field
     # values rather than interpolating between unrelated spatial labels.
     fine = torch.lerp(fine,field(z3,branch_x,branch_y,3.7,.14,.18),knot_mask+.4*collar*(1-knot_mask))
@@ -260,6 +264,66 @@ def anatomy(recipe, x3, y3, z3):
     micro = torch.lerp(micro,field(z3,branch_x,branch_y,.49,.13,.14),knot_mask+.65*collar*(1-knot_mask))
     return (density, knot_mask, collar, inclusion, core_flaws, pores, fine, med,
             broad, micro, amber, ray, Tx, Ty, Tz, u, v)
+
+
+def spalt_field_3d(
+    x3: torch.Tensor,
+    y3: torch.Tensor,
+    z3: torch.Tensor,
+    strength: float = 0.85,
+    seed: int = 747,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """3D volumetric fungal antagonism melanized zone lines & white-rot bleaching (0.0 mm corner-matched!).
+
+    Returns `(zone_line [0..1], bleach_mask [0..1])` evaluated strictly at 3D trunk coordinates `(x3, y3, z3)`.
+    """
+    if strength <= 1e-4:
+        z = torch.zeros_like(x3)
+        return z, z
+    device = x3.device
+    gen = torch.Generator(device=device).manual_seed(seed + 991)
+
+    def _trilin(lx: float, ly: float, lz: float, gsz: int = 9) -> torch.Tensor:
+        v = torch.randn((1, 1, gsz, gsz, gsz), device=device, generator=gen)
+        v[..., -1] = v[..., 0]
+        v[..., -1, :] = v[..., 0, :]
+        v[:, :, -1] = v[:, :, 0]
+        grid = torch.stack(
+            [(x3 / lx).remainder(1.0), (y3 / ly).remainder(1.0), (z3 / lz).remainder(1.0)], dim=-1
+        )
+        return F.grid_sample(v, (2.0 * grid - 1.0)[None, None], align_corners=True)[0, 0, 0]
+
+    # Macro 3D fungal colony territories A, B, C (60-140mm sweeping domains warped organically along wood grain!)
+    wx = 18.0 * _trilin(220.0, 110.0, 110.0, gsz=7) + 6.0 * _trilin(120.0, 65.0, 65.0, gsz=13)
+    wy = 12.0 * _trilin(195.0, 95.0, 95.0, gsz=7) + 4.5 * _trilin(110.0, 60.0, 60.0, gsz=13)
+    wz = 12.0 * _trilin(195.0, 95.0, 95.0, gsz=7) + 4.5 * _trilin(110.0, 60.0, 60.0, gsz=13)
+    # Domain-warped 3D coordinates produce sinuous ink-calligraphic antagonism fronts!
+    x3w, y3w, z3w = x3 + wx, y3 + wy, z3 + wz
+
+    def _trilin_w(lx: float, ly: float, lz: float, gsz: int = 7) -> torch.Tensor:
+        v = torch.randn((1, 1, gsz, gsz, gsz), device=device, generator=gen)
+        v[..., -1] = v[..., 0]
+        v[..., -1, :] = v[..., 0, :]
+        v[:, :, -1] = v[:, :, 0]
+        grid = torch.stack(
+            [(x3w / lx).remainder(1.0), (y3w / ly).remainder(1.0), (z3w / lz).remainder(1.0)], dim=-1
+        )
+        return F.grid_sample(v, (2.0 * grid - 1.0)[None, None], align_corners=True)[0, 0, 0]
+
+    c1 = _trilin_w(340.0, 145.0, 145.0, gsz=7) + 0.24 * _trilin_w(140.0, 75.0, 75.0, gsz=11)
+    c2 = _trilin_w(310.0, 138.0, 138.0, gsz=7) + 0.24 * _trilin_w(130.0, 70.0, 70.0, gsz=11)
+    c3 = _trilin_w(290.0, 152.0, 152.0, gsz=7) + 0.22 * _trilin_w(125.0, 68.0, 68.0, gsz=11)
+
+    # Bold ink-black melanin barrier walls where competing Xylaria fungal territories meet (|c_i - c_j| ~ 0)
+    stacked = torch.stack([c1, c2, c3], dim=0)
+    top2, _ = torch.topk(stacked, k=2, dim=0)
+    gap = (top2[0] - top2[1]).abs()
+    s = float(min(max(strength, 0.0), 1.0))
+    zone_line = (torch.exp(-((gap / (0.048 + 0.032 * s)) ** 2)) * (0.78 + 0.22 * s)).clamp(0.0, 1.0)
+    # White-rot delignification bleaches interior colony pockets cleanly contrasted against dark zone ink!
+    bleach_raw = _smoothstep(0.08, 0.65, top2[0] - 0.05) * (1.0 - 0.92 * zone_line)
+    bleach_mask = (bleach_raw * s * 0.78).clamp(0.0, 0.88)
+    return zone_line, bleach_mask
 
 
 def saw_coordinates(recipe, X2, Y2):
@@ -308,18 +372,33 @@ def generate_wood_pbr(recipe: WoodRecipe, out_dir: Path) -> dict:
 
     lw_mix = torch.clamp(density * 0.88, 0.0, 1.0).unsqueeze(-1)
     base_lin = ew_col * (1.0 - lw_mix) + lw_col * lw_mix
-    # Subtle heartwood/sapwood & fiber-bundle chromatic variation
+    # Subtle heartwood/sapwood & fiber-bundle chromatic variation + crisp medullary ray fleck sheen
     base_lin = torch.lerp(base_lin, kn_col*(1.46-1.01*density[...,None]),knot_mask[...,None])
-    fiber_var = .199*f_fine+.151*f_med+.091*f_coarse+.263*f_micro+.04*ray_field*ray_vis
+    ray_pos = ray_field.clamp_min(0.0)
+    fiber_var = .199*f_fine+.151*f_med+.091*f_coarse+.263*f_micro
     fiber_var = fiber_var * (1-.33*knot_mask)
     base_lin = base_lin * torch.exp(fiber_var.clamp(-1, .75)[...,None])
+    # Medullary rays catch brighter warm-amber chatoyancy on quarter/rift cuts (zero cloudy grey spots!)
+    ray_tint = ew_col * torch.tensor([1.14, 1.08, 0.96], device=device).view(1, 1, 3)
+    base_lin = torch.lerp(base_lin, ray_tint, (ray_pos * ray_vis * 0.42).clamp(0.0, 0.48)[..., None])
     warmth = .378*amber+.108*f_coarse+.05*collar
     base_lin = base_lin*torch.exp(-warmth[...,None]*torch.tensor([.48,.95,1.4],device=device))
-    base_lin = base_lin*((1-.76*inclusion)*(1-.64*pores.clamp(0,1)))[...,None]
+    # Deepen dark bark-inclusion ring around knots + open ring-porous vessel channels
+    bark_incl_col = torch.tensor([0.042, 0.026, 0.015], device=device).view(1, 1, 3)
+    base_lin = torch.lerp(base_lin, bark_incl_col, (inclusion * 0.86).clamp(0.0, 0.92)[..., None])
+    base_lin = base_lin * (1.0 - 0.68 * pores.clamp(0.0, 1.0))[..., None]
 
-    # 6. Virtual Sawing + Fibre Pull-Out Relief (height in mm)
+    # Optional 3D volumetric fungal spalting (white-rot bleaching + razor-sharp melanized antagonism zone lines!)
+    spalt_zone, spalt_bleach = spalt_field_3d(*xyz, strength=recipe.spalting, seed=recipe.seed)
+    if recipe.spalting > 1e-4:
+        pale_rot = torch.tensor([0.82, 0.77, 0.64], device=device).view(1, 1, 3) ** 2.2
+        melanin_col = torch.tensor([0.032, 0.025, 0.022], device=device).view(1, 1, 3) ** 2.2
+        base_lin = torch.lerp(base_lin, pale_rot, (spalt_bleach * (1.0 - 0.65 * knot_mask))[..., None])
+        base_lin = torch.lerp(base_lin, melanin_col, (spalt_zone * 0.92)[..., None])
+
+    # 6. Virtual Sawing + Fibre Pull-Out Relief (height in mm) — recessed knot collars & open vessels!
     saw_marks = .006*_gpu_noise_2d(H,W,8,460,gen,device)
-    h_mm = saw_marks+(.015*f_fine+.006*f_micro-.043*pores)/hardness-.076*inclusion
+    h_mm = saw_marks+(.015*f_fine+.006*f_micro-.052*pores)/hardness-.145*inclusion-.048*knot_mask*core_flaws-.018*spalt_zone
 
     # 7. Through-thickness moisture diffusion (20mm board, 30% -> 9% MC) & Emergent Stress Checking
     # 1D explicit diffusion, Fourier number below 1/2. Small host vector.
@@ -432,11 +511,15 @@ def generate_wood_pbr(recipe: WoodRecipe, out_dir: Path) -> dict:
     wall *= .87 if recipe.species == "scots_pine" else .34
     albedo_lin = torch.lerp(albedo_lin,torch.tensor([.31,.168,.059],device=device),wall[...,None])
 
-    # Physically grounded roughness: varnish smooth (0.24-0.32), bare earlywood rougher (0.62), scratches & dust rough
-    bare_rough = 0.60 - 0.14 * density + 0.04 * f_micro
-    coat_rough = 0.29 - 0.05 * rub_p + 0.025 * f_micro
+    # Physically grounded roughness: varnish smooth (0.24-0.32), medullary ray chatoyancy sheen, bare earlywood rougher
+    bare_rough = 0.60 - 0.14 * density - 0.11 * (ray_pos * ray_vis).clamp(0.0, 0.8) + 0.04 * f_micro
+    coat_rough = 0.29 - 0.05 * rub_p - 0.04 * (ray_pos * ray_vis).clamp(0.0, 0.8) + 0.025 * f_micro
     roughness = bare_rough * (1.0 - cover) + coat_rough * cover
-    roughness = torch.clamp(roughness + 0.22 * scratch_mask + 0.24 * dust + 0.64 * checks.sqrt() + 0.54 * pores.sqrt(), 0.12, 0.96)
+    roughness = torch.clamp(
+        roughness + 0.22 * scratch_mask + 0.24 * dust + 0.64 * checks.sqrt() + 0.54 * pores.sqrt()
+        + 0.18 * inclusion + 0.16 * spalt_bleach + 0.12 * spalt_zone,
+        0.12, 0.96,
+    )
 
     # 12. Normals (OpenGL +Y up), Multi-Scale AO & Anisotropy/Fiber-Tangent Map
     dh_dy, dh_dx = torch.gradient(h_mm)

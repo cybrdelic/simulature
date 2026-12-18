@@ -1023,26 +1023,33 @@ def _shade_volumetric_wood(recipe, x3, y3, z3, surf_nx, surf_ny, surf_nz, dx_mm:
     base_lin = (ew_col * (1.0 - lw_mix) + lw_col * lw_mix) * albedo_lift
     base_lin = torch.lerp(base_lin, kn_col * albedo_lift * (1.46 - 1.01 * density[..., None]), knot_mask[..., None])
 
-    fiber_var = 0.199 * f_fine + 0.151 * f_med + 0.091 * f_coarse + 0.263 * f_micro + 0.055 * ray_field * ray_vis
+    # Bark-inclusion collar & radial knot shrinkage checks + crisp warm-amber oak medullary ray flecks!
+    ray_pos = ray_field.clamp_min(0.0)
+    fiber_var = 0.199 * f_fine + 0.151 * f_med + 0.091 * f_coarse + 0.263 * f_micro
     fiber_var = fiber_var * (1.0 - 0.33 * knot_mask)
     base_lin = base_lin * torch.exp(fiber_var.clamp(-1.0, 0.75)[..., None])
+    ray_tint = ew_col * albedo_lift * torch.tensor([1.14, 1.08, 0.96], device=device).view(1, 1, 3)
+    base_lin = torch.lerp(base_lin, ray_tint, (ray_pos * ray_vis * 0.42).clamp(0.0, 0.46)[..., None])
     warmth = 0.378 * amber + 0.108 * f_coarse + 0.05 * collar
     base_lin = base_lin * torch.exp(-warmth[..., None] * torch.tensor([0.48, 0.95, 1.4], device=device))
-    base_lin = base_lin * ((1.0 - 0.76 * inclusion) * (1.0 - 0.60 * pores.clamp(0.0, 1.0)))[..., None]
+    bark_incl = torch.tensor([0.042, 0.026, 0.015], device=device).view(1, 1, 3)
+    base_lin = torch.lerp(base_lin, bark_incl, (inclusion * 0.88).clamp(0.0, 0.92)[..., None])
+    base_lin = base_lin * (1.0 - 0.64 * pores.clamp(0.0, 1.0))[..., None]
+    base_lin = base_lin * (1.0 - 0.80 * (core_flaws * knot_mask).clamp(0.0, 1.0))[..., None]
     base_lin = base_lin * (1.0 - 0.14 * end_grain_angle[..., None])
 
-    h_mm = (0.022 * f_fine + 0.010 * f_micro - 0.055 * pores) / hardness - 0.085 * inclusion + 0.032 * density
+    h_mm = (0.022 * f_fine + 0.010 * f_micro - 0.062 * pores) / hardness - 0.145 * inclusion - 0.095 * core_flaws * knot_mask + 0.032 * density
     h_np = h_mm.detach().cpu().numpy().astype(np.float32)
     alb_np = base_lin.detach().cpu().numpy().astype(np.float32)
-    rgh_np = (0.34 + 0.26 * (1.0 - density) + 0.18 * pores + 0.14 * end_grain_angle).clamp(0.24, 0.84).detach().cpu().numpy().astype(np.float32)
+    rgh_np = (0.34 + 0.26 * (1.0 - density) - 0.10 * (ray_pos * ray_vis).clamp(0.0, 0.8) + 0.20 * pores + 0.24 * inclusion + 0.42 * core_flaws * knot_mask + 0.14 * end_grain_angle).clamp(0.20, 0.90).detach().cpu().numpy().astype(np.float32)
 
     gy, gx = np.gradient(h_np, dy_mm, dx_mm)
-    nx = -gx * 2.4
-    ny = +gy * 2.4
+    nx = -gx * 2.5
+    ny = +gy * 2.5
     nz = np.ones_like(h_np)
     inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
     nrm_u8 = (np.clip(np.stack([nx * inv, ny * inv, nz * inv], axis=-1) * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8)
-    ao_u8 = (np.clip(1.0 - 0.45 * pores.detach().cpu().numpy() - 0.40 * inclusion.detach().cpu().numpy(), 0.25, 1.0) * 255.0).round().astype(np.uint8)
+    ao_u8 = (np.clip(1.0 - 0.48 * pores.detach().cpu().numpy() - 0.52 * inclusion.detach().cpu().numpy() - 0.58 * (core_flaws * knot_mask).detach().cpu().numpy(), 0.16, 1.0) * 255.0).round().astype(np.uint8)
     rgh_u8 = (np.clip(rgh_np, 0.18, 0.92) * 255.0).round().astype(np.uint8)
 
     return (
@@ -1269,6 +1276,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
     from simulature.flora import (
         build_botanical_bough_prototypes,
         build_species_tree,
+        build_understory_flora_prototypes,
         make_botanical_foliage_atlases,
     )
     from simulature.matter import (
@@ -1277,6 +1285,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
         gen_coastal_sand,
         gen_concrete_broom,
         gen_roof_gravel,
+        gen_sierra_granite,
         gen_stucco_california,
         generate_bark_suite,
     )
@@ -1285,6 +1294,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
         UnifiedRootUpliftTerrain,
         creek_center_y_vec,
         creek_half_width_vec,
+        synthesize_terrain_splat_pbr,
         trail_center_x_vec,
     )
 
@@ -1363,9 +1373,9 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             ("asphalt",  "asphalt_weathered_2k",   "asphalt_weathered_2k", 0, 0, 0.0018, 2.2, 1.0, 0.0, (0.0, 0.0), 64, 144),
             ("concrete", "concrete_broom_nojoint", "concrete_broom_2k",    0, 1, 0.0022, 1.8, 1.0, 0.0, (0.5, 0.5), 64, 144),
             ("stucco",   "stucco_2k",              "stucco_2k",            0, 2, 0.0028, 2.0, 1.0, 0.0, (0.0, 0.0), 64, 144),
-            ("gravel",   "roof_gravel_2k",         "roof_gravel_2k",       1, 0, 0.0072, 2.4, 1.0, 0.0, (0.0, 0.0), 88, 192),
+            ("gravel",   "roof_gravel_2k",         "roof_gravel_2k",       1, 0, 0.0044, 4.0, 1.0, 0.0, (0.0, 0.0), 80, 176),
             ("iron",     "cast_iron_2k",           "cast_iron_2k",         1, 1, 0.0026, 1.8, 1.0, 1.0, (0.0, 0.0), 64, 144),
-            ("sand",     "coastal_sand_2k",        "coastal_sand_2k",      1, 2, 0.0064, 1.6, 1.0, 0.0, (0.0, 0.0), 64, 144),
+            ("sand",     "coastal_sand_2k",        "coastal_sand_2k",      1, 2, 0.0056, 1.8, 1.0, 0.0, (0.0, 0.0), 64, 144),
         ]
 
         for key, sph_stem, slb_stem, row, col, disp_m, sig_px, uv_rep_c, metal_f, uv_off, cube_sub, slb_n in arch_specs:
@@ -1398,10 +1408,13 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             slb_x, slb_w = px + 0.27, 0.40
             assert (slb_x - 0.5 * slb_w) - (sph_x + sph_r) >= 0.14, f"{key} sphere/slab overlap!"
 
-            # Recessed circular seat ring + grounded equal-area Cubesphere (ZERO north-pole pinching!)
+            # Recessed circular seat ring + grounded sphere (seamless equatorial UV for directional sand ripples!)
             add_sphere_collar(mb_plinth, (sph_x, y0, pz - 0.02), r_outer=0.145, r_inner=0.115, height=0.028)
             mb_s = MeshBuilder(f"Hero_Arch_{key}_Sph", m_sph)
-            add_displaced_cubesphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01_s, disp_m=disp_m, n_sub=cube_sub, uv_rep=uv_rep_c)
+            if key == "sand":
+                add_displaced_sphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01_s, disp_m=disp_m, nu=160, nv=80, u_rep=2.0, v_rep=1.0)
+            else:
+                add_displaced_cubesphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01_s, disp_m=disp_m, n_sub=cube_sub, uv_rep=uv_rep_c)
             builders.append(mb_s)
 
             # Solid dark-slate easel wedge + flush-mounted tilted sample slab
@@ -1505,10 +1518,12 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             H_bluff, ClimateConfig(wind_dir_deg=255.0, wind_speed_ms=11.5, annual_precip_mm=380.0, coastal_salinity=0.95, mean_temp_c=16.5, years=48.0)
         )
 
-        gr_alb_s = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
-        gr_alb_l = np.power(np.clip(gr_alb_s, 0.0, 1.0), 2.2) * np.array([0.46, 0.48, 0.50], dtype=np.float32)
-        gr_nrm   = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_normal.png").convert("RGB"), dtype=np.float32) / 255.0
-        gr_mr    = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_mr.png").convert("RGB"), dtype=np.float32) / 255.0
+        # Weather real Voronoi crystalline Sierra Granite for Bay 3 moss-on-stone study (ends blurry clay dough look!)
+        gen_sierra_granite(arch_dir, res=tex_res)
+        gr_alb_s = np.asarray(Image.open(arch_dir / "sierra_granite_2k_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
+        gr_alb_l = np.power(np.clip(gr_alb_s, 0.0, 1.0), 2.2)
+        gr_nrm   = np.asarray(Image.open(arch_dir / "sierra_granite_2k_normal.png").convert("RGB"), dtype=np.float32) / 255.0
+        gr_mr    = np.asarray(Image.open(arch_dir / "sierra_granite_2k_mr.png").convert("RGB"), dtype=np.float32) / 255.0
         gr_h01   = height_from_normal_gl(gr_nrm, macro_sigma_px=1.8)
 
         st_alb_s = np.asarray(Image.open(arch_dir / "stucco_2k_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
@@ -1552,7 +1567,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             add_easel_mounted_slab(mb_w, mb_plinth, slb_x, y0, wz + 0.03, slb_w, slb_w, 0.044, ch01, disp_m=disp_m, tilt_x_deg=24.0, nx=144, ny=144)
             builders.append(mb_w)
 
-        # Center Museum Cutaway Table: Hydraulic Eroded Terrain + 1024^2 Granite/Duff/Water PBR
+        # Center Museum Cutaway Table: 8-Dir Hydraulic Eroded Terrain + Physical Multi-Lithology Geological Splatting!
         rng_t = np.random.default_rng(42)
         mounds = [
             [float(rng_t.uniform(-44, 44)), float(rng_t.uniform(-34, 48)), float(rng_t.uniform(0.22, 0.44)),
@@ -1562,41 +1577,23 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
         terrain = UnifiedRootUpliftTerrain(np.asarray(mounds, dtype=np.float32), x0=-55.0, x1=55.0, y0=-45.0, y1=55.0, nx=224, ny=224, erode_steps=85)
         Z_ter = terrain.grid_z[::-1]
         F_acc = terrain.flow_accum[::-1]
+        W_dep = terrain.water_depth[::-1]
         Z_norm = (Z_ter - Z_ter.min()) / max(float(Z_ter.max() - Z_ter.min()), 1e-5)
 
         tr_res = 1024
-        Z_hi = np.clip(np.asarray(Image.fromarray(Z_norm).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
-        F_hi = np.maximum(np.asarray(Image.fromarray(F_acc.astype(np.float32)).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0)
-        U_hi = np.maximum(np.asarray(Image.fromarray(terrain.grid_uplift[::-1].astype(np.float32)).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0)
-        xs_t = np.linspace(terrain.x0, terrain.x1, tr_res, dtype=np.float32)
-        ys_t = np.linspace(terrain.y0, terrain.y1, tr_res, dtype=np.float32)
-        XX, YY = np.meshgrid(xs_t, ys_t)
-        c_dist = (np.abs(YY - creek_center_y_vec(XX)) / np.maximum(creek_half_width_vec(XX), 0.5))[::-1]
-        c_mask = np.clip(1.0 - (c_dist - 0.58) / 0.35, 0.0, 1.0)
-        t_dist = np.abs(XX - trail_center_x_vec(YY))[::-1]
-        t_mask = np.clip(1.0 - (t_dist - 0.9) / 0.7, 0.0, 1.0) * ((YY >= -40.0) & (YY <= 50.0))[::-1] * (1.0 - c_mask)
-        rill = np.clip(np.log1p(F_hi * 3.5) / max(float(np.log1p(np.percentile(F_hi, 99.0) * 3.5)), 1e-4), 0.0, 1.0)
-        up_n = np.clip(U_hi / max(float(U_hi.max()), 1e-4), 0.0, 1.0)
-
-        rock_micro = _fbm_2d(tr_res, [(18, 0.40), (54, 0.35), (140, 0.25)], seed=901)
-        t_alb = np.stack([
-            0.27 + 0.13 * Z_hi + 0.05 * up_n,
-            0.25 + 0.12 * Z_hi + 0.04 * up_n,
-            0.22 + 0.10 * Z_hi + 0.02 * up_n,
-        ], axis=-1) * np.clip(1.0 + 0.11 * rock_micro[..., None], 0.72, 1.28)
-        t_alb = t_alb * (1.0 - 0.38 * (rill[..., None] ** 1.3))
-        t_alb = t_alb * (1.0 - 0.42 * t_mask[..., None]) + np.array([0.34, 0.26, 0.17]) * (0.42 * t_mask[..., None])
-        t_alb = t_alb * (1.0 - 0.78 * c_mask[..., None]) + np.array([0.04, 0.11, 0.15]) * (0.78 * c_mask[..., None])
-        t_h_micro = Z_hi * 0.42 + rock_micro * 0.0022 * (1.0 - 0.85 * c_mask)
-        t_nrm, t_ao = normal_ao_from_height_2d(t_h_micro, dx_m=2.58 / tr_res, strength=0.75)
-        t_rgh = np.clip(0.88 - 0.22 * rill - 0.76 * c_mask + 0.05 * rock_micro, 0.09, 0.96)
+        dx_ter = (terrain.x1 - terrain.x0) / float(terrain.nx - 1)
+        splat = synthesize_terrain_splat_pbr(Z_ter, F_acc, W_dep, dx_ter, tex_res=tr_res, biome="yosemite_valley")
+        t_alb = splat["albedo_lin"]
+        t_nrm = splat["normal_gl"]
+        t_ao = splat["ao"]
+        t_rgh = splat["roughness"]
 
         m_ter = register_pbr_material(
             materials, images_png, "Hero_TerrainPBR",
             Image.fromarray(lin_to_srgb_u8(t_alb), mode="RGB"),
             Image.fromarray((np.clip(t_nrm, 0, 1) * 255).round().astype(np.uint8), mode="RGB"),
             Image.fromarray(np.stack([(t_ao * 255).round().astype(np.uint8), (t_rgh * 255).round().astype(np.uint8), np.zeros((tr_res, tr_res), dtype=np.uint8)], axis=-1), mode="RGB"),
-            normal_scale=0.85,
+            normal_scale=0.95,
         )
         tx_c, tz_c = B3_X + 0.45, B3_Z - 0.05
         add_box(mb_plinth, (tx_c, 0.20, tz_c), (2.74, 0.40, 2.54))
@@ -1604,7 +1601,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
         add_cutaway_heightfield(mb_ter, mb_plinth, (tx_c, 0.0, tz_c), 2.58, 2.38, 0.41, Z_norm * 0.42)
         builders.append(mb_ter)
 
-        # Right Museum Cutaway Table: 256^2 Elastoplastic Tire Ruts + 1024^2 Granular Wet-Mud PBR
+        # Right Museum Cutaway Table: Rubber-Sheared Glossy Mud Tire Ruts + Standing Puddles + Cloddy Berms
         m = 256
         xm = np.linspace(-1.0, 1.0, m, dtype=np.float32)
         ym = np.linspace(-1.0, 1.0, m, dtype=np.float32)
@@ -1619,36 +1616,39 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             * np.exp(1j * rng_m.uniform(0, 2 * np.pi, km.shape)),
             s=(m, m),
         ).astype(np.float32)
-        rock_m = rock_m / max(float(rock_m.std()), 1e-5) * 0.25
-        H_soil = (0.95 * np.exp(-((Xm + 0.55) ** 2) / 0.28) - 0.85 * np.exp(-((Ym - 0.08) ** 2 + (Xm - 0.05) ** 2) / 0.26) + rock_m).astype(np.float32)
+        rock_m = rock_m / max(float(rock_m.std()), 1e-5) * 0.22
+        H_soil = (0.85 * np.exp(-((Xm + 0.55) ** 2) / 0.30) - 0.72 * np.exp(-((Ym - 0.08) ** 2 + (Xm - 0.05) ** 2) / 0.28) + rock_m).astype(np.float32)
         clim_rut = solve_climate_fields(H_soil, ClimateConfig(annual_precip_mm=1450.0, wind_speed_ms=4.0, years=20.0))
         moist = clim_rut["soil_moisture"].cpu().numpy().astype(np.float32)
-        track_cx = 0.04 + 0.15 * np.sin(Ym * np.pi * 1.15 + 0.3) + 0.04 * np.cos(Ym * np.pi * 2.4)
+        track_cx = 0.04 + 0.14 * np.sin(Ym * np.pi * 1.15 + 0.3) + 0.035 * np.cos(Ym * np.pi * 2.4)
         wheel_mask = np.clip(
-            np.exp(-((Xm - (track_cx - 0.28)) ** 2) / 0.0052) + np.exp(-((Xm - (track_cx + 0.28)) ** 2) / 0.0052),
+            np.exp(-((Xm - (track_cx - 0.28)) ** 2) / 0.0085) + np.exp(-((Xm - (track_cx + 0.28)) ** 2) / 0.0085),
             0.0, 1.0,
         ).astype(np.float32)
         rut = simulate_tire_rut_wear(H_soil, moist, wheel_mask, passes=32, axle_load_kn=14.0, tread_lugs=True)
         dh_rut = rut["delta_h_m"].cpu().numpy().astype(np.float32)
-        Z_rut_base = (H_soil - H_soil.min()) / max(float(H_soil.max() - H_soil.min()), 1e-5) * 0.065
-        Z_rut_vis = Z_rut_base + (dh_rut - dh_rut.min()) * 0.88
+        comp_m = rut["compaction_mask"].cpu().numpy().astype(np.float32)
+        pud_m = rut["puddle_mask"].cpu().numpy().astype(np.float32)
+        Z_rut_base = (H_soil - H_soil.min()) / max(float(H_soil.max() - H_soil.min()), 1e-5) * 0.045
+        Z_rut_vis = Z_rut_base + (dh_rut - dh_rut.min()) * 0.52
 
         mr_res = 1024
         dh_hi = np.asarray(Image.fromarray(dh_rut).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32)
         mo_hi = np.clip(np.asarray(Image.fromarray(moist).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
+        cp_hi = np.clip(np.asarray(Image.fromarray(comp_m).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
+        pd_hi = np.clip(np.asarray(Image.fromarray(pud_m).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
         soil_clod = _fbm_2d(mr_res, [(28, 0.36), (86, 0.36), (220, 0.28)], seed=777)
-        depth_m = np.clip(-dh_hi / max(float(-dh_hi.min()), 1e-4), 0.0, 1.0)
         berm_m = np.clip(dh_hi / max(float(dh_hi.max()), 1e-4), 0.0, 1.0)
-        wet_rut = np.clip(depth_m * (0.45 + 0.55 * mo_hi), 0.0, 1.0)
-
+        wet_rut = np.clip(cp_hi * (0.55 + 0.45 * mo_hi), 0.0, 1.0)
         m_alb = np.stack([
-            0.20 - 0.12 * wet_rut + 0.08 * berm_m,
-            0.155 - 0.095 * wet_rut + 0.065 * berm_m,
-            0.105 - 0.068 * wet_rut + 0.045 * berm_m,
-        ], axis=-1) * np.clip(1.0 + 0.16 * soil_clod[..., None], 0.65, 1.35)
-        m_h_detail = dh_hi * 0.85 + soil_clod * (0.0024 * (1.0 - 0.55 * wet_rut))
-        m_nrm, m_ao = normal_ao_from_height_2d(m_h_detail, dx_m=1.80 / mr_res, strength=1.15)
-        m_rgh = np.clip(0.90 - 0.70 * (wet_rut ** 1.15) - 0.14 * mo_hi + 0.06 * soil_clod, 0.16, 0.96)
+            0.22 - 0.13 * wet_rut - 0.04 * pd_hi + 0.09 * berm_m,
+            0.17 - 0.105 * wet_rut - 0.03 * pd_hi + 0.072 * berm_m,
+            0.115 - 0.074 * wet_rut - 0.02 * pd_hi + 0.050 * berm_m,
+        ], axis=-1) * np.clip(1.0 + 0.16 * soil_clod[..., None] * (1.0 - 0.72 * cp_hi[..., None]), 0.65, 1.35)
+        m_h_detail = dh_hi * 0.72 + soil_clod * (0.0026 * (1.0 - 0.80 * cp_hi) + 0.0018 * berm_m)
+        m_nrm, m_ao = normal_ao_from_height_2d(m_h_detail, dx_m=1.80 / mr_res, strength=1.10)
+        m_nrm = m_nrm * (1.0 - 0.85 * pd_hi[..., None]) + np.array([0.5, 0.5, 1.0], np.float32) * (0.85 * pd_hi[..., None])
+        m_rgh = np.clip(0.90 - 0.56 * cp_hi - 0.28 * pd_hi - 0.10 * mo_hi + 0.07 * berm_m, 0.07, 0.96)
 
         m_rut = register_pbr_material(
             materials, images_png, "Hero_MudRutsPBR",
@@ -1710,15 +1710,37 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
             ("black_oak",      B4_X + 1.8, 7.4, 0.45, 303),
             ("white_alder",    B4_X + 5.1, 7.8, 0.34, 404),
         ]
+        # Add 3D understory bracken ferns & bunchgrass tufts around the new flared buttress root collars!
+        under_protos = build_understory_flora_prototypes(seed=710)
+        mat_under = len(materials)
+        materials.append({
+            "name": "UnderstoryFlora3D",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.62},
+            "doubleSided": True,
+        })
+        mb_under = MeshBuilder("Hero_Bay4_Understory", mat_under)
+        rng_u = np.random.default_rng(711)
         for sp_t, tx, h_m, dbh_m, seed_t in tree_specs:
-            add_box(mb_plinth, (tx, 0.06, B4_Z), (1.40, 0.12, 1.40))
-            tree = build_species_tree(sp_t, height_m=h_m, dbh_m=dbh_m, seed=seed_t, crown_density=1.35, origin_yup=(tx, 0.10, B4_Z))
+            add_box(mb_plinth, (tx, 0.05, B4_Z), (1.76, 0.10, 1.76))
+            tree = build_species_tree(sp_t, height_m=h_m, dbh_m=dbh_m, seed=seed_t, crown_density=1.35, origin_yup=(tx, 0.095, B4_Z))
             mb_tw = MeshBuilder(f"GreyboxTree_{sp_t}", bark_mat_ids[sp_t])
             mb_tw.add_chunk(tree.wood_pos, tree.wood_nrm, tree.wood_uv, tree.wood_idx, tree.wood_col)
             builders.append(mb_tw)
             p_off = proto_offsets[sp_t]
             for local_pi, trans, quat, scl in tree.boughs:
                 instanced_nodes.append((p_off + local_pi, trans, quat, scl))
+            for k_u, ukey in enumerate(("bracken_fern", "bracken_fern", "bunchgrass", "bunchgrass", "bunchgrass")):
+                Pu, Nu, Uu, Cu, Iu = under_protos[ukey]
+                az = k_u * 1.28 + float(rng_u.uniform(-0.35, 0.35))
+                rad = 0.44 + float(rng_u.uniform(0.06, 0.34))
+                scl_u = float(rng_u.uniform(0.75, 1.15))
+                ca_u, sa_u = math.cos(az), math.sin(az)
+                Prot = Pu * scl_u
+                Px = Prot[:, 0] * ca_u + Prot[:, 2] * sa_u + tx + math.cos(az) * rad
+                Pz = -Prot[:, 0] * sa_u + Prot[:, 2] * ca_u + B4_Z + math.sin(az) * rad
+                Py = Prot[:, 1] + 0.095
+                mb_under.add_chunk(np.stack([Px, Py, Pz], axis=-1).astype(np.float32), Nu, Uu, Iu, Cu)
+        builders.append(mb_under)
 
     builders = [mb_floor, mb_wall, mb_plinth, mb_cambium, mb_chrome, mb_cal_grey, mb_cal_white] + builders
     write_glb(builders, proto_builders, instanced_nodes, materials, images_png, glb_path)
@@ -1983,7 +2005,7 @@ def main() -> int:
         ("Eye-Level Front (f=36mm)",                           add_shot("raking", "b1_ang_front", (B1_X + 0.00, 1.22, B1_Z + 5.10), (B1_X + 0.00, 0.62, B1_Z - 0.05), 36.0)),
         ("Ultra-Low 10° Grazing Silhouette (Easel-Mounted)",   add_shot("raking", "b1_ang_low",   (B1_X - 3.65, 0.68, B1_Z + 2.25), (B1_X + 0.45, 0.60, B1_Z + 0.35), 50.0)),
         ("High 52° Bird's-Eye Plinth Audit (f=34mm)",          add_shot("noon",   "b1_ang_high",  (B1_X + 0.00, 4.25, B1_Z + 2.95), (B1_X + 0.00, 0.50, B1_Z - 0.08), 34.0)),
-        ("Rain-Slicked Wet Puddles (Backlit Fresnel RT)",      add_shot("rim",    "b1_ang_wet",   (B1_X - 3.05, 1.24, B1_Z + 3.95), (B1_X + 0.15, 0.56, B1_Z - 0.10), 36.0, weather_cmd="weather 0.65 0.98 0.85 0.5")),
+        ("Rain-Slicked Wet Puddles (Backlit Fresnel RT)",      add_shot("rim",    "b1_ang_wet",   (B1_X - 3.05, 1.24, B1_Z + 3.95), (B1_X + 0.15, 0.56, B1_Z - 0.10), 36.0, weather_cmd="weather 0.30 0.52 0.38 0.25")),
     ]
 
     for rig in LIGHTING_RIGS:

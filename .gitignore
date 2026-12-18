@@ -6,5 +6,9 @@ dist/
 out/
 qa/raw/
 qa/tmp*
+qa/*.log
+qa/*.mp4
+qa/*.wav
+qa/kino_*/
 local_archive/
 examples/out/

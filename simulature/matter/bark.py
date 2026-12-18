@@ -171,24 +171,27 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
             return heterogeneity(x, y, fx, fy)
 
         macro_w = str_a(6, 5)
-        horiz_band = str_a(4, 22) + 0.55 * str_a(9, 48)
-        periderm_fine = str_a(180, 140) + 0.65 * str_a(420, 360)
-        # Organic horizontal circumferential bark stretch-wrinkles & rough corky bands (zero polygonal Voronoi hexes!)
-        wrinkle_n = str_a(10, 42) + 0.55 * str_a(26, 96) + 0.30 * str_a(64, 180)
-        check_zone = _smoothstep(0.45, 1.35, macro_w + 0.55 * str_a(8, 16))
-        shallow_chk = _smoothstep(1.25, 2.25, -wrinkle_n) * check_zone * 0.78
+        horiz_band = str_a(4, 24) + 0.55 * str_a(10, 56) + 0.30 * str_a(22, 110)
+        # Crisp multi-octave taut papery periderm micro-grain (eliminates soft/blurry cylinder look!)
+        periderm_fine = 0.42 * str_a(180, 140) + 0.34 * str_a(460, 380) + 0.24 * str_a(980, 820)
+        # Horizontal circumferential papery micro-peel lips & subtle bark stretch wrinkles
+        peel_band = str_a(14, 68) + 0.50 * str_a(36, 150)
+        peel_lip = _smoothstep(1.05, 2.05, peel_band) * _smoothstep(-0.2, 1.1, str_a(18, 22))
+        wrinkle_n = str_a(12, 48) + 0.55 * str_a(32, 112) + 0.30 * str_a(76, 210)
+        check_zone = _smoothstep(0.35, 1.25, macro_w + 0.55 * str_a(8, 16))
+        shallow_chk = _smoothstep(1.15, 2.15, -wrinkle_n) * check_zone * 0.85
 
-        # True Horizontal Corky Lenticels (spindle-shaped transverse gas-exchange pores!)
+        # True Horizontal Corky Lenticels (950 multi-scale raised spindle lips + recessed amber-brown gas-exchange slits!)
         lent_h = torch.zeros((R, R), device=device, dtype=torch.float32)
         lent_pore = torch.zeros((R, R), device=device, dtype=torch.float32)
-        n_lent = 580
+        n_lent = 950
         px_mm_x = R / width
         px_mm_y = R / height
         ly_base = (torch.rand((n_lent,), generator=gen, device=device) * float(R) + float(shift_px[1])).remainder(float(R))
         lx_base = (torch.rand((n_lent,), generator=gen, device=device) * float(R) + float(shift_px[0])).remainder(float(R))
-        lw_px = ((10.0 + 26.0 * (torch.rand((n_lent,), generator=gen, device=device) ** 1.3)) * 0.5 * px_mm_x).clamp_min(2.2)
-        lh_px = ((1.4 + 2.8 * torch.rand((n_lent,), generator=gen, device=device)) * 0.5 * px_mm_y).clamp_min(0.8)
-        l_amp = 0.65 + 0.95 * torch.rand((n_lent,), generator=gen, device=device)
+        lw_px = ((5.5 + 28.0 * (torch.rand((n_lent,), generator=gen, device=device) ** 1.45)) * 0.5 * px_mm_x).clamp_min(1.8)
+        lh_px = ((1.2 + 3.0 * torch.rand((n_lent,), generator=gen, device=device)) * 0.5 * px_mm_y).clamp_min(0.8)
+        l_amp = 0.72 + 1.05 * torch.rand((n_lent,), generator=gen, device=device)
 
         rx_m = min(max(4, int(math.ceil(float(lw_px.max().item()) * 1.25))), R // 10)
         ry_m = min(max(2, int(math.ceil(float(lh_px.max().item()) * 2.0))), R // 24)
@@ -202,56 +205,65 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
             px = (lx_base[b0:b1, None, None].long() + ox_g[None].long()).remainder(R)
             py = (ly_base[b0:b1, None, None].long() + oy_g[None].long()).remainder(R)
             u = ox_g[None] / lw_px[b0:b1, None, None]
-            # Spindle eye shape: height tapers cleanly to pointed ends as |u| -> 1
             eye_h = lh_px[b0:b1, None, None] * (1.0 - u * u).clamp_min(0.05).pow(0.65)
             v = oy_g[None] / eye_h
             r2 = u * u + v * v
-            # Raised corky lip around perimeter + recessed dark lenticel slit along center (v ~ 0)
-            lip = torch.exp(-((r2.sqrt() - 0.85) / 0.32) ** 2) * (r2 < 1.35).float() * l_amp[b0:b1, None, None]
-            slit = torch.exp(-(v / 0.42) ** 2) * (1.0 - u * u).clamp_min(0.0) * l_amp[b0:b1, None, None]
+            lip = torch.exp(-((r2.sqrt() - 0.85) / 0.28) ** 2) * (r2 < 1.32).float() * l_amp[b0:b1, None, None]
+            slit = torch.exp(-(v / 0.36) ** 2) * (1.0 - u * u).clamp_min(0.0) * l_amp[b0:b1, None, None]
             fidx = (py * R + px).reshape(-1)
             f_lh.scatter_reduce_(0, fidx, lip.reshape(-1), reduce="amax", include_self=True)
             f_lp.scatter_reduce_(0, fidx, slit.reshape(-1), reduce="amax", include_self=True)
 
-        # Crustose pale-olive / silver-grey lichen discs (characteristic of riparian Sierra White Alder!)
-        lich_raw = 0.50 * str_a(14, 14) + 0.30 * str_a(38, 38) + 0.20 * str_a(96, 96)
-        lichen_mask = _smoothstep(0.65 - 0.45 * recipe.lichen, 1.15 - 0.35 * recipe.lichen, lich_raw) * (1.0 - shallow_chk)
+        # Crisp Lobed Crustose Lichen Thalli with Dark Fungal Prothallus Margins (NOT blurry airbrush patches!)
+        lich_field = 0.48 * str_a(18, 18) + 0.32 * str_a(54, 54) + 0.20 * str_a(160, 160)
+        lich_thr = 0.62 - 0.45 * recipe.lichen
+        lichen_mask = torch.sigmoid((lich_field - lich_thr) * 14.0) * (1.0 - shallow_chk)
+        # Characteristic dark prothallus border rim where lichen thallus meets bare bark
+        lichen_rim = torch.exp(-((lich_field - lich_thr) / 0.08) ** 2) * (1.0 - shallow_chk) * (0.4 + 0.6 * recipe.lichen)
+        lich_micro = str_a(320, 320)
 
         h_mm = (
             0.85 * macro_w
-            + 0.42 * horiz_band
-            + 0.24 * periderm_fine
-            + 1.35 * lent_h
-            - 1.15 * lent_pore
-            - 3.8 * shallow_chk
-            + 0.32 * lichen_mask
+            + 0.46 * horiz_band
+            + 0.42 * periderm_fine
+            + 0.95 * peel_lip
+            + 1.95 * lent_h
+            - 1.55 * lent_pore
+            - 4.4 * shallow_chk
+            + 0.52 * lichen_mask * (0.75 + 0.35 * lich_micro)
         )
-        h_mm = _periodic_blur(h_mm, 0.32, 0.32)
+        h_mm = _periodic_blur(h_mm, 0.18, 0.18)
 
-        # Smooth pale silver-ash / warm dove-grey alder periderm + dark-brown lenticel slits + pale sage lichen
-        c_periderm = torch.tensor([0.52, 0.50, 0.46], device=device) ** 2.2
-        c_band_dark = torch.tensor([0.34, 0.32, 0.28], device=device) ** 2.2
-        c_lent_lip = torch.tensor([0.46, 0.41, 0.34], device=device) ** 2.2
-        c_lent_slit = torch.tensor([0.16, 0.115, 0.082], device=device) ** 2.2
-        c_chk = torch.tensor([0.14, 0.12, 0.095], device=device) ** 2.2
-        c_lich = torch.tensor([0.42, 0.46, 0.34], device=device) ** 2.2
+        # Smooth pale silver-ash / warm dove-grey alder periderm + crisp lenticels + papery peels + sage/pale-grey crustose lichens
+        c_periderm = torch.tensor([0.55, 0.53, 0.49], device=device) ** 2.2
+        c_band_dark = torch.tensor([0.33, 0.31, 0.27], device=device) ** 2.2
+        c_peel_pale = torch.tensor([0.66, 0.63, 0.56], device=device) ** 2.2
+        c_lent_lip = torch.tensor([0.50, 0.43, 0.34], device=device) ** 2.2
+        c_lent_slit = torch.tensor([0.13, 0.090, 0.062], device=device) ** 2.2
+        c_chk = torch.tensor([0.11, 0.095, 0.078], device=device) ** 2.2
+        c_lich_sage = torch.tensor([0.46, 0.51, 0.37], device=device) ** 2.2
+        c_lich_pale = torch.tensor([0.64, 0.65, 0.58], device=device) ** 2.2
+        c_prothallus = torch.tensor([0.18, 0.19, 0.16], device=device) ** 2.2
 
         albedo_lin = torch.lerp(c_band_dark, c_periderm, _smoothstep(-1.4, 1.3, 0.55 * macro_w + 0.45 * horiz_band)[..., None])
-        albedo_lin = albedo_lin * torch.exp((0.12 * periderm_fine).clamp(-0.4, 0.4)[..., None])
-        albedo_lin = torch.lerp(albedo_lin, c_lent_lip, (lent_h * 0.65).clamp(0.0, 0.85)[..., None])
-        albedo_lin = torch.lerp(albedo_lin, c_lent_slit, (lent_pore * 0.88).clamp(0.0, 0.92)[..., None])
-        albedo_lin = torch.lerp(albedo_lin, c_chk, (shallow_chk * 0.85)[..., None])
-        albedo_lin = torch.lerp(albedo_lin, c_lich, (lichen_mask * 0.48)[..., None])
+        albedo_lin = albedo_lin * torch.exp((0.18 * periderm_fine).clamp(-0.45, 0.45)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, c_peel_pale, (peel_lip * 0.52).clamp(0.0, 0.65)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, c_lent_lip, (lent_h * 0.74).clamp(0.0, 0.88)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, c_lent_slit, (lent_pore * 0.92).clamp(0.0, 0.95)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, c_chk, (shallow_chk * 0.88)[..., None])
+        lich_col = torch.lerp(c_lich_sage, c_lich_pale, _smoothstep(-0.8, 1.2, str_a(28, 28) + 0.4 * lich_micro)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, c_prothallus, (lichen_rim * 0.55).clamp(0.0, 0.65)[..., None])
+        albedo_lin = torch.lerp(albedo_lin, lich_col, (lichen_mask * 0.68).clamp(0.0, 0.78)[..., None])
 
-        h_blur_s = _periodic_blur(h_mm, 2.5, 2.5)
-        h_blur_l = _periodic_blur(h_mm, 14.0, 14.0)
+        h_blur_s = _periodic_blur(h_mm, 2.2, 2.2)
+        h_blur_l = _periodic_blur(h_mm, 12.0, 12.0)
         ao = torch.clamp(
-            torch.exp(-torch.clamp((h_blur_s - h_mm) * 0.22, min=0.0))
-            * torch.exp(-torch.clamp((h_blur_l - h_mm) * 0.09, min=0.0))
-            * (1.0 - 0.35 * shallow_chk),
-            0.16, 1.0,
+            torch.exp(-torch.clamp((h_blur_s - h_mm) * 0.25, min=0.0))
+            * torch.exp(-torch.clamp((h_blur_l - h_mm) * 0.10, min=0.0))
+            * (1.0 - 0.38 * shallow_chk),
+            0.14, 1.0,
         )
-        roughness = (0.72 + 0.12 * shallow_chk + 0.14 * lent_pore + 0.10 * lichen_mask + 0.04 * periderm_fine).clamp(0.55, 0.96)
+        roughness = (0.68 + 0.14 * shallow_chk + 0.15 * lent_pore + 0.18 * lichen_mask - 0.08 * peel_lip + 0.06 * periderm_fine).clamp(0.48, 0.96)
         deep_fissure = shallow_chk
         exposed_inner = lent_pore.clamp(0.0, 1.0)
     elif recipe.species == "california_fan_palm":
@@ -411,10 +423,14 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
         )
 
         if recipe.lichen > 0.01:
-            lich_n = .52*strands(28,16)+.27*chips+.21*dust
-            lichen_mask = _smoothstep(0.85 - 0.55 * recipe.lichen, 1.25 - 0.45 * recipe.lichen, lich_n) * plate_mask * layer1
-            lichen_col = torch.tensor([0.36, 0.42, 0.27], device=device).view(1, 1, 3) ** 2.2
-            albedo_lin = albedo_lin * (1.0 - 0.36 * lichen_mask.unsqueeze(-1)) + lichen_col * (0.36 * lichen_mask.unsqueeze(-1))
+            lich_n = .46*strands(28,16)+.30*chips+.24*dust
+            # Sharp lobed crustose/foliose lichen rosettes anchored to outer weathered plate rims & ledges
+            ledge_up = (torch.roll(h_mm, -1, dims=0) - h_mm).clamp_min(0.0)
+            ledge_b = _smoothstep(0.05, 0.45, ledge_up)
+            lich_thr = 0.82 - 0.55 * recipe.lichen
+            lichen_mask = torch.sigmoid((lich_n + 0.22 * ledge_b - lich_thr) * 9.5) * plate_mask * layer1
+            lichen_col = torch.tensor([0.42, 0.48, 0.26], device=device).view(1, 1, 3) ** 2.2
+            albedo_lin = albedo_lin * (1.0 - 0.48 * lichen_mask.unsqueeze(-1)) + lichen_col * (0.48 * lichen_mask.unsqueeze(-1))
         else:
             lichen_mask = torch.zeros_like(h_mm)
 

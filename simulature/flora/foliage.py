@@ -35,14 +35,15 @@ def _lin_to_srgb(lin: np.ndarray) -> np.ndarray:
 def _dilate_rgba_and_normal(
     rgb: np.ndarray, alpha: np.ndarray, nrm: np.ndarray, passes: int = 24
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Bleed foreground RGB and normal vectors outward into transparent pixels (clamped edges -> zero cross-border wrap!)."""
+    """Bleed foreground RGB and smoothly relaxed normals outward into transparent pixels (zero harsh edge spikes!)."""
     out_rgb = rgb.copy()
     out_nrm = nrm.copy()
-    valid = alpha > 0.12
+    valid = alpha > 0.25
+    flat_n = np.array([0.5, 0.5, 1.0], dtype=np.float32)
     H, W = alpha.shape
     shifts = ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
     weights = (1.0, 1.0, 1.0, 1.0, 0.707, 0.707, 0.707, 0.707)
-    for _ in range(passes):
+    for p_i in range(passes):
         if bool(valid.all()):
             break
         acc_rgb = np.zeros_like(out_rgb)
@@ -62,17 +63,25 @@ def _dilate_rgba_and_normal(
             break
         inv = 1.0 / np.maximum(acc_w[fill], 1e-4)
         out_rgb[fill] = acc_rgb[fill] * inv[:, None]
-        out_nrm[fill] = acc_nrm[fill] * inv[:, None]
+        n_fill = acc_nrm[fill] * inv[:, None]
+        # Relax exterior dilated normals gently toward flat +Z beyond 2px so mipmaps stay silky without neon fringes
+        relax = min(0.85, max(0.0, (p_i - 1) / 10.0))
+        n_fill = n_fill * (1.0 - relax) + flat_n[None, :] * relax
+        nv = n_fill * 2.0 - 1.0
+        nv /= np.maximum(np.linalg.norm(nv, axis=-1, keepdims=True), 1e-5)
+        out_nrm[fill] = np.clip(nv * 0.5 + 0.5, 0.0, 1.0)
         valid[fill] = True
     return out_rgb, out_nrm
 
 
 def _height_to_normal(height: np.ndarray, alpha: np.ndarray, strength: float = 5.5) -> np.ndarray:
-    """Compute CybrVybe Vulkan/DX tangent-space normal map (-dH/dx, +dH/dy_row, +1) masked cleanly to alpha."""
-    # Smoothly replace transparent height with local neighborhood height before gradient so edges don't form cliffs
+    """Compute CybrVybe Vulkan/DX tangent-space normal map (-dH/dx, +dH/dy_row, +1) with zero edge cliff artifacts."""
+    # Dilate strictly from fully-opaque interior pixels (alpha > 0.72) so anti-aliased fringe pixels never form height cliffs!
     h_pad = height.copy()
-    valid = alpha > 0.15
-    for _ in range(6):
+    valid = alpha > 0.72
+    if not bool(valid.any()):
+        valid = alpha > 0.15
+    for _ in range(10):
         acc = np.zeros_like(h_pad)
         cnt = np.zeros_like(h_pad)
         for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
@@ -87,8 +96,8 @@ def _height_to_normal(height: np.ndarray, alpha: np.ndarray, strength: float = 5
         h_pad[m] = acc[m] / cnt[m]
         valid[m] = True
 
-    gx = (np.roll(h_pad, -1, axis=1) - np.roll(h_pad, 1, axis=1)) * strength
-    gy = (np.roll(h_pad, -1, axis=0) - np.roll(h_pad, 1, axis=0)) * strength
+    gx = np.clip((np.roll(h_pad, -1, axis=1) - np.roll(h_pad, 1, axis=1)) * strength, -1.6, 1.6)
+    gy = np.clip((np.roll(h_pad, -1, axis=0) - np.roll(h_pad, 1, axis=0)) * strength, -1.6, 1.6)
     nx, ny, nz = -gx, gy, np.ones_like(h_pad, dtype=np.float32)
     inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-6)
     nrm = np.stack([nx * inv * 0.5 + 0.5, ny * inv * 0.5 + 0.5, nz * inv * 0.5 + 0.5], axis=-1).astype(np.float32)
@@ -311,15 +320,20 @@ class _BotanicalCanvas:
         if not bool((cov > 0.01).any()):
             return
 
-        # Natural botanical color graduation: deeper chlorophyll at base -> warmer sunlit apex + subtle margin warmth + vein contrast!
+        # Natural botanical color graduation: deeper chlorophyll at base -> sunlit yellow-green apex + subtle sun-scorch/aging!
         edge_prox = np.clip(au / np.maximum(half_w, 0.12), 0.0, 1.0)
-        mottle = 0.94 + 0.12 * np.sin(av * 14.0 + u * 6.0) * np.cos(av * 9.0 - u * 8.0)
+        mottle = 0.90 + 0.16 * np.sin(av * 14.0 + u * 6.0) * np.cos(av * 9.0 - u * 8.0)
         leaf_col = (c_base[None, None, :] * (1.0 - av[..., None]) + c_tip[None, None, :] * av[..., None]) * mottle[..., None]
-        # Subtle warm sunlit translucency near outer rim
-        leaf_col *= (0.92 + 0.18 * (edge_prox ** 2))[..., None]
+        # Subtle warm sunlit carotenoid rim & occasional dry margin tip scorch (breaks uniform CG green!)
+        scorch_prob = float(rng.uniform(0.0, 1.0))
+        if scorch_prob > 0.62:
+            scorch_m = np.clip((edge_prox - 0.72) * 3.6, 0.0, 1.0) * np.clip((av - 0.35) * 1.8, 0.0, 1.0)
+            c_scorch = np.array([0.165, 0.115, 0.028], dtype=np.float32)
+            leaf_col = leaf_col * (1.0 - 0.55 * scorch_m[..., None]) + c_scorch[None, None, :] * (0.55 * scorch_m[..., None])
+        leaf_col *= (0.91 + 0.22 * (edge_prox ** 2))[..., None]
         # Blend crisp venation color
         leaf_col = leaf_col * (1.0 - 0.52 * vein_mask[..., None]) + c_vein[None, None, :] * (0.52 * vein_mask[..., None])
-        self._blend_patch(y0, y1, x0, x1, cov, np.clip(leaf_col, 0.008, 0.92), p_hgt, shadow_ao=0.22)
+        self._blend_patch(y0, y1, x0, x1, cov, np.clip(leaf_col, 0.008, 0.92), p_hgt, shadow_ao=0.24)
 
 
 def _render_ponderosa_quadrant(rng: np.random.Generator, variant: int, q_size: int = 1024) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -463,42 +477,43 @@ def _render_cedar_quadrant(rng: np.random.Generator, variant: int, q_size: int =
         col = (col * (0.86 + 0.24 * ridge[..., None]) + c_node[None, None, :] * (0.28 * seam_m[..., None])) * depth_k
         cv._blend_patch(y0, y1, x0, x1, cov, np.clip(col, 0.008, 0.92), p_hgt, shadow_ao=0.14)
 
-    p0 = (S * 0.50, S * 0.93)
-    p1 = (S * (0.50 + float(rng.uniform(-0.06, 0.06))), S * 0.55)
-    p2 = (S * (0.50 + float(rng.uniform(-0.08, 0.08))), S * 0.20)
-    cv.draw_curved_stroke(p0, p1, p2, 5.8, 1.8, c_stem * 0.88, c_deep * 1.10, h_base=0.46, h_bump=0.18, bark_scales=True)
+    p0 = (S * 0.50, S * 0.94)
+    p1 = (S * (0.50 + float(rng.uniform(-0.07, 0.07))), S * 0.54)
+    p2 = (S * (0.50 + float(rng.uniform(-0.09, 0.09))), S * 0.14)
+    cv.draw_curved_stroke(p0, p1, p2, 4.4, 1.4, c_stem * 0.88, c_deep * 1.15, h_base=0.46, h_bump=0.16, bark_scales=True)
 
-    for i in range(15):
-        tf = 0.10 + 0.86 * (i / 14.0)
+    # Lush yet airy Calocedrus decurrens feather-plume branching (~42% rich canopy fill with lacy light-filtering edges!)
+    for i in range(14):
+        tf = 0.08 + 0.86 * (i / 13.0)
         omt = 1.0 - tf
         bx = omt * omt * p0[0] + 2 * omt * tf * p1[0] + tf * tf * p2[0]
         by = omt * omt * p0[1] + 2 * omt * tf * p1[1] + tf * tf * p2[1]
         dx = 2 * omt * (p1[0] - p0[0]) + 2 * tf * (p2[0] - p1[0])
         dy = 2 * omt * (p1[1] - p0[1]) + 2 * tf * (p2[1] - p1[1])
         tang = math.atan2(dy, dx)
-        env = math.sin(tf * math.pi) ** 0.68 * (1.10 - 0.38 * tf)
+        env = math.sin(tf * math.pi) ** 0.65 * (1.10 - 0.30 * tf)
         for sgn in (-1.0, 1.0):
-            lat_len = S * (0.12 + 0.24 * env) * float(rng.uniform(0.86, 1.14))
-            ang2 = tang + sgn * float(rng.uniform(0.56, 0.88)) * (1.06 - 0.30 * tf)
-            bend = sgn * float(rng.uniform(0.08, 0.22))
+            lat_len = S * (0.14 + 0.25 * env) * float(rng.uniform(0.86, 1.14))
+            ang2 = tang + sgn * float(rng.uniform(0.56, 0.90)) * (1.04 - 0.26 * tf)
+            bend = sgn * float(rng.uniform(0.10, 0.22))
             m2 = (bx + math.cos(ang2) * lat_len * 0.52, by + math.sin(ang2) * lat_len * 0.52)
-            e2 = (float(np.clip(bx + math.cos(ang2 + bend) * lat_len, S * 0.08, S * 0.92)),
-                  float(np.clip(by + math.sin(ang2 + bend) * lat_len, S * 0.10, S * 0.90)))
-            cv.draw_curved_stroke((bx, by), m2, e2, 2.8 * (1 - 0.4 * tf), 1.2, c_stem * 0.5 + c_deep * 0.5, c_mid * 1.05, h_base=0.44, h_bump=0.12)
-            n_sub = max(5, int(lat_len / 32.0))
+            e2 = (float(np.clip(bx + math.cos(ang2 + bend) * lat_len, S * 0.06, S * 0.94)),
+                  float(np.clip(by + math.sin(ang2 + bend) * lat_len, S * 0.06, S * 0.92)))
+            cv.draw_curved_stroke((bx, by), m2, e2, 2.5 * (1 - 0.35 * tf), 1.0, c_stem * 0.45 + c_deep * 0.55, c_mid * 1.08, h_base=0.44, h_bump=0.11)
+            n_sub = max(4, int(lat_len / 34.0))
             for si in range(n_sub):
-                sf = 0.12 + 0.84 * (si / float(max(1, n_sub - 1)))
+                sf = 0.14 + 0.82 * (si / float(max(1, n_sub - 1)))
                 sx = bx * (1 - sf) + e2[0] * sf
                 sy = by * (1 - sf) + e2[1] * sf
-                s_env = (1.0 - 0.42 * sf) * float(rng.uniform(0.84, 1.16))
+                s_env = (1.0 - 0.38 * sf) * float(rng.uniform(0.84, 1.16))
                 for ls in (-1.0, 1.0):
-                    a3 = ang2 + bend * sf + ls * float(rng.uniform(0.36, 0.62))
-                    l3 = min(lat_len * 0.42 * s_env, S * 0.115)
-                    depth_k = 0.82 + 0.26 * (0.5 * tf + 0.5 * sf)
-                    draw_scale_spraylet(sx, sy, a3, l3, width=5.6 * (1.0 - 0.22 * tf), depth_k=depth_k, h_base=0.50 + 0.12 * sf)
-            draw_scale_spraylet(e2[0] - math.cos(ang2) * 14.0, e2[1] - math.sin(ang2) * 14.0, ang2 + bend, min(lat_len * 0.30, S * 0.10), 5.0, 1.08, 0.64)
-    for ls in (-0.34, 0.0, 0.34):
-        draw_scale_spraylet(p2[0], p2[1] + 16.0, -math.pi * 0.5 + ls + float(rng.uniform(-0.08, 0.08)), S * 0.115, 5.4, 1.10, 0.66)
+                    a3 = ang2 + bend * sf + ls * float(rng.uniform(0.36, 0.64))
+                    l3 = min(lat_len * 0.44 * s_env, S * 0.112)
+                    depth_k = 0.84 + 0.28 * (0.5 * tf + 0.5 * sf)
+                    draw_scale_spraylet(sx, sy, a3, l3, width=4.3 * (1.0 - 0.18 * tf), depth_k=depth_k, h_base=0.50 + 0.12 * sf)
+            draw_scale_spraylet(e2[0] - math.cos(ang2) * 10.0, e2[1] - math.sin(ang2) * 10.0, ang2 + bend, min(lat_len * 0.34, S * 0.105), 3.9, 1.12, 0.64)
+    for ls in (-0.38, 0.0, 0.38):
+        draw_scale_spraylet(p2[0], p2[1] + 12.0, -math.pi * 0.5 + ls + float(rng.uniform(-0.08, 0.08)), S * 0.115, 4.1, 1.14, 0.66)
     return cv.rgb, cv.alpha, cv.height
 
 
@@ -701,16 +716,16 @@ def make_botanical_foliage_atlases(
     out: dict[str, tuple[bytes, bytes]] = {}
     for tag, fn, seed, bark_col, nstr in specs:
         if cache_dir is not None:
-            p_alb = cache_dir / f"botanical_v3_{tag}_rgba.png"
-            p_nrm = cache_dir / f"botanical_v3_{tag}_nrm.png"
+            p_alb = cache_dir / f"botanical_v5_{tag}_rgba.png"
+            p_nrm = cache_dir / f"botanical_v5_{tag}_nrm.png"
             if p_alb.is_file() and p_nrm.is_file():
                 out[tag] = (p_alb.read_bytes(), p_nrm.read_bytes())
                 continue
         alb_b, nrm_b = _build_species_atlas(fn, seed, bark_col, nstr, debug_dir, tag)
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            (cache_dir / f"botanical_v3_{tag}_rgba.png").write_bytes(alb_b)
-            (cache_dir / f"botanical_v3_{tag}_nrm.png").write_bytes(nrm_b)
+            (cache_dir / f"botanical_v5_{tag}_rgba.png").write_bytes(alb_b)
+            (cache_dir / f"botanical_v5_{tag}_nrm.png").write_bytes(nrm_b)
         out[tag] = (alb_b, nrm_b)
     return out
 
@@ -1000,28 +1015,28 @@ def build_botanical_bough_prototypes(
     ]
     for ci, (c_in, c_out) in enumerate(cedar_tints):
         pts, uvs, cols, tris = [], [], [], []
-        for fk in range(4):
-            az = fk * (math.pi * 0.5) + float(rng.uniform(-0.32, 0.32))
-            tdir = np.array([math.cos(az) * 0.86, math.sin(az) * 0.86, float(rng.uniform(0.05, 0.42))], np.float32)
-            tlen = float(rng.uniform(0.30, 0.42))
-            _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.0075, 0.0028, rng, np.array([0.52, 0.44, 0.38], np.float32))
-            for si in range(3):
-                tf = 0.20 + 0.70 * (si / 2.0)
+        for fk in range(5):
+            az = fk * (2.0 * math.pi / 5.0) + float(rng.uniform(-0.28, 0.28))
+            tdir = np.array([math.cos(az) * 0.88, math.sin(az) * 0.88, float(rng.uniform(0.02, 0.36))], np.float32)
+            tlen = float(rng.uniform(0.36, 0.48))
+            _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.0080, 0.0028, rng, np.array([0.52, 0.44, 0.38], np.float32))
+            for si in range(4):
+                tf = 0.16 + 0.76 * (si / 3.0)
                 s_root = d * (tlen * tf)
-                yaw_off = (si - 1) * float(rng.uniform(0.35, 0.58))
-                roll = float(rng.uniform(-0.68, 0.68)) + (0.55 if si == 1 else -0.35)
-                fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, -0.18], np.float32)
+                yaw_off = (si - 1.5) * float(rng.uniform(0.28, 0.48))
+                roll = float(rng.uniform(-0.62, 0.62)) + (0.48 if si % 2 == 1 else -0.35)
+                fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, -0.22], np.float32)
                 fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                 lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
                 lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
                 up0 = np.cross(lat0, fwd)
                 side = lat0 * math.cos(roll) + up0 * math.sin(roll)
                 up = np.cross(side, fwd)
-                s_len = float(rng.uniform(0.46, 0.62))
-                s_wid = s_len * float(rng.uniform(0.76, 0.94))
+                s_len = float(rng.uniform(0.38, 0.52))
+                s_wid = s_len * float(rng.uniform(0.68, 0.84))
                 _add_curved_sprig(
                     pts, uvs, cols, tris, s_root - fwd * 0.05, fwd, side, up,
-                    length=s_len, width=s_wid, arch=float(rng.uniform(0.12, 0.22)), camber=float(rng.uniform(0.05, 0.11)),
+                    length=s_len, width=s_wid, arch=float(rng.uniform(0.18, 0.30)), camber=float(rng.uniform(0.06, 0.11)),
                     quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
                 )
         for ui in range(2):
@@ -1030,9 +1045,9 @@ def build_botanical_bough_prototypes(
             side = np.array([-math.sin(az), math.cos(az), 0.18], np.float32); side /= max(float(np.linalg.norm(side)), 1e-6)
             up = np.cross(side, fwd)
             _add_curved_sprig(
-                pts, uvs, cols, tris, np.array([0.0, 0.0, 0.08], np.float32), fwd, side, up,
-                length=0.48, width=0.42, arch=0.14, camber=0.07,
-                quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.06, flip_u=bool(ui),
+                pts, uvs, cols, tris, np.array([0.0, 0.0, 0.06], np.float32), fwd, side, up,
+                length=0.34, width=0.25, arch=0.16, camber=0.06,
+                quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.08, flip_u=bool(ui),
             )
         P, N, U, I, C = _finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.18, sky_bias=0.14)
         mb_cedar_boughs[ci].add_chunk(P, N, U, I, C)
@@ -1124,6 +1139,136 @@ def build_botanical_bough_prototypes(
                 )
         P, N, U, I, C = _finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.16, sky_bias=0.12)
         mb_alder_boughs[ai].add_chunk(P, N, U, I, C)
+
+
+def build_understory_flora_prototypes(
+    seed: int = 710,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Build pure-3D opaque understory botanical meshes in Y-up meters (ZERO flat cards!).
+
+    Returns dict mapping `'bracken_fern'`, `'bunchgrass'`, `'shelf_fungi'` to
+    `(pos, nrm, uv, col, idx)` tuples ready for hardware instancing or GLB export.
+    """
+    rng = np.random.default_rng(seed)
+
+    def _smooth_n(P: np.ndarray, I: np.ndarray) -> np.ndarray:
+        N = np.zeros_like(P, dtype=np.float32)
+        t = I.reshape(-1, 3)
+        e1 = P[t[:, 1]] - P[t[:, 0]]
+        e2 = P[t[:, 2]] - P[t[:, 0]]
+        fn = np.cross(e1, e2)
+        np.add.at(N, t[:, 0], fn)
+        np.add.at(N, t[:, 1], fn)
+        np.add.at(N, t[:, 2], fn)
+        ln = np.linalg.norm(N, axis=-1, keepdims=True)
+        return np.where(ln > 1e-6, N / np.maximum(ln, 1e-6), np.array([0.0, 1.0, 0.0], np.float32)).astype(np.float32)
+
+    out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    # 1. Sierra Bracken Fern (Pteridium aquilinum): arching bipinnate 3D fronds with scalloped pinnae
+    fp, fc, fi = [], [], []
+    vc = 0
+    for fi_k in range(9):
+        az = fi_k * (2.0 * math.pi / 9.0) + float(rng.uniform(-0.22, 0.22))
+        ca, sa = math.cos(az), math.sin(az)
+        flen = float(rng.uniform(0.42, 0.66))
+        arch_h = flen * float(rng.uniform(0.45, 0.62))
+        n_pin = 11
+        for pi in range(n_pin):
+            tf = 0.22 + 0.76 * (pi / float(n_pin - 1))
+            r_c = flen * tf
+            y_c = arch_h * math.sin(tf * math.pi * 0.78)
+            pin_l = flen * 0.26 * math.sin(tf * math.pi) ** 0.75
+            pin_w = max(0.012, pin_l * 0.26)
+            for sgn in (-1.0, 1.0):
+                # Lateral pinna leaflet angling forward & drooping slightly
+                dx = ca * 0.35 - sa * sgn * 0.92
+                dz = sa * 0.35 + ca * sgn * 0.92
+                p0 = np.array([ca * r_c, y_c, sa * r_c], np.float32)
+                pm = p0 + np.array([dx * pin_l * 0.55, 0.015 - 0.02 * tf, dz * pin_l * 0.55], np.float32)
+                pt = p0 + np.array([dx * pin_l, -0.025 * tf, dz * pin_l], np.float32)
+                side = np.array([ca * pin_w, 0.0, sa * pin_w], np.float32)
+                c0 = np.array([0.045, 0.115, 0.022, 1.0], np.float32) * (0.78 + 0.35 * tf)
+                c1 = np.array([0.115, 0.215, 0.036, 1.0], np.float32) * (0.85 + 0.25 * tf)
+                fp.extend([p0, pm - side, pm + side, pt])
+                fc.extend([c0, c0 * 1.15, c0 * 1.15, c1])
+                fi.extend([vc, vc + 1, vc + 2, vc + 1, vc + 3, vc + 2])
+                vc += 4
+    P_f = np.asarray(fp, np.float32)
+    I_f = np.asarray(fi, np.uint32)
+    out["bracken_fern"] = (P_f, _smooth_n(P_f, I_f), np.zeros((len(P_f), 2), np.float32), np.asarray(fc, np.float32), I_f)
+
+    # 2. Drooping Sierra Meadow Bunchgrass (44 curved hairline tapering blades, gold-to-emerald chlorophyll)
+    gp, gc, gi = [], [], []
+    vc = 0
+    for bi in range(44):
+        az = float(rng.uniform(0.0, 2.0 * math.pi))
+        r0 = float(rng.uniform(0.0, 0.07))
+        ca, sa = math.cos(az), math.sin(az)
+        bx0, bz0 = ca * r0, sa * r0
+        blen = float(rng.uniform(0.24, 0.48))
+        droop = float(rng.uniform(0.55, 1.15))
+        bw0 = float(rng.uniform(0.0055, 0.0095))
+        is_dry = float(rng.uniform(0.0, 1.0)) > 0.65
+        c_rt = np.array([0.07, 0.055, 0.022, 1.0], np.float32) if is_dry else np.array([0.032, 0.068, 0.016, 1.0], np.float32)
+        c_tp = np.array([0.28, 0.22, 0.095, 1.0], np.float32) if is_dry else np.array([0.14, 0.19, 0.048, 1.0], np.float32)
+        sx, sz = -sa, ca
+        seg = 4
+        for si in range(seg):
+            t = si / float(seg)
+            rr = blen * (0.35 * t + 0.65 * (t ** 1.7) * droop)
+            yy = blen * (0.95 * t - 0.58 * (t ** 2.1) * droop)
+            w = bw0 * (1.0 - 0.85 * t)
+            c_cur = c_rt * (1.0 - t) + c_tp * t
+            gp.append([bx0 + ca * rr - sx * w, max(0.0, yy), bz0 + sa * rr - sz * w])
+            gp.append([bx0 + ca * rr + sx * w, max(0.0, yy), bz0 + sa * rr + sz * w])
+            gc.extend([c_cur, c_cur])
+        # Sharp blade apex tip
+        rr_e = blen * (0.35 + 0.65 * droop)
+        yy_e = max(0.01, blen * (0.95 - 0.58 * droop))
+        gp.append([bx0 + ca * rr_e, yy_e, bz0 + sa * rr_e])
+        gc.append(c_tp)
+        for si in range(seg - 1):
+            a, b = vc + si * 2, vc + si * 2 + 1
+            c, d = a + 2, b + 2
+            gi.extend([a, b, d, a, d, c])
+        tip_i = vc + seg * 2
+        gi.extend([tip_i - 2, tip_i - 1, tip_i])
+        vc += seg * 2 + 1
+    P_g = np.asarray(gp, np.float32)
+    I_g = np.asarray(gi, np.uint32)
+    out["bunchgrass"] = (P_g, _smooth_n(P_g, I_g), np.zeros((len(P_g), 2), np.float32), np.asarray(gc, np.float32), I_g)
+
+    # 3. Saprotrophic Bracket / Forest Mushroom Cluster (tiered woody polypore conks for mycelium/nurse-log ecology!)
+    mp, mc, mi = [], [], []
+    vc = 0
+    for mk in range(5):
+        y_off = mk * 0.032 + float(rng.uniform(-0.008, 0.008))
+        az0 = float(rng.uniform(-0.7, 0.7))
+        rad = float(rng.uniform(0.055, 0.115)) * (1.0 - 0.10 * mk)
+        thick = rad * 0.24
+        n_arc = 10
+        c_top_in = np.array([0.24, 0.13, 0.055, 1.0], np.float32)
+        c_top_rim = np.array([0.74, 0.66, 0.50, 1.0], np.float32)
+        c_gill = np.array([0.52, 0.44, 0.30, 1.0], np.float32)
+        base_i = vc
+        mp.append([0.0, y_off + thick * 0.6, 0.0]); mc.append(c_top_in); vc += 1
+        mp.append([0.0, y_off - thick * 0.4, 0.0]); mc.append(c_gill); vc += 1
+        for ai in range(n_arc + 1):
+            af = ai / float(n_arc)
+            ang = az0 + (af - 0.5) * 2.55
+            wob = 1.0 + 0.08 * math.sin(af * math.pi * 5.0 + mk)
+            rr = rad * math.sin(af * math.pi) ** 0.45 * wob
+            mp.append([math.cos(ang) * rr, y_off + thick * 0.15 * math.sin(af * math.pi), math.sin(ang) * rr])
+            mc.append(c_top_rim)
+            vc += 1
+        for ai in range(n_arc):
+            r0, r1 = base_i + 2 + ai, base_i + 3 + ai
+            mi.extend([base_i, r0, r1, base_i + 1, r1, r0])
+    P_m = np.asarray(mp, np.float32)
+    I_m = np.asarray(mi, np.uint32)
+    out["shelf_fungi"] = (P_m, _smooth_n(P_m, I_m), np.zeros((len(P_m), 2), np.float32), np.asarray(mc, np.float32), I_m)
+    return out
 
 
 if __name__ == "__main__":

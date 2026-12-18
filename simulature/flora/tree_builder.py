@@ -233,10 +233,10 @@ def build_species_tree(
         step_len = H * 0.048
         d_inf = H * 0.22
         d_kill = H * 0.078
-        photo_up = 0.08
-        droop_w = -0.18
-        flute_amp = 0.16
-        bough_scale_base = 0.98 * (H / 8.5) ** 0.52
+        photo_up = 0.05
+        droop_w = -0.20
+        flute_amp = 0.18
+        bough_scale_base = 1.15 * (H / 8.5) ** 0.52
         trunk_crook = 0.09
     elif species == "black_oak":
         crown_start = 0.30
@@ -384,7 +384,7 @@ def build_species_tree(
         children[nodes_par[i]].append(i)
 
     pipe_exp = 2.35
-    r_twig = 0.011 if species != "black_oak" else 0.014
+    r_twig = 0.0085 if species != "black_oak" else 0.011
     rads = np.full(N, r_twig, dtype=np.float32)
     for i in range(N - 1, -1, -1):
         if children[i]:
@@ -392,11 +392,11 @@ def build_species_tree(
             rads[i] = max(r_twig, s_p ** (1.0 / pipe_exp))
     # Calibrate pipe-model radii strictly to target physical DBH at trunk base + root flare!
     pipe_scale = r_base / max(float(rads[0]), 1e-4)
-    rads = np.clip(rads * pipe_scale, 0.010, r_base * 1.15)
+    rads = np.clip(rads * pipe_scale, 0.008, r_base * 1.15)
     # Apply physical fluted root buttress flare near base of Order-0 trunk
     for i in range(n_trunk):
         f = i / float(max(1, n_trunk - 1))
-        flare = 1.0 + 0.50 * math.exp(-f * 9.5)
+        flare = 1.0 + 0.62 * math.exp(-f * 8.5)
         rads[i] = max(float(rads[i]), r_base * (1.0 - 0.80 * f) * 0.85) * flare
 
     # 4. Decompose Tree Graph into Continuous Maximal Polyline Chains & Sweep Smooth Bark-UV Tubes!
@@ -426,6 +426,30 @@ def build_species_tree(
         flute_phase=float(rng.uniform(0.0, 2.0 * math.pi)),
         ao_base=0.66,
     ))
+
+    # 4b. Gnarled 3D Biomechanical Surface Buttress Root Flares (eliminates "straight pole plugged into box" tell!)
+    n_butt = int(rng.integers(4, 7))
+    butt_base_az = float(rng.uniform(0.0, 2.0 * math.pi))
+    for bi in range(n_butt):
+        az = butt_base_az + bi * (2.0 * math.pi / n_butt) + float(rng.uniform(-0.34, 0.34))
+        b_len = r_base * float(rng.uniform(2.2, 3.6))
+        b_h0 = r_base * float(rng.uniform(1.4, 2.4))
+        b_r0 = r_base * float(rng.uniform(0.32, 0.46))
+        bend_a = float(rng.uniform(-0.35, 0.35))
+        r_pts = []
+        r_rads = []
+        for s_i in range(6):
+            sf = s_i / 5.0
+            ang_s = az + bend_a * (sf ** 1.4)
+            rad_out = r_base * 0.55 + sf * b_len
+            y_r = oy + b_h0 * ((1.0 - sf) ** 1.95) - 0.04 * (sf ** 1.5)
+            r_pts.append(np.array([ox + math.cos(ang_s) * rad_out, y_r, oz + math.sin(ang_s) * rad_out], dtype=np.float32))
+            r_rads.append(max(0.022, b_r0 * ((1.0 - 0.80 * sf) ** 1.15)))
+        push_tube(*_sweep_tube(
+            np.asarray(r_pts, dtype=np.float32),
+            np.asarray(r_rads, dtype=np.float32),
+            n_sides=8, uv_u_scale=1.0, uv_v_scale=0.9, ao_base=0.58,
+        ))
 
     # Extract maximal smooth branch chains (always following thickest child at forks -> continuous wood grain!)
     for start_i in range(1, N):
@@ -479,8 +503,15 @@ def build_species_tree(
                 j_pos = p + j_dir * float(rng.uniform(-0.22, 0.26))
                 scl = bough_scale_base * 1.16 * float(rng.uniform(0.92, 1.38)) * (1.06 - 0.18 * h_u)
                 boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
+        elif species == "incense_cedar":
+            n_cl = 3 if is_tip else (2 if len(children[i]) <= 1 else 1)
+            for _ in range(n_cl):
+                j_dir = _norm(d + np.array([float(rng.uniform(-0.48, 0.48)), float(rng.uniform(-0.22, 0.18)), float(rng.uniform(-0.48, 0.48))], dtype=np.float32))
+                j_pos = p + j_dir * float(rng.uniform(-0.14, 0.18))
+                scl = bough_scale_base * float(rng.uniform(0.90, 1.32)) * (1.06 - 0.20 * h_u)
+                boughs.append((int(rng.integers(0, n_protos)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng), scl))
         else:
-            n_cl = 2 if (is_tip and species == "incense_cedar") else (1 if (is_tip or (len(children[i]) == 1 and (i % 2 == 0))) else 0)
+            n_cl = 1 if (is_tip or (len(children[i]) == 1 and (i % 2 == 0))) else 0
             for _ in range(n_cl):
                 j_dir = _norm(d + np.array([float(rng.uniform(-0.35, 0.35)), float(rng.uniform(0.0, 0.30)), float(rng.uniform(-0.35, 0.35))], dtype=np.float32))
                 scl = bough_scale_base * float(rng.uniform(0.85, 1.25)) * (1.02 - 0.16 * h_u)

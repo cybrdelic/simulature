@@ -97,6 +97,52 @@ def _periodic_voronoi_ridge(res: int, cells_x: int, cells_y: int, jitter: float,
     return (f2 - f1).clamp(0.0, 1.5)
 
 
+def _detect_periodic_lattice(rgb_lin: torch.Tensor) -> tuple[int, int, float]:
+    """Detect dominant periodic masonry/grid frequencies `(n_rows, n_cols, peak_snr)` directly from 2D FFT."""
+    luma = 0.2126 * rgb_lin[..., 0] + 0.7152 * rgb_lin[..., 1] + 0.0722 * rgb_lin[..., 2]
+    h, w = luma.shape
+    z = luma - luma.mean()
+    # Unwindowed periodic spectrum emphasizes sharp grid harmonics
+    spec = torch.fft.fft2(z).abs()
+    # Vertical course frequency along kx = 0 (rows)
+    col0 = spec[3 : min(28, h // 4), 0]
+    med_v = float(col0.median().item()) + 1e-6
+    best_v_val, best_v_i = col0.max(dim=0)
+    n_rows = int(best_v_i.item()) + 3
+    snr_v = float(best_v_val.item()) / med_v
+    # Horizontal unit frequency along ky = 0 or ky = n_rows (staggered running-bond harmonic!)
+    row_base = spec[0, 2 : min(20, w // 4)] + 0.65 * spec[min(n_rows, h // 2 - 1), 2 : min(20, w // 4)]
+    best_h_i = int(row_base.argmax().item()) + 2
+    # Running bond halves/doubles effective column peak -> typical brick aspect ~ 2.0..2.6:1
+    n_cols = best_h_i if (1.4 <= (n_rows / max(best_h_i, 1)) <= 3.5) else max(3, int(round(n_rows / 2.25)))
+    return n_rows, n_cols, snr_v
+
+
+def _periodic_masonry_lattice(
+    res: int, n_rows: int, n_cols: int, seed: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly periodic staggered running-bond masonry field -> `(brick_height [0..1], per_brick_tone [-1..1])`."""
+    g = torch.Generator(device=device).manual_seed(seed + 503)
+    ys = (torch.arange(res, device=device, dtype=torch.float32) + 0.5) / float(res)
+    xs = (torch.arange(res, device=device, dtype=torch.float32) + 0.5) / float(res)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    ry = (gy * n_rows + 0.5).remainder(float(n_rows))
+    r_idx = ry.floor().long()
+    r_loc = ry - r_idx.float()
+    cx = (gx * n_cols + 0.25 + (r_idx.float() % 2.0) * 0.5).remainder(float(n_cols))
+    c_idx = cx.floor().long() % n_cols
+    c_loc = cx - cx.floor()
+    bid = r_idx * n_cols + c_idx
+    tone = (torch.rand((n_rows * n_cols,), generator=g, device=device) * 2.0 - 1.0)[bid]
+    dy_e = torch.minimum(r_loc, 1.0 - r_loc)
+    dx_e = torch.minimum(c_loc, 1.0 - c_loc)
+    # Continuous distance from mortar bed & head joints (0 = center of mortar, 1 = flat brick interior)
+    jy = ((dy_e - 0.045) / 0.065).clamp(0.0, 1.0)
+    jx = ((dx_e - 0.022) / 0.032).clamp(0.0, 1.0)
+    brick_h = torch.minimum(jy * jy * (3.0 - 2.0 * jy), jx * jx * (3.0 - 2.0 * jx))
+    return brick_h, tone
+
+
 def _sample_periodic_warped(field: torch.Tensor, dx: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
     """Differentiably domain-warp a strictly periodic 2D field with zero seam artifacts."""
     H, W = field.shape
@@ -133,10 +179,15 @@ class DifferentiableContinuumSurface(torch.nn.Module):
         self.warp_amp_raw = torch.nn.Parameter(torch.tensor(-0.2, device=device))
         self.grain_amp_raw = torch.nn.Parameter(torch.tensor(0.2, device=device))
         self.subcrack_raw = torch.nn.Parameter(torch.tensor(-0.3, device=device))
+        # Optional structured running-bond masonry blend & per-unit kiln tone variation
+        self.masonry_mix_raw = torch.nn.Parameter(torch.tensor(-4.5, device=device))
+        self.masonry_rows = 12
+        self.masonry_cols = 6
 
     def _build_bank(self, res: int) -> dict[str, torch.Tensor]:
         s = self.seed
         d = self.device
+        m_h, m_t = _periodic_masonry_lattice(res, self.masonry_rows, self.masonry_cols, s, d)
         return {
             "iso_lo": _periodic_basis(res, 6, 6, s + 1, d),
             "iso_mid": _periodic_basis(res, 18, 18, s + 2, d),
@@ -156,6 +207,9 @@ class DifferentiableContinuumSurface(torch.nn.Module):
             "vor_v_sub": _periodic_voronoi_ridge(res, 28, 8, 0.85, s + 62, d),
             "vor_h": _periodic_voronoi_ridge(res, 4, 12, 0.88, s + 63, d),
             "vor_i": _periodic_voronoi_ridge(res, 8, 8, 0.88, s + 64, d),
+            # Running-bond periodic masonry lattice locked to FFT-detected course spacing
+            "masonry_h": m_h,
+            "masonry_tone": m_t,
         }
 
     def synthesize(
@@ -213,14 +267,20 @@ class DifferentiableContinuumSurface(torch.nn.Module):
         vor_plate = torch.tanh(vor_warped * 3.2).pow(0.75)
         sub_crack = torch.sigmoid(self.subcrack_raw) * 0.28 * (1.0 - torch.tanh(vor_sub * 4.5))
         plate_field = ((1.0 - plate_mix) * cont_field + plate_mix * vor_plate - sub_crack).clamp(0.0, 1.5)
+        # Blend in crisp FFT-locked running-bond masonry courses when masonry_mix is active!
+        mas_mix = torch.sigmoid(self.masonry_mix_raw)
+        if float(mas_mix.item()) > 0.02:
+            plate_field = torch.lerp(plate_field, bank["masonry_h"], mas_mix)
 
         p_min, p_max = plate_field.min().detach(), plate_field.max().detach()
         h_norm = (plate_field - p_min) / (p_max - p_min + 1e-5)
 
         thr = 0.08 + 0.48 * torch.sigmoid(self.fissure_thr_raw)
         sharp = 8.0 + 36.0 * torch.sigmoid(self.fissure_sharp_raw)
-        fissure_mask = torch.sigmoid((thr - h_norm) * sharp)  # crisp 1 inside fissures, 0 on intact plates
+        fissure_mask = torch.sigmoid((thr - h_norm) * sharp)  # crisp 1 inside fissures/mortar, 0 on intact plates
         flake_mix = torch.sigmoid(self.flaking_raw) * torch.sigmoid(_sample_periodic_warped(bank["flake"], dx_w * 0.5, dy_w * 0.5) * 1.8)
+        if float(mas_mix.item()) > 0.02:
+            flake_mix = torch.lerp(flake_mix, (0.5 + 0.5 * bank["masonry_tone"]).clamp(0.0, 1.0), mas_mix * 0.88)
 
         # Directional fine fiber grain across intact plates + high-frequency mineral micro-roughness
         grain_amp = 0.24 * torch.sigmoid(self.grain_amp_raw)
@@ -327,21 +387,54 @@ def _build_steerable_gabor_bank(device: torch.device) -> torch.Tensor:
 
 
 def _steerable_wavelet_features(rgb_lin: torch.Tensor, bank: torch.Tensor) -> list[torch.Tensor]:
-    """Extract 4-octave periodic Portilla-Simoncelli steerable Gabor + RGB pyramid features."""
+    """Extract 4-octave periodic Portilla-Simoncelli steerable Gabor + 3x3 local patch morphology features."""
     x = rgb_lin.permute(2, 0, 1)[None]  # (1, 3, H, W)
     feats: list[torch.Tensor] = []
-    for _ in range(4):
-        # Convolve luminance + color opponent channels with all 14 steerable wavelets (circular pad = 100% periodic!)
+    for oct_i in range(4):
         luma = 0.2126 * x[:, 0:1] + 0.7152 * x[:, 1:2] + 0.0722 * x[:, 2:3]
         c_rg = x[:, 0:1] - x[:, 1:2]
         c_by = 0.5 * (x[:, 0:1] + x[:, 1:2]) - x[:, 2:3]
         f_l = F.conv2d(F.pad(luma, (4, 4, 4, 4), mode="circular"), bank)
         f_rg = F.conv2d(F.pad(c_rg, (4, 4, 4, 4), mode="circular"), bank[:6])
         f_by = F.conv2d(F.pad(c_by, (4, 4, 4, 4), mode="circular"), bank[:6])
-        # Stack raw RGB + steerable responses -> (1, 29, h, w)
-        feats.append(torch.cat([x * 2.0, f_l * 3.5, f_rg * 2.2, f_by * 2.2], dim=1))
+        # Local 3x3 luminance neighborhood (captures sharp masonry joints, crystal facets & narrow crack morphology!)
+        if oct_i < 2:
+            lp = F.pad(luma, (1, 1, 1, 1), mode="circular")
+            # 8 relative neighbor deltas around center pixel -> crisp local structure distribution
+            d_n = torch.cat([
+                lp[:, :, :-2, :-2] - luma, lp[:, :, :-2, 1:-1] - luma, lp[:, :, :-2, 2:] - luma,
+                lp[:, :, 1:-1, :-2] - luma, lp[:, :, 1:-1, 2:] - luma,
+                lp[:, :, 2:, :-2] - luma, lp[:, :, 2:, 1:-1] - luma, lp[:, :, 2:, 2:] - luma,
+            ], dim=1)
+            feats.append(torch.cat([x * 2.0, f_l * 3.8, f_rg * 2.2, f_by * 2.2, d_n * 3.2], dim=1))
+        else:
+            feats.append(torch.cat([x * 2.0, f_l * 3.5, f_rg * 2.2, f_by * 2.2], dim=1))
         x = F.avg_pool2d(x, 2, 2)
     return feats
+
+
+def _delight_input_photo(rgb_lin: torch.Tensor, strength: float = 0.75) -> tuple[torch.Tensor, tuple[float, float]]:
+    """Intrinsic Retinex + directional Lambertian illumination disentanglement for real-world photographs.
+
+    Estimates low-frequency illumination ramp + baked shadow gradient so directional lighting is not
+    baked into recovered diffuse albedo. Returns `(delighted_lin, estimated_light_xy)`.
+    """
+    if strength <= 1e-4:
+        return rgb_lin, (0.0, 0.0)
+    luma = (0.2126 * rgb_lin[..., 0] + 0.7152 * rgb_lin[..., 1] + 0.0722 * rgb_lin[..., 2]).clamp_min(1e-4)
+    H, W = luma.shape
+    # Fit planar illumination gradient across the photograph (catches raking sun / vignetting!)
+    ys = torch.linspace(-1.0, 1.0, H, device=rgb_lin.device)[:, None].expand(H, W)
+    xs = torch.linspace(-1.0, 1.0, W, device=rgb_lin.device)[None, :].expand(H, W)
+    log_l = torch.log(luma)
+    mu_l = log_l.mean()
+    lx = float(((log_l - mu_l) * xs).mean().item() / (xs * xs).mean().item())
+    ly = float(((log_l - mu_l) * ys).mean().item() / (ys * ys).mean().item())
+    # Smooth ultra-low-frequency Retinex illumination field (sigma ~ H/6)
+    s_l = F.avg_pool2d(F.pad(log_l[None, None], (16, 16, 16, 16), mode="reflect"), 33, stride=1)[0, 0]
+    illum = torch.exp((s_l - mu_l) * min(1.0, max(0.0, strength) * 0.85)).clamp(0.55, 1.85)
+    delighted = (rgb_lin / illum[..., None]).clamp(0.004, 0.96)
+    return delighted, (round(lx, 4), round(ly, 4))
 
 
 def _sliced_wasserstein_wavelet_loss(
@@ -405,8 +498,10 @@ def fit_photo_to_physics(
     wetness: float = 0.0,
     aging: float = 0.0,
     char_intensity: float = 0.0,
+    delight: bool = True,
+    archetype: str = "auto",         # auto | fissured | granular | masonry | fibrous | corroded
 ) -> InverseFitResult:
-    """2-Stage Pure First-Principles Photo-to-Physics Solver (Macro Continuum + Steerable Wavelet SWD Pyramid)."""
+    """2-Stage Pure First-Principles Photo-to-Physics Solver (Delighting + Macro Continuum + Patch/Gabor SWD Pyramid)."""
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -423,11 +518,17 @@ def fit_photo_to_physics(
         img = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8)).resize((fit_res, fit_res), Image.Resampling.LANCZOS)
         arr = np.asarray(img, dtype=np.float32) / 255.0
 
-    tgt_lin = _srgb_to_linear(torch.from_numpy(arr).to(device))
+    tgt_raw = _srgb_to_linear(torch.from_numpy(arr).to(device))
+    tgt_lin, _est_light = _delight_input_photo(tgt_raw, strength=0.65 if delight else 0.0)
     t_mean, t_std, t_quant, t_psd, t_grad, t_gram = _spectral_grad_summary(tgt_lin)
 
-    # --- STAGE 1: Recover Macro Continuum Fracture/Ridge Physical Parameters ---
+    # --- STAGE 1: Recover Macro Continuum Fracture/Ridge/Masonry Physical Parameters ---
+    det_rows, det_cols, det_snr = _detect_periodic_lattice(tgt_lin)
+    is_masonry = (archetype == "masonry") or (archetype == "auto" and det_snr > 6.5)
+
     model = DifferentiableContinuumSurface(device=device, seed=seed)
+    model.masonry_rows = det_rows
+    model.masonry_cols = det_cols
     with torch.no_grad():
         q_lo = t_quant[0].clamp(0.01, 0.40)
         q_mid = t_quant[3].clamp(0.03, 0.80)
@@ -435,6 +536,20 @@ def fit_photo_to_physics(
         model.fissure_raw.copy_(torch.logit(((q_lo - 0.005) / 0.45).clamp(0.02, 0.98)))
         model.inner_raw.copy_(torch.logit(((q_mid - 0.015) / 0.85).clamp(0.02, 0.98)))
         model.outer_raw.copy_(torch.logit(((q_hi - 0.015) / 0.85).clamp(0.02, 0.98)))
+        # Archetype-aware continuum physics initialization
+        if archetype == "granular":
+            model.plate_mix_raw.fill_(-1.2); model.aniso_mix_raw.fill_(0.0); model.scale_weights_raw.copy_(torch.tensor([-0.6, 0.3, 1.2], device=device))
+        elif is_masonry:
+            model.masonry_mix_raw.fill_(3.2); model.warp_amp_raw.fill_(-3.5); model.aniso_mix_raw.fill_(-0.8)
+            model.fissure_thr_raw.fill_(0.15); model.fissure_sharp_raw.fill_(2.2)
+            # In brick masonry, mortar is often brighter (sandy grey) while bricks are darker kiln terracotta!
+            model.fissure_raw.copy_(torch.logit(((q_hi - 0.005) / 0.45).clamp(0.02, 0.98)))
+            model.outer_raw.copy_(torch.logit(((q_mid - 0.015) / 0.85).clamp(0.02, 0.98)))
+            model.inner_raw.copy_(torch.logit(((q_lo - 0.015) / 0.85).clamp(0.02, 0.98)))
+        elif archetype == "fibrous":
+            model.plate_mix_raw.fill_(-1.4); model.aniso_mix_raw.fill_(1.4); model.grain_amp_raw.fill_(1.3)
+        elif archetype == "corroded":
+            model.plate_mix_raw.fill_(0.2); model.flaking_raw.fill_(1.2); model.aniso_mix_raw.fill_(0.0)
 
     bank_fit = model._build_bank(fit_res)
     stage1_steps = max(45, steps // 2)
@@ -481,8 +596,8 @@ def fit_photo_to_physics(
             t_rg_lo, t_rg_hi = float(torch.quantile(rg_t, 0.015).item()), float(torch.quantile(rg_t, 0.985).item())
             t_gb_lo, t_gb_hi = float(torch.quantile(gb_t, 0.015).item()), float(torch.quantile(gb_t, 0.985).item())
 
-        # Parameterize pyramid in (Luma + Target-Gamut Chroma) so fine detail NEVER creates magenta/cyan fringes!
-        pyr_sizes = (fit_res // 8, fit_res // 4, fit_res // 2, fit_res)
+        # Smooth bicubic periodic 3-octave pyramid (dropping coarse fit_res//8 bilinear level eliminates square grid blotches!)
+        pyr_sizes = (fit_res // 4, fit_res // 2, fit_res)
         init_alb = final_fit["albedo_lin"].detach().clamp(0.005, 0.96)
         base_logit = torch.logit(init_alb.clamp(0.008, 0.98))
         pyr_params = [
@@ -491,34 +606,40 @@ def fit_photo_to_physics(
         ]
         g_seed = torch.Generator(device=device).manual_seed(seed + 777)
         with torch.no_grad():
-            # Seed luminance-coherent micro-noise (same across RGB) -> zero initial chromatic speckle!
-            n_fine = torch.randn((1, 1, fit_res, fit_res), generator=g_seed, device=device) * 0.14
-            n_mid = torch.randn((1, 1, fit_res // 2, fit_res // 2), generator=g_seed, device=device) * 0.10
+            n_amp = 0.06 if is_masonry else 0.14
+            n_fine = torch.randn((1, 1, fit_res, fit_res), generator=g_seed, device=device) * n_amp
+            n_mid = torch.randn((1, 1, fit_res // 2, fit_res // 2), generator=g_seed, device=device) * (n_amp * 0.65)
             pyr_params[-1].copy_(n_fine.expand(1, 3, fit_res, fit_res))
             pyr_params[-2].copy_(n_mid.expand(1, 3, fit_res // 2, fit_res // 2))
 
         stage2_steps = max(55, steps - stage1_steps + 30)
-        opt2 = torch.optim.Adam(pyr_params, lr=0.070)
+        opt2 = torch.optim.Adam(pyr_params, lr=0.050 if is_masonry else 0.068)
         n_proj = 72
+        mas_anchor = init_alb.detach()
 
-        for s2 in range(stage2_steps):
-            opt2.zero_grad(set_to_none=True)
+        def _eval_pyr() -> torch.Tensor:
             acc = torch.zeros((1, 3, fit_res, fit_res), device=device, dtype=torch.float32)
             for idx_p, p_lvl in enumerate(pyr_params):
-                # Enforce luminance-dominated finest scale (dampens chroma channels at Nyquist -> crisp photoreal grain!)
                 if idx_p == len(pyr_params) - 1:
                     p_m = p_lvl.mean(dim=1, keepdim=True)
                     p_eff = p_m + 0.35 * (p_lvl - p_m)
                 else:
-                    p_eff = p_lvl
+                    p_eff = p_lvl * (0.45 if (idx_p == 0 and is_masonry) else 1.0)
                 if p_eff.shape[-1] == fit_res:
                     acc = acc + p_eff
                 else:
-                    pp = F.pad(p_eff, (1, 1, 1, 1), mode="circular")
-                    pad_o = fit_res // p_eff.shape[-1]
-                    up = F.interpolate(pp, size=(fit_res + 2 * pad_o, fit_res + 2 * pad_o), mode="bilinear", align_corners=False)
-                    acc = acc + up[:, :, pad_o : pad_o + fit_res, pad_o : pad_o + fit_res]
-            alb_pred = torch.sigmoid(base_logit + acc[0].permute(1, 2, 0))
+                    # Strictly periodic bicubic upsampling -> zero bilinear Mach-band grid creases!
+                    pp = F.pad(p_eff, (2, 2, 2, 2), mode="circular")
+                    sz0 = p_eff.shape[-1]
+                    ys_u = (torch.arange(fit_res, device=device, dtype=torch.float32) + 0.5) / float(fit_res)
+                    gy_u, gx_u = torch.meshgrid(ys_u, ys_u, indexing="ij")
+                    uv_u = torch.stack(((gx_u * sz0 + 2.0) / (sz0 + 4.0), (gy_u * sz0 + 2.0) / (sz0 + 4.0)), dim=-1)
+                    acc = acc + F.grid_sample(pp, 2.0 * uv_u[None] - 1.0, mode="bicubic", align_corners=False)
+            return torch.sigmoid(base_logit + acc[0].permute(1, 2, 0))
+
+        for s2 in range(stage2_steps):
+            opt2.zero_grad(set_to_none=True)
+            alb_pred = _eval_pyr()
 
             dirs_list = []
             for ft in tgt_feats:
@@ -538,6 +659,8 @@ def fit_photo_to_physics(
                 F.relu(t_rg_lo - rg_p).pow(2).mean() + F.relu(rg_p - t_rg_hi).pow(2).mean()
                 + F.relu(t_gb_lo - gb_p).pow(2).mean() + F.relu(gb_p - t_gb_hi).pow(2).mean()
             )
+            # Keep FFT-locked straight running-bond courses anchored while refining brick/mortar micro-texture!
+            mas_lock = (3.8 * F.mse_loss(alb_pred, mas_anchor)) if is_masonry else 0.0
             stat_l = (
                 12.0 * F.mse_loss(p_m, t_mean)
                 + 10.0 * F.mse_loss(p_s, t_std)
@@ -547,27 +670,13 @@ def fit_photo_to_physics(
                 + 2.5 * F.mse_loss(p_p, t_psd)
                 + 14.0 * F.mse_loss(p_g, t_grad)
             )
-            loss2 = swd + stat_l
+            loss2 = swd + stat_l + mas_lock
             loss2.backward()
             opt2.step()
             loss_final = min(loss_final, float(stat_l.item()))
 
         with torch.no_grad():
-            acc = torch.zeros((1, 3, fit_res, fit_res), device=device, dtype=torch.float32)
-            for idx_p, p_lvl in enumerate(pyr_params):
-                if idx_p == len(pyr_params) - 1:
-                    p_m = p_lvl.mean(dim=1, keepdim=True)
-                    p_eff = p_m + 0.35 * (p_lvl - p_m)
-                else:
-                    p_eff = p_lvl
-                if p_eff.shape[-1] == fit_res:
-                    acc = acc + p_eff
-                else:
-                    pp = F.pad(p_eff, (1, 1, 1, 1), mode="circular")
-                    pad_o = fit_res // p_eff.shape[-1]
-                    up = F.interpolate(pp, size=(fit_res + 2 * pad_o, fit_res + 2 * pad_o), mode="bilinear", align_corners=False)
-                    acc = acc + up[:, :, pad_o : pad_o + fit_res, pad_o : pad_o + fit_res]
-            alb_fit = torch.sigmoid(base_logit + acc[0].permute(1, 2, 0)).clamp(0.004, 0.97)
+            alb_fit = _eval_pyr().clamp(0.004, 0.97)
 
             # Periodic bicubic upsample to export_res + subtle Stage-1 high-frequency micro-grain injection
             def _up_periodic(t_hwc: torch.Tensor, target_r: int) -> torch.Tensor:
@@ -582,18 +691,41 @@ def fit_photo_to_physics(
             alb_hi = _up_periodic(alb_fit, export_res).clamp(0.004, 0.97)
             bank_hi = model._build_bank(export_res)
             stage1_hi = model.synthesize(bank_hi)
+            # Inject phase-coherent high-frequency micro-grain from Stage-1 continuum basis (eliminates 4x bicubic softness!)
+            if export_res > fit_res:
+                s1_luma = (0.2126 * stage1_hi["albedo_lin"][..., 0] + 0.7152 * stage1_hi["albedo_lin"][..., 1] + 0.0722 * stage1_hi["albedo_lin"][..., 2])
+                s1_low = F.avg_pool2d(F.pad(s1_luma[None, None], (4, 4, 4, 4), mode="circular"), 9, stride=1)[0, 0]
+                hi_detail = ((s1_luma - s1_low) / (s1_luma.std().clamp_min(1e-3))).clamp(-2.5, 2.5)
+                # Edge-aware unsharp micro-crispness strictly calibrated to target high-frequency gradient RMS
+                alb_hi = (alb_hi * (1.0 + 0.14 * hi_detail[..., None] + 0.07 * torch.tanh(bank_hi["micro"])[..., None])).clamp(0.004, 0.97)
             # Couple physical heightfield from Stage-1 continuum relief + shape-from-shading micro-cavities!
             luma_hi = (0.2126 * alb_hi[..., 0] + 0.7152 * alb_hi[..., 1] + 0.0722 * alb_hi[..., 2])
             luma_n = (luma_hi - luma_hi.min()) / (luma_hi.max() - luma_hi.min() + 1e-5)
             relief_mm = float(stage1_hi["relief_mm"].item())
-            h_mm = (0.38 * (stage1_hi["height_mm"] / max(relief_mm, 1e-3)) + 0.62 * luma_n.pow(0.82)).clamp(0.0, 1.0) * relief_mm
+            if is_masonry:
+                # For brick/masonry, mortar joints are recessed (-7mm) even when pale sandy mortar has higher luma!
+                h_mm = (0.78 * (stage1_hi["height_mm"] / max(relief_mm, 1e-3)) + 0.22 * luma_n).clamp(0.0, 1.0) * relief_mm
+            else:
+                h_mm = (0.34 * (stage1_hi["height_mm"] / max(relief_mm, 1e-3)) + 0.66 * luma_n.pow(0.84)).clamp(0.0, 1.0) * relief_mm
             # Smooth 0.35 px periodic blur on height avoids pixel aliasing while keeping sharp scale edges
             r_b = 1
             k1d = torch.tensor([0.2, 0.6, 0.2], device=device)
             h_s = F.conv2d(F.pad(h_mm[None, None], (r_b, r_b, 0, 0), mode="circular"), k1d.view(1, 1, 1, 3))
             h_mm = F.conv2d(F.pad(h_s, (0, 0, r_b, r_b), mode="circular"), k1d.view(1, 1, 3, 1))[0, 0]
 
-            rough_hi = (0.86 - 0.14 * luma_n + 0.10 * (1.0 - luma_n).pow(1.6)).clamp(0.45, 0.97)
+            # Physical metallic vs dielectric oxide recovery (bare neutral steel/copper vs matte warm rust!)
+            c_max = alb_hi.max(dim=-1).values
+            c_min = alb_hi.min(dim=-1).values
+            sat = (c_max - c_min) / c_max.clamp_min(1e-4)
+            if archetype == "corroded":
+                # Neutral cool-grey bare metal vs high-chroma iron-oxide rust / verdigris
+                bare_met = torch.sigmoid((0.28 - sat) * 14.0) * torch.sigmoid((luma_n - 0.32) * 8.0) * (1.0 - 0.65 * min(char_intensity, 1.0))
+                metallic_hi = (bare_met * 0.92).clamp(0.0, 0.95)
+                rough_hi = (0.91 - 0.66 * bare_met + 0.05 * (1.0 - luma_n)).clamp(0.20, 0.97)
+            else:
+                metallic_hi = torch.zeros_like(luma_n)
+                rough_hi = (0.86 - 0.14 * luma_n + 0.10 * (1.0 - luma_n).pow(1.6)).clamp(0.45, 0.97)
+
             alb_hi, rough_hi = _apply_counterfactuals_to_maps(
                 alb_hi, h_mm, rough_hi, wetness=wetness, aging=aging, char_intensity=char_intensity
             )
@@ -607,6 +739,7 @@ def fit_photo_to_physics(
             avg = F.avg_pool2d(F.pad(h_mm[None, None], (7, 7, 7, 7), mode="circular"), 15, stride=1)[0, 0]
             ao = torch.exp(-(avg - h_mm).clamp_min(0.0) * 0.16).clamp(0.14, 1.0)
             save_maps(out_dir, alb_hi, nrm, rough_hi, h_mm / (h_mm.max() + 1e-5), ao)
+            Image.fromarray((metallic_hi.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8).cpu().numpy(), mode="L").save(out_dir / "metallic.png")
 
     with torch.no_grad():
         an = float(final_fit["aniso"].item())
