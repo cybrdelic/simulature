@@ -115,7 +115,7 @@ def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
     lich_n = _multiscale(res, [(16, 16, 0.45), (48, 48, 0.35), (140, 140, 0.20)], gen)
     lich_m = torch.sigmoid((lich_n - 0.85) * 14.0) * (1.0 - joints) * _smoothstep(-0.3, 0.8, macro)
     stone = torch.lerp(stone, torch.tensor([0.34, 0.40, 0.22], device=DEVICE) ** 2.2, (lich_m * 0.65)[..., None])
-    albedo = (stone * (1.0 - 0.72 * joints[..., None]) * (0.50 + 0.50 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = (stone * (1.0 - 0.56 * joints[..., None])).clamp(0.04, 1.0)
 
     # Specular crystal cleavage glint on quartz & biotite mica facets!
     mica_glint = is_biotite.float() * (min_ori > 0.68).float()
@@ -162,7 +162,7 @@ def gen_coastal_sandstone(out_dir: Path, res: int = 1024, seed: int = 1102):
     # Pale salt efflorescence rim around eroded tafoni pits
     salt_rim = _smoothstep(0.10, 0.45, tafoni) * (1.0 - _smoothstep(0.50, 0.90, tafoni))
     alb = torch.lerp(alb, c_salt, (salt_rim * 0.48)[..., None])
-    albedo = (alb * (1.0 - 0.60 * v_joint[..., None]) * (0.46 + 0.54 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = (alb * (1.0 - 0.45 * v_joint[..., None])).clamp(0.04, 1.0)
     rough = (0.86 + 0.08 * tafoni - 0.07 * hard_rib + 0.05 * sand_grain).clamp(0.65, 0.97)
     _save_triplet(out_dir, "coastal_sandstone_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  coastal_sandstone_2k  {time.perf_counter()-t0:.2f}s (stratified bedding + tafoni salt erosion + Liesegang bands)")
@@ -220,7 +220,7 @@ def gen_river_cobbles(out_dir: Path, res: int = 1024, seed: int = 1103):
     # Subtle olive riparian algae biofilm on submerged/wet cobble flanks
     algae = wet_m * _smoothstep(0.25, 1.35, _multiscale(res, [(24, 24, 0.6), (68, 68, 0.4)], gen)) * (cid > 0).float()
     alb = torch.lerp(alb, torch.tensor([0.10, 0.16, 0.055], device=DEVICE) ** 2.2, (algae * 0.38)[..., None])
-    alb = alb * (1.0 - 0.30 * wet_m[..., None]) * (0.44 + 0.56 * ao[..., None])
+    alb = (alb * (1.0 - 0.28 * wet_m[..., None])).clamp(0.04, 1.0)
 
     rough = torch.lerp(0.52 + 0.22 * tc[cid], torch.full_like(h_mm, 0.10), wet_m * 0.90)
     rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.20)).clamp(0.08, 0.94)
@@ -299,7 +299,7 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
     # Subtle dappled olive-green forest floor moss specks nestled between dark humus cavities
     moss_s = _smoothstep(0.85, 1.85, _multiscale(res, [(18, 18, 0.55), (56, 56, 0.45)], gen)) * (1.0 - _smoothstep(3.0, 5.2, h_buf))
     alb = torch.lerp(alb, torch.tensor([0.14, 0.21, 0.055], device=DEVICE) ** 2.2, (moss_s * 0.52)[..., None])
-    albedo = (alb * (0.38 + 0.62 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = alb.clamp(0.04, 1.0)
     _save_triplet(out_dir, "forest_duff_2k", albedo, normal, ao, rgh.clamp(0.46, 0.97), torch.zeros_like(rgh))
     print(f"  forest_duff_2k        {time.perf_counter()-t0:.2f}s (4-layer GPU pine needles, twigs & humus)")
 
@@ -327,7 +327,7 @@ def gen_mudflat_clay(out_dir: Path, res: int = 1024, seed: int = 1105):
     alb = torch.lerp(c_plate, c_baked, (curl * 0.78)[..., None])
     alb = alb * (1.0 + 0.14 * silt_micro[..., None]).clamp(0.7, 1.3)
     alb = torch.lerp(alb, c_crack, (crack * 0.90)[..., None])
-    albedo = (alb * (0.42 + 0.58 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = alb.clamp(0.04, 1.0)
     rough = torch.lerp(0.84 + 0.09 * curl, torch.full_like(crack, 0.58), crack * 0.7).clamp(0.48, 0.96)
     _save_triplet(out_dir, "mudflat_clay_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  mudflat_clay_2k       {time.perf_counter()-t0:.2f}s (shrinkage desiccation cracking + curled plates)")
@@ -366,7 +366,7 @@ def gen_alpine_snow_crust(out_dir: Path, res: int = 1024, seed: int = 1106):
     c_trough = torch.tensor([0.38, 0.58, 0.84], device=DEVICE)
     crest_w = _smoothstep(-0.35, 0.78, sastrugi + 0.32 * suncup)
     alb = torch.lerp(c_trough, c_crest, crest_w[..., None])
-    alb = (alb * (0.78 + 0.22 * ao[..., None])).clamp(0.0, 0.85)
+    alb = alb.clamp(0.04, 0.85)
 
     crust_glaze = _smoothstep(0.15, 0.88, sastrugi)
     rough = (0.68 - 0.28 * crust_glaze - 0.62 * sparkle + 0.06 * sugar).clamp(0.04, 0.88)

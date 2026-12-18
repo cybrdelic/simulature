@@ -90,7 +90,7 @@ def gen_cobblestone_pavers(out_dir: Path, res: int = 1024, seed: int = 1711):
 
     stone_col = stone_lut[cid] * (1.0 + 0.14 * stone_micro[..., None]).clamp(0.70, 1.30)
     alb = torch.lerp(c_mortar, stone_col, is_stone[..., None])
-    alb = (alb * (0.44 + 0.56 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
 
     # Polished flat crowns (~0.34 roughness) vs rough cleft shoulders (~0.76) & gritty mortar joints (~0.90)
     crown_wear = is_stone * _smoothstep(0.55, 0.92, dome)
@@ -177,7 +177,7 @@ def gen_dry_stacked_stone(out_dir: Path, res: int = 1024, seed: int = 1712):
     alb = lut[stone_id] * (0.92 + 0.18 * foli[..., None] + 0.10 * grit[..., None]).clamp(0.68, 1.32)
     # Darken recessed zero-mortar dry-stack cavities & subtle rain/moss streaks
     alb = torch.lerp(alb, torch.tensor([0.055, 0.068, 0.032], device=DEVICE), (seep * 0.38).clamp(0.0, 0.40)[..., None])
-    alb = (alb * (1.0 - 0.82 * is_joint[..., None]) * (0.42 + 0.58 * ao[..., None])).clamp(0.0, 1.0)
+    alb = (alb * (1.0 - 0.65 * is_joint[..., None])).clamp(0.022, 1.0)
     rough = (0.84 + 0.10 * is_joint + 0.05 * grit - 0.08 * foli.clamp(0.0, 1.0)).clamp(0.64, 0.97)
     _save_triplet(out_dir, "dry_stacked_stone_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  dry_stacked_stone_2k  {time.perf_counter()-t0:.2f}s (multi-course cleaved slabs + zero-mortar cavities + rain seepage)")
@@ -221,7 +221,7 @@ def gen_corrugated_rust_metal(out_dir: Path, res: int = 1024, seed: int = 1713):
     oxide_col = torch.lerp(c_goeth, c_lepid, _smoothstep(0.2, 0.85, runoff)[..., None])
     oxide_col = torch.lerp(oxide_col, c_hemat, _smoothstep(0.55, 1.35, rust_thick)[..., None])
     alb = torch.lerp(c_zinc, oxide_col, tot_rust[..., None])
-    alb = (alb * (0.52 + 0.48 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.022, 1.0)
 
     # Bare galvanized steel stays metallic (0.86, rough ~0.34); thick oxide is dielectric matte (metallic 0, rough ~0.86)!
     metallic = (0.86 * (1.0 - _smoothstep(0.18, 0.65, tot_rust))).clamp(0.0, 0.92)
@@ -248,7 +248,7 @@ def gen_charred_shou_sugi_ban(out_dir: Path, res: int = 1024, seed: int = 1714):
 
     alb = torch.lerp(c_char_lo, c_char_hi, (0.45 * late + 0.55 * dome).clamp(0.0, 1.0)[..., None])
     alb = torch.lerp(alb, c_scorched, (_smoothstep(0.45, 0.92, cracks) * 0.45)[..., None])
-    alb = (alb * (0.45 + 0.55 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.022, 1.0)
 
     # Carbonized graphitic facets catch grazing silvery sheen (0.34-0.52) while powdery char crevices stay matte (0.90)!
     rough = (0.42 + 0.14 * (1.0 - late) + 0.46 * cracks).clamp(0.32, 0.95)
@@ -301,7 +301,7 @@ def gen_ashlar_limestone(out_dir: Path, res: int = 1024, seed: int = 1715):
     alb = alb * (1.0 + 0.10 * oolite[..., None] - 0.14 * fossil[..., None]).clamp(0.70, 1.24)
     alb = torch.lerp(alb, c_mort, mortar[..., None])
     alb = torch.lerp(alb, c_soot, (wash * 0.32).clamp(0.0, 0.35)[..., None])
-    alb = (alb * (0.50 + 0.50 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
     rough = (0.80 + 0.12 * mortar + 0.08 * fossil + 0.04 * oolite).clamp(0.62, 0.96)
     _save_triplet(out_dir, "ashlar_limestone_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  ashlar_limestone_2k   {time.perf_counter()-t0:.2f}s (running-bond dressed limestone + chisel grooves + rain wash)")
@@ -463,7 +463,7 @@ def gen_glazed_ceramic_tile(out_dir: Path, res: int = 1024, seed: int = 1719):
     tile_c = torch.lerp(c_body, c_pool, (rim_pool * 0.72 + 0.18 * _smoothstep(-1.0, 1.2, glaze_ripple)).clamp(0.0, 0.85)[..., None]) * t_var[tid][..., None]
     tile_c = tile_c * (1.0 - 0.28 * craze[..., None])
     alb = torch.lerp(tile_c, c_grout, grout[..., None])
-    alb = (alb * (0.58 + 0.42 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
     rough = torch.lerp(torch.full_like(grout, 0.09) + 0.12 * craze, torch.full_like(grout, 0.88), grout).clamp(0.06, 0.95)
     _save_triplet(out_dir, "glazed_ceramic_tile_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  glazed_ceramic_tile   {time.perf_counter()-t0:.2f}s (kiln meniscus glaze pooling + thermal craze + sanded grout)")
@@ -503,7 +503,7 @@ def gen_weathered_leather(out_dir: Path, res: int = 1024, seed: int = 1720):
 
     alb = torch.lerp(c_deep, c_mid, (0.35 + 0.65 * pebble)[..., None])
     alb = torch.lerp(alb, c_pull, (pull_up * 0.60)[..., None])
-    alb = (alb * (1.0 - 0.32 * pores[..., None]) * (0.54 + 0.46 * ao[..., None])).clamp(0.0, 1.0)
+    alb = (alb * (1.0 - 0.24 * pores[..., None])).clamp(0.04, 1.0)
     rough = (0.52 - 0.14 * pebble - 0.10 * wear_mac + 0.22 * crease_soft + 0.10 * pores).clamp(0.28, 0.86)
     _save_triplet(out_dir, "weathered_leather_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  weathered_leather_2k  {time.perf_counter()-t0:.2f}s (fine 1.5mm full-grain dermis + flex creases + oil pull-up)")
@@ -560,7 +560,7 @@ def gen_woven_denim(out_dir: Path, res: int = 1024, seed: int = 1721):
     warp_c = torch.lerp(c_indigo, c_fade, fade.clamp(0.0, 0.78)[..., None]) * (0.90 + 0.16 * twist_u[..., None])
     weft_c = c_ecru * (0.92 + 0.14 * twist_v[..., None])
     alb = torch.where(is_warp[..., None], warp_c, weft_c)
-    alb = (alb * (0.44 + 0.56 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
     rough = (0.86 + 0.08 * (1.0 - ao)).clamp(0.76, 0.96)
     _save_triplet(out_dir, "woven_denim_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  woven_denim_2k        {time.perf_counter()-t0:.2f}s (3/1 twill twisted indigo warp + ecru cotton weft + slubs)")

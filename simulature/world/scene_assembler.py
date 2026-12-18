@@ -33,7 +33,12 @@ from simulature.flora.foliage import (
     build_understory_flora_prototypes,
     make_botanical_foliage_atlases,
 )
-from simulature.flora.tree_builder import SUPPORTED_TREE_SPECIES, TREE_MATERIAL_MAP, build_species_tree
+from simulature.flora.tree_builder import (
+    SUPPORTED_TREE_SPECIES,
+    TREE_MATERIAL_MAP,
+    apply_biophysical_crown_shyness_to_trees,
+    build_species_tree,
+)
 from simulature.matter import (
     gen_alpine_snow_crust,
     gen_architectural_glass,
@@ -206,23 +211,22 @@ def _build_terrain_horizon_skirt(
     return P, N, U, I, C
 
 
-def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 225.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build a seamless flat outer ocean water sheet extending from core edges to the horizon (`outer_r`)."""
-    h0 = 0.494 * extent_m
-    # 8-quad frame around the central [-h0, +h0]^2 square out to [-outer_r, +outer_r]^2
+def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 225.0, wave_tile_m: float = 18.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a watertight flat outer ocean sheet stitched flush (`0.05 m` overlap) with periodic wave-tiled UVs."""
+    h0 = 0.50 * extent_m - 0.05
     xs = [-outer_r, -h0, h0, outer_r]
     zs = [-outer_r, -h0, h0, outer_r]
     pts, uvs, cols, tris = [], [], [], []
     for iz in range(3):
         for ix in range(3):
             if ix == 1 and iz == 1:
-                continue  # core already covered by `build_terrain_water_mesh`
+                continue
             x0, x1 = xs[ix], xs[ix + 1]
             z0, z1 = zs[iz], zs[iz + 1]
             b = len(pts)
             for px, pz in ((x0, z0), (x1, z0), (x0, z1), (x1, z1)):
                 pts.append([px, ocean_y, pz])
-                uvs.append([px / extent_m + 0.5, pz / extent_m + 0.5])
+                uvs.append([px / wave_tile_m, pz / wave_tile_m])
                 cols.append([0.92, 0.96, 0.98, 1.0])
             tris.extend([b, b + 2, b + 1, b + 1, b + 2, b + 3])
     P = np.asarray(pts, np.float32)
@@ -272,31 +276,42 @@ def _build_weathered_boulder_proto(seed: int) -> tuple[np.ndarray, np.ndarray, n
     return P, compute_smooth_normals(P, I), UV, I, C
 
 
-def _build_nurse_log_mesh(x: float, y: float, z: float, length_m: float, rad_m: float, yaw: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build a fallen decaying mossy nurse log resting conformally on the forest floor."""
-    K, ns = 10, 14
+def _build_nurse_log_mesh(
+    x: float, z: float, H_m: np.ndarray, extent_m: float, length_m: float, rad_m: float, yaw: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a slope-conforming fallen decaying nurse log with capped fractured ends."""
+    K, ns = 12, 14
     ca, sa = math.cos(yaw), math.sin(yaw)
-    P = np.empty((K * (ns + 1), 3), np.float32)
-    U = np.empty((K * (ns + 1), 2), np.float32)
-    C = np.ones((K * (ns + 1), 4), np.float32)
+    P = np.empty((K * (ns + 1) + 2, 3), np.float32)
+    U = np.empty((K * (ns + 1) + 2, 2), np.float32)
+    C = np.ones((K * (ns + 1) + 2, 4), np.float32)
+    end_centers = []
     for i in range(K):
         t = i / float(K - 1)
         s_off = (t - 0.5) * length_m
         r = rad_m * (1.0 - 0.28 * t) * (0.94 + 0.08 * math.sin(t * 14.0))
         cx, cz = x + ca * s_off, z + sa * s_off
-        cy = y + r * 0.62  # embedded cleanly 38% into duff/moss!
+        yg = sample_height_yup(H_m, extent_m, cx, cz)
+        cy = yg + r * 0.58  # embedded conformally 42% into slope duff/moss at every station!
+        if i == 0 or i == K - 1:
+            end_centers.append((cx, cy, cz))
         for j in range(ns + 1):
             a = (j / float(ns)) * 2.0 * math.pi
-            # Radial cross-section orthogonal to log axis (ca, 0, sa)
             rx = -sa * math.cos(a) * r
             ry = math.sin(a) * r
             rz = ca * math.cos(a) * r
             idx = i * (ns + 1) + j
             P[idx] = [cx + rx, cy + ry, cz + rz]
             U[idx] = [j / float(ns), t * length_m * 0.55]
-            # Mossy greenish tint on top face of decaying nurse log, darker wet shadow beneath!
             top_f = max(0.0, math.sin(a))
             C[idx] = [0.68 - 0.14 * top_f, 0.72 + 0.14 * top_f, 0.58 - 0.16 * top_f, 1.0]
+    # Fractured end cap centers (zero hollow open cylinders!)
+    c0_idx = K * (ns + 1)
+    c1_idx = c0_idx + 1
+    P[c0_idx] = [end_centers[0][0] - ca * 0.03, end_centers[0][1], end_centers[0][2] - sa * 0.03]
+    P[c1_idx] = [end_centers[1][0] + ca * 0.04, end_centers[1][1], end_centers[1][2] + sa * 0.04]
+    U[c0_idx] = [0.5, 0.5]; U[c1_idx] = [0.5, 0.5]
+    C[c0_idx] = [0.46, 0.34, 0.22, 1.0]; C[c1_idx] = [0.44, 0.32, 0.20, 1.0]
     tris = []
     cols = ns + 1
     for i in range(K - 1):
@@ -304,6 +319,11 @@ def _build_nurse_log_mesh(x: float, y: float, z: float, length_m: float, rad_m: 
             a, b = i * cols + j, i * cols + j + 1
             c, d = (i + 1) * cols + j, (i + 1) * cols + j + 1
             tris.extend([a, b, c, b, d, c])
+    # Cap both ends
+    for j in range(ns):
+        tris.extend([c0_idx, j + 1, j])
+        b1 = (K - 1) * cols + j
+        tris.extend([c1_idx, b1, b1 + 1])
     I = np.asarray(tris, np.uint32)
     return P, compute_smooth_normals(P, I), U, I, C
 
@@ -462,10 +482,8 @@ def assemble_and_render_biome_world(
             snow_mask=state.snow_mask, wildfire_scar=state.wildfire_scar,
             material_tiles=tile_packs, tile_rep=splat_rep, submerged_bed_only=True,
         )
-        # Couple ecological canopy shade & root moisture subtly into ground albedo (darker damp litter right under crowns!)
-        lai_im = np.asarray(Image.fromarray(state.canopy_lai).resize((tex_res_terrain, tex_res_terrain), Image.Resampling.BILINEAR), dtype=np.float32)
-        shade_duff = np.clip(1.0 - 0.22 * np.clip(lai_im / 3.5, 0.0, 1.0), 0.72, 1.0)
-        terr_alb_lin = np.clip(splat["albedo_lin"] * shade_duff[..., None], 0.0, 0.92)
+        # Path-traced Vulkan RT already computes real canopy shadows; avoid double-darkening albedo!
+        terr_alb_lin = np.clip(splat["albedo_lin"], 0.0, 0.90)
 
     materials: list[dict] = []
     images_png: list[bytes] = []
@@ -519,8 +537,8 @@ def assemble_and_render_biome_world(
     active_plants = sorted({ind.species for ind in state.individuals if ind.alive and ind.species in SUPPORTED_BOTANICAL_PLANTS})
     active_legacy_under = sorted({ind.species for ind in state.individuals if ind.alive and ind.species in ("bracken_fern", "bunchgrass", "shelf_fungi")})
 
-    # Generate/load CUDA barks for active trees + nurse logs
-    bark_keys = sorted({TREE_MATERIAL_MAP[sp][0] for sp in active_trees} | {"ponderosa_pine"})
+    # Generate/load CUDA barks ONLY for active living & dead trees
+    bark_keys = sorted({TREE_MATERIAL_MAP[sp][0] for sp in active_trees} | {TREE_MATERIAL_MAP[ind.species][0] for ind in state.individuals if ind.is_canopy and ind.species in TREE_MATERIAL_MAP})
     bark_mats: dict[str, int] = {}
     for bk in bark_keys:
         bsub = bark_cache / bk
@@ -531,18 +549,34 @@ def assemble_and_render_biome_world(
         mr = Image.merge("RGB", (Image.open(bsub / "ao.png").convert("L"), Image.open(bsub / "roughness.png").convert("L"), Image.new("L", alb.size, 0)))
         bark_mats[bk] = register_pbr_material(materials, images_png, f"Bark_{bk}", alb, nrm, mr, normal_scale=0.95)
 
-    # Load botanical foliage atlases & cuticle PBR maps ONLY for active species
-    sierra_atlases = make_botanical_foliage_atlases(cache_dir=atlas_cache)
-    global_atlases = make_global_tree_atlases(cache_dir=atlas_cache)
-    plant_pbr = make_cactus_and_plant_pbr_maps(res=512)
-
-    atlas_mats: dict[str, int] = {}
-    all_atl = {**sierra_atlases, **global_atlases}
-    needed_atlas_keys = {TREE_MATERIAL_MAP[sp][1] for sp in active_trees if TREE_MATERIAL_MAP[sp][1] in all_atl}
+    # Load botanical foliage atlases & cuticle PBR maps ONLY for active species (eliminates 40-160MB GLB bloat!)
+    all_atl: dict[str, tuple[bytes, bytes]] = {}
+    needed_atlas_keys = {TREE_MATERIAL_MAP[sp][1] for sp in active_trees if TREE_MATERIAL_MAP[sp][1] in ("cedar", "oak", "alder", "redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove")}
     if "sagebrush" in active_plants:
         needed_atlas_keys.add("sagebrush")
     if spec.has_lianas:
         needed_atlas_keys.add("mangrove")
+    if needed_atlas_keys & {"cedar", "oak", "alder"}:
+        all_atl.update(make_botanical_foliage_atlases(cache_dir=atlas_cache))
+    if needed_atlas_keys & {"redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove", "sagebrush"}:
+        all_atl.update(make_global_tree_atlases(cache_dir=atlas_cache))
+
+    # Determine exact plant PBR keys needed by active biome species
+    _plant_to_pbr_keys = {
+        "saguaro_cactus":      ("saguaro_cuticle",),
+        "prickly_pear":        ("prickly_pear_cuticle",),
+        "blue_agave":          ("agave_cuticle",),
+        "desert_joshua_tree":  ("agave_cuticle",),
+        "california_fan_palm": ("palm_frond",),
+        "banana_plant":        ("banana_leaf",),
+        "monstera_deliciosa":  ("monstera_leaf",),
+        "elephant_ear":        ("elephant_ear",),
+        "toadstool_mushrooms": ("mushroom_cap_gills",),
+    }
+    needed_plant_pbr: set[str] = set()
+    for sp_k in list(active_trees) + list(active_plants):
+        needed_plant_pbr.update(_plant_to_pbr_keys.get(sp_k, ()))
+    plant_pbr = make_cactus_and_plant_pbr_maps(res=512) if needed_plant_pbr else {}
 
     # Seasonal deciduous broadleaf hue tinting (autumn gold/crimson on oaks, alders, aspens!)
     def _season_tint_rgba(im: Image.Image, tag: str) -> Image.Image:
@@ -559,6 +593,7 @@ def assemble_and_render_biome_world(
             arr[..., 2] = np.clip(arr[..., 2] * 0.35, 0, 255)
         return Image.fromarray(arr.astype(np.uint8), mode="RGBA")
 
+    atlas_mats: dict[str, int] = {}
     for tag in sorted(needed_atlas_keys):
         ab, nb = all_atl[tag]
         alb = _season_tint_rgba(Image.open(io.BytesIO(ab)).convert("RGBA"), tag)
@@ -571,9 +606,10 @@ def assemble_and_render_biome_world(
 
     # Pine true-3D needle material (vertex-colored opaque needles with backlit foliage keyword!)
     mat_pine_3d = _solid("PonderosaPineLeafFoliage", (255, 255, 255), 148, double_sided=True)
-    # Plant cuticle & giant tropical leaf materials
+    # Register ONLY active plant cuticle & giant tropical leaf materials (no dead 40MB textures!)
     plant_mats: dict[str, int] = {}
-    for key, (alb, nrm, mr) in plant_pbr.items():
+    for key in sorted(needed_plant_pbr):
+        alb, nrm, mr = plant_pbr[key]
         is_alpha = (alb.mode == "RGBA")
         mname = f"{key}_LeafFoliage" if key in ("banana_leaf", "monstera_leaf", "elephant_ear", "palm_frond", "agave_cuticle") else f"Plant_{key}"
         plant_mats[key] = register_pbr_material(
@@ -582,20 +618,29 @@ def assemble_and_render_biome_world(
             alpha_mode=("MASK" if is_alpha else None), alpha_cutoff=(0.42 if is_alpha else None),
             clearcoat=(0.24 if key in ("monstera_leaf", "banana_leaf", "saguaro_cuticle") else None),
         )
-    plant_mats["cactus_spines"]     = _solid("CactusSpines", (245, 240, 225), 145, double_sided=True)
-    plant_mats["cactus_fruit"]      = _solid("CactusFruit", (235, 220, 225), 110)
-    plant_mats["banana_stem"]       = _solid("BananaStem", (235, 240, 225), 165)
-    plant_mats["tropical_stem"]     = _solid("TropicalStem", (235, 245, 230), 150)
-    plant_mats["sagebrush_wood"]    = bark_mats.get("california_fan_palm", bark_mats["ponderosa_pine"])
-    if "sagebrush" in atlas_mats:
-        plant_mats["sagebrush_foliage"] = atlas_mats["sagebrush"]
-    plant_mats["liana_stem"]        = bark_mats.get("red_mangrove", bark_mats["ponderosa_pine"])
-    if "mangrove" in atlas_mats:
-        plant_mats["liana_foliage"] = atlas_mats["mangrove"]
-    plant_mats["wetland_foliage"]   = _solid("WetlandLeafFoliage", (245, 248, 240), 148, double_sided=True)
-    plant_mats["cattail_head"]      = _solid("CattailHead", (240, 235, 225), 235)
-    plant_mats["flower_petals"]     = _solid("FlowerLeafPetals", (250, 250, 250), 165, double_sided=True)
-    plant_mats["mushroom_stipe"]    = _solid("MushroomStipe", (245, 242, 235), 175)
+    if active_plants and any(p in active_plants for p in ("saguaro_cactus", "prickly_pear")):
+        plant_mats["cactus_spines"] = _solid("CactusSpines", (245, 240, 225), 145, double_sided=True)
+        plant_mats["cactus_fruit"]  = _solid("CactusFruit", (235, 220, 225), 110)
+    if "banana_plant" in active_plants:
+        plant_mats["banana_stem"] = _solid("BananaStem", (235, 240, 225), 165)
+    if any(p in active_plants for p in ("monstera_deliciosa", "elephant_ear")):
+        plant_mats["tropical_stem"] = _solid("TropicalStem", (235, 245, 230), 150)
+    if "sagebrush" in active_plants:
+        plant_mats["sagebrush_wood"] = bark_mats.get("california_fan_palm", next(iter(bark_mats.values())))
+        if "sagebrush" in atlas_mats:
+            plant_mats["sagebrush_foliage"] = atlas_mats["sagebrush"]
+    if spec.has_lianas:
+        plant_mats["liana_stem"] = bark_mats.get("red_mangrove", next(iter(bark_mats.values())))
+        if "mangrove" in atlas_mats:
+            plant_mats["liana_foliage"] = atlas_mats["mangrove"]
+    if any(p in active_plants for p in ("cattail_reeds", "water_lily_pads", "wildflower_clusters")):
+        plant_mats["wetland_foliage"] = _solid("WetlandLeafFoliage", (245, 248, 240), 148, double_sided=True)
+    if "cattail_reeds" in active_plants:
+        plant_mats["cattail_head"] = _solid("CattailHead", (240, 235, 225), 235)
+    if any(p in active_plants for p in ("water_lily_pads", "wildflower_clusters")):
+        plant_mats["flower_petals"] = _solid("FlowerLeafPetals", (250, 250, 250), 165, double_sided=True)
+    if "toadstool_mushrooms" in active_plants:
+        plant_mats["mushroom_stipe"] = _solid("MushroomStipe", (245, 242, 235), 175)
     mat_under_legacy = _solid("UnderstoryLeafFoliage", (255, 255, 255), 158, double_sided=True)
 
     # 2. Build Real-Scale Terrain + Sloped Optical Water Mesh
@@ -620,6 +665,7 @@ def assemble_and_render_biome_world(
         state.height_m, state.water_depth_m, state.flow_accum,
         center_xz=(0.0, 0.0), width_m=state.extent_m, base_y=h_min, height_scale_m=h_span,
         basin_frac=spec.water_basin_frac, creek_mode=spec.creek_mode, creek_depth_m=spec.creek_depth_m, uv_rep=1.0,
+        open_edge_trim=(not is_open_sea),
     )
     if wm is not None:
         wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=1024)
@@ -639,9 +685,28 @@ def assemble_and_render_biome_world(
         )
         mb_wat = MeshBuilder("RefractiveWater_1to1", mat_water)
         mb_wat.add_chunk(wm[0], wm[1], wm[2], wm[4], wm[3])
-        if is_open_sea:
-            mb_wat.add_chunk(*_build_ocean_horizon_ring(state.extent_m, water_y_ref, outer_r=225.0))
         builders.append(mb_wat)
+        if is_open_sea:
+            # Separate seamless periodic deep-ocean material (ZERO core shoreline foam tiled to the horizon!)
+            o_res = 256
+            yy_o, xx_o = np.meshgrid(np.linspace(0, 2 * math.pi, o_res, endpoint=False), np.linspace(0, 2 * math.pi, o_res, endpoint=False), indexing="ij")
+            o_h = 0.25 * np.sin(xx_o * 3.0 + yy_o * 2.0) + 0.18 * np.cos(xx_o * 5.0 - yy_o * 4.0) + 0.10 * np.sin(xx_o * 9.0 + yy_o * 7.0)
+            ox = (np.roll(o_h, -1, 1) - np.roll(o_h, 1, 1)) * 0.22
+            oy = (np.roll(o_h, -1, 0) - np.roll(o_h, 1, 0)) * 0.22
+            ol = np.sqrt(ox * ox + oy * oy + 1.0)
+            o_nrm = Image.fromarray((np.clip(0.5 + 0.5 * np.dstack([-ox / ol, oy / ol, 1.0 / ol]), 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
+            o_alb = Image.new("RGB", (o_res, o_res), (235, 245, 250))
+            o_mr = Image.new("RGB", (o_res, o_res), (255, 18, 0))
+            mat_ocean = register_pbr_material(
+                materials, images_png, f"OceanHorizon_{spec.name}", o_alb, o_nrm, o_mr,
+                normal_scale=0.55, double_sided=True, ior=1.333, transmission=0.82,
+                volume_attenuation_color=list(spec.water_attenuation_rgb),
+                volume_attenuation_distance=spec.water_attenuation_dist * 1.4, volume_thickness=2.4,
+                clearcoat=0.75, clearcoat_roughness=0.04,
+            )
+            mb_oc = MeshBuilder("OceanHorizon_1to1", mat_ocean)
+            mb_oc.add_chunk(*_build_ocean_horizon_ring(state.extent_m, water_y_ref, outer_r=225.0))
+            builders.append(mb_oc)
 
     # 3. Grounded Weathered Geological Boulders (strictly on talus slopes, cliff toes & stream banks!)
     boulder_protos = []
@@ -734,32 +799,50 @@ def assemble_and_render_biome_world(
                 proto_builders.append(mb_g)
 
     # 5. Per-Individual Ecologically Coupled 3D Trees, Snags & Fallen Nurse Logs!
-    snow_cap_proto_idx: int | None = None
-    if state.snow_mask is not None:
-        sn_alb = Image.open(mat_cache / "alpine_snow_crust_2k_albedo.png").convert("RGB").resize((256, 256))
-        sn_nrm = Image.open(mat_cache / "alpine_snow_crust_2k_normal.png").convert("RGB").resize((256, 256))
-        sn_mr  = Image.open(mat_cache / "alpine_snow_crust_2k_mr.png").convert("RGB").resize((256, 256))
-        mat_sn_cap = register_pbr_material(materials, images_png, "CanopySnowPillow", sn_alb, sn_nrm, sn_mr, sheen_color=[0.85, 0.90, 0.98], sheen_roughness=0.55)
-        # Small organic sculpted snow tuft nestled gently along upper conifer bough shoots (NEVER giant flat plates!)
-        sp_p, sp_n, sp_u, sp_i, sp_c = _build_weathered_boulder_proto(9911)
-        sp_p[:, 1] = np.maximum(0.0, sp_p[:, 1]) * 0.22 + 0.04
-        sp_p[:, 0] *= 0.24; sp_p[:, 2] *= 0.20
-        snow_cap_proto_idx = len(proto_builders)
-        mb_sc = MeshBuilder("SnowPillowProto", mat_sn_cap)
-        mb_sc.add_chunk(sp_p, compute_smooth_normals(sp_p, sp_i), sp_u, sp_i, sp_c)
-        proto_builders.append(mb_sc)
-
+    #    ZERO floating snow-pillow boulder plates; winter conifers receive real elastic snow_load_kg_m2 sag
+    #    plus direct upward-normal snow frosting baked onto evergreen foliage bough vertices!
+    is_winter = (state.season == "winter")
     wood_builders: dict[str, MeshBuilder] = {bk: MeshBuilder(f"AllWood_{bk}", bark_mats[bk]) for bk in bark_keys}
     extra_fol_builders: dict[str, MeshBuilder] = {}
-    mb_nurse = wood_builders["ponderosa_pine"]
+
+    if is_winter:
+        # Clone frosted winter variants for evergreen bough prototypes (upward N.y > 0.42 dusted with snow)
+        def _frost_bough_proto(mb_src: MeshBuilder) -> MeshBuilder:
+            mb_dst = MeshBuilder(mb_src.name + "_WinterFrost", mb_src.mat_idx)
+            fin = mb_src.finalize()
+            if fin is None:
+                return mb_dst
+            P, N, U, C, I = fin
+            Cw = C.copy()
+            frost = np.clip((N[:, 1] - 0.42) / 0.45, 0.0, 1.0) ** 1.2
+            sn_c = np.array([0.78, 0.82, 0.88], np.float32)
+            Cw[:, :3] = Cw[:, :3] * (1.0 - 0.68 * frost[:, None]) + sn_c * (0.68 * frost[:, None])
+            mb_dst.add_chunk(P, N, U, I, Cw)
+            return mb_dst
+        for fk in ("pine", "cedar", "redwood"):
+            if fk in proto_base_idx:
+                b0 = proto_base_idx[fk]
+                cnt = 6 if fk == "pine" else 3
+                for k_i in range(cnt):
+                    proto_builders[b0 + k_i] = _frost_bough_proto(proto_builders[b0 + k_i])
 
     living_tall_trees: list[PlantIndividual] = []
+    built_canopy_trees: list[tuple] = []
+    gy_h, gx_h = np.gradient(state.height_m, dx, dx)
     for ind in state.individuals:
         if not ind.is_canopy:
             continue
         if not ind.alive:
             if ind.is_nurse_log:
-                mb_nurse.add_chunk(*_build_nurse_log_mesh(ind.x, ind.y_ground, ind.z, min(9.5, ind.height_m * 0.58), max(0.18, ind.dbh_m * 0.55), float(rng.uniform(0.0, 6.28))))
+                ix_l = int(np.clip((ind.x / state.extent_m + 0.5) * (state.height_m.shape[1] - 1), 0, state.height_m.shape[1] - 1))
+                iz_l = int(np.clip((ind.z / state.extent_m + 0.5) * (state.height_m.shape[0] - 1), 0, state.height_m.shape[0] - 1))
+                # Physical windthrow + downslope fall direction (NEVER random uniform yaw!)
+                fall_x = float(ind.local_wind_xz[0]) - float(gx_h[iz_l, ix_l]) * 0.65
+                fall_z = float(ind.local_wind_xz[1]) - float(gy_h[iz_l, ix_l]) * 0.65
+                yaw_fall = math.atan2(fall_z, fall_x) if math.hypot(fall_x, fall_z) > 1e-4 else float(rng.uniform(0.0, 6.28))
+                bk_dead = TREE_MATERIAL_MAP.get(ind.species, ("ponderosa_pine", "none"))[0]
+                mb_dead = wood_builders.get(bk_dead, next(iter(wood_builders.values())))
+                mb_dead.add_chunk(*_build_nurse_log_mesh(ind.x, ind.z, state.height_m, state.extent_m, min(9.5, ind.height_m * 0.58), max(0.18, ind.dbh_m * 0.55), yaw_fall))
             else:
                 tr_snag = build_species_tree(
                     "dead_standing_snag", height_m=max(3.5, ind.height_m * 0.78), dbh_m=ind.dbh_m,
@@ -788,19 +871,20 @@ def assemble_and_render_biome_world(
                 extra_fol_builders[mkey].add_chunk(Pr, Nr, U, I, C)
             continue
 
-        # Living Hallé-Oldeman Tree coupled directly to simulated local wind, phototropic light gap & moisture stress!
-        # Sink trunk base adaptively by local terrain slope so ALL buttress roots bury solidly into sloped soil!
+        # Living Hallé-Oldeman Tree coupled directly to simulated local wind, phototropic light gap, moisture stress & winter snow load!
         living_tall_trees.append(ind)
         ix_t = int(np.clip((ind.x / state.extent_m + 0.5) * (state.slope_deg.shape[1] - 1), 0, state.slope_deg.shape[1] - 1))
         iz_t = int(np.clip((ind.z / state.extent_m + 0.5) * (state.slope_deg.shape[0] - 1), 0, state.slope_deg.shape[0] - 1))
         sl_loc = min(float(state.slope_deg[iz_t, ix_t]), 34.0)
         y_root_sink = 0.22 + 0.68 * ind.dbh_m * math.tan(math.radians(sl_loc))
+        snow_kg = 18.0 if (is_winter and ind.species in ("ponderosa_pine", "incense_cedar", "coast_redwood")) else 0.0
         tr = build_species_tree(
             ind.species, height_m=ind.height_m, dbh_m=ind.dbh_m, seed=ind.seed,
             origin_yup=(ind.x, ind.y_ground - y_root_sink, ind.z),
             wind_vector_yup=(ind.local_wind_xz[0], 0.0, ind.local_wind_xz[1]),
             phototropic_gap_yup=(ind.phototropic_gap_xz[0], 0.0, ind.phototropic_gap_xz[1]),
             moisture_stress=ind.moisture_stress,
+            snow_load_kg_m2=snow_kg,
         )
         # Apply wildfire char darkening on lower trunk if tree survived fire with scorch height!
         w_col = tr.wood_col.copy()
@@ -814,19 +898,25 @@ def assemble_and_render_biome_world(
             if fk not in extra_fol_builders:
                 extra_fol_builders[fk] = MeshBuilder(f"Tree3DFol_{fk}", plant_mats[fk])
             extra_fol_builders[fk].add_chunk(tr.fol_pos, tr.fol_nrm, tr.fol_uv, tr.fol_idx, tr.fol_col)
+        built_canopy_trees.append((ind, tr))
+
+    # Apply antisymmetric serpentine power-diagram Crown Shyness before emitting instanced boughs!
+    shy_in = [
+        (tr, ind.x, ind.z, ind.y_ground, ind.height_m, max(1.4, ind.height_m * 0.30))
+        for ind, tr in built_canopy_trees
+    ]
+    apply_biophysical_crown_shyness_to_trees(shy_in, gap_pad_m=0.45)
+
+    for ind, tr in built_canopy_trees:
         if tr.boughs and tr.foliage_key in proto_base_idx:
-            # In winter, deciduous oaks/alders/aspens drop 82% of leaves!
-            drop_prob = 0.82 if (state.season == "winter" and ind.species in ("black_oak", "white_alder", "quaking_aspen", "weeping_willow", "japanese_red_maple")) else 0.0
+            # 100% winter deciduous leaf drop (ZERO green summer leaves floating on bare winter trees!)
+            if is_winter and ind.species in ("black_oak", "white_alder", "quaking_aspen", "weeping_willow", "japanese_red_maple"):
+                continue
             base_i = proto_base_idx[tr.foliage_key]
             n_mod = 6 if tr.foliage_key == "pine" else 3
             bough_boost = 1.32 if tr.foliage_key == "pine" else 1.08
             for loc_i, pos, rot, scl in tr.boughs:
-                if drop_prob > 0.0 and rng.random() < drop_prob:
-                    continue
                 instanced_nodes.append((base_i + (loc_i % n_mod), pos, rot, scl * bough_boost))
-                # Directional top-only snow tufts resting delicately along upper conifer boughs in winter!
-                if snow_cap_proto_idx is not None and ind.species in ("ponderosa_pine", "incense_cedar", "coast_redwood") and pos[1] > ind.y_ground + ind.height_m * 0.52 and rng.random() < 0.36:
-                    instanced_nodes.append((snow_cap_proto_idx, [pos[0], pos[1] + 0.09 * scl * bough_boost, pos[2]], _yaw_quat(float(rng.uniform(0.0, 6.28))), scl * 0.56))
 
     # Optional tropical catenary hanging lianas strung between neighboring rainforest canopy trees!
     if spec.has_lianas and len(living_tall_trees) >= 6:
@@ -937,7 +1027,7 @@ def assemble_and_render_biome_world(
     light = WORLD_LIGHTS[light_key]
     raw_dir = out_dir / f"raw_{tag}"
     shot_tuples = [
-        (c.key, c.pos_yup, c.target_yup, c.focal_mm, raw_dir / f"{i:02d}_{c.key}.png", c.spp, c.weather_cmd)
+        (c.key, c.pos_yup, c.target_yup, c.focal_mm, raw_dir / f"{i:02d}_{c.key}.png", c.spp, c.weather_cmd, c.cloud_cover_override)
         for i, c in enumerate(cams)
     ]
     run_world_rt_shots(glb_path, light, shot_tuples, width=render_size[0], height=render_size[1])

@@ -75,7 +75,7 @@ def sample_3d_trilinear_gpu(vol_gpu: torch.Tensor, fr: torch.Tensor, ft: torch.T
     return F.grid_sample(vol_gpu.unsqueeze(0), grid, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0, :, :]
 
 
-def grow_explicit_cellular_spalted_maple(seed: int = 202642):
+def grow_explicit_cellular_spalted_maple(seed: int = 202642, spalting_strength: float = 1.0):
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[Simulature v13 Gate 2: Explicit 3D Vessels + Rays + 10-Species Melanin PDE] Running on {device}...")
@@ -473,11 +473,21 @@ def grow_explicit_cellular_spalted_maple(seed: int = 202642):
         macro_g /= (macro_g.std() + 1e-6)
         ink_w_mod /= (ink_w_mod.std() + 1e-6)
 
-        # Clean museum-grade natural Acer saccharum wood anatomy:
-        # 14,000 explicit 3D vessels + 26,000 explicit 3D ray ribbons + 3D vessel/ray-coupled extractive & moisture PDE!
-        # ZERO distracting Sharpie-black squiggly loops -> pure authentic wood figure, chatoyance & organic heartwood warmth!
-        ink_k = torch.zeros_like(dist_px)
-        phen_halo = torch.zeros_like(dist_px)
+        # Restore solved 3D reaction-diffusion PDE melanin zone lines & warm phenolic antagonism halos!
+        s_sp = float(max(0.0, min(1.0, spalting_strength)))
+        w_line = (1.6 + 0.9 * ink_w_mod.clamp(-1.0, 1.4)).clamp(0.65, 3.2)
+        ink_k = (
+            torch.exp(-((dist_px / w_line) ** 2))
+            * active_front
+            * (0.72 + 0.28 * micro_g.clamp(-0.5, 1.0))
+            * s_sp
+        ).clamp(0.0, 1.0)
+        phen_halo = (
+            torch.exp(-((dist_px / (w_line * 4.2)) ** 2))
+            * active_front
+            * (1.0 - ink_k)
+            * s_sp
+        ).clamp(0.0, 1.0)
 
         # EXACT EXPLICIT 3D CELLULAR INTERSECTION (14,000 vessels + 26,000 medullary rays)!
         pore_k = eval_explicit_vessels_on_face(xw, yw, z_mm, mode)
@@ -497,11 +507,22 @@ def grow_explicit_cellular_spalted_maple(seed: int = 202642):
         g_c = 0.61 + 0.10 * hw_grad + 0.06 * dlg - 0.19 * lw + 0.028 * macro_g + chatoy * 0.88
         b_c = 0.42 + 0.10 * hw_grad + 0.06 * dlg - 0.19 * lw + 0.022 * macro_g + chatoy * 0.72
 
-        # Soft continuous warm golden-chestnut organic mineral/extractive figure (ZERO black squigglies!)
+        # Soft continuous warm golden-chestnut organic mineral/extractive figure
         smk_e = (smk * 0.28).clamp(0.0, 0.22)
         r_c = r_c * (1.0 - smk_e) + 0.52 * smk_e
         g_c = g_c * (1.0 - smk_e) + 0.37 * smk_e
         b_c = b_c * (1.0 - smk_e) + 0.22 * smk_e
+
+        # Blend phenolic staining halo & dark melanized Xylaria antagonism barrier lines
+        ph_w = (phen_halo * 0.52).clamp(0.0, 0.65)
+        r_c = r_c * (1.0 - ph_w) + 0.50 * ph_w
+        g_c = g_c * (1.0 - ph_w) + 0.31 * ph_w
+        b_c = b_c * (1.0 - ph_w) + 0.14 * ph_w
+
+        ik_w = (ink_k * 0.90).clamp(0.0, 0.94)
+        r_c = r_c * (1.0 - ik_w) + 0.055 * ik_w
+        g_c = g_c * (1.0 - ik_w) + 0.042 * ik_w
+        b_c = b_c * (1.0 - ik_w) + 0.036 * ik_w
 
         if mode == "top":
             r_c = r_c * (1.0 - 0.28 * ray_k) + 0.44 * (0.28 * ray_k)

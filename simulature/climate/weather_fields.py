@@ -71,16 +71,26 @@ def solve_climate_fields(
     inv_n = torch.rsqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1.0)
     surf_nx, surf_ny, surf_nz = -dh_dx * inv_n, -dh_dy * inv_n, inv_n
 
-    # 1) Terrain-deflected & canopy-sheltered wind field
+    # 1) Terrain-deflected, upwind-shadowed & canopy-sheltered wind field
     rad = math.radians(cfg.wind_dir_deg)
     u0, v0 = math.sin(rad), math.cos(rad)
-    # Upwind ridge sheltering via local elevation above smoothed macro topography
+    # Upwind topographic wind-shadow horizon marching (10 steps upwind along (-u0, -v0))
     h_macro = _gauss_blur(H, sigma=max(2.0, 8.0 / dx))
+    y_g = torch.arange(ny, device=device, dtype=torch.float32)[:, None]
+    x_g = torch.arange(nx, device=device, dtype=torch.float32)[None, :]
+    max_up_slope = torch.zeros_like(H)
+    for step_k in (1, 2, 4, 6, 9, 13, 18, 24, 32, 42):
+        dist_m = float(step_k) * dx
+        qx = (x_g - u0 * float(step_k)).clamp(0.0, float(nx - 1)).long()
+        qy = (y_g - v0 * float(step_k)).clamp(0.0, float(ny - 1)).long()
+        up_slope = (H[qy, qx] - H) / max(dist_m, 0.1)
+        max_up_slope = torch.maximum(max_up_slope, up_slope)
+    wind_shadow = torch.sigmoid((max_up_slope - 0.18) * 7.5) * (max_up_slope > 0.02).float()
     ridge_rel = (H - h_macro) / max(1.0, float(H.std().item() + 1e-3))
     windward = (-(surf_nx * u0 + surf_ny * v0)).clamp(-1.0, 1.0)
-    shelter = torch.sigmoid(ridge_rel * 1.35 + windward * 0.9)
+    shelter = (0.35 + 0.65 * torch.sigmoid(ridge_rel * 1.15 + windward * 0.75)) * (1.0 - 0.68 * wind_shadow)
     canopy_drag = 1.0 - 0.62 * _gauss_blur(C, sigma=1.5)
-    speed_scale = (0.35 + 0.95 * shelter) * canopy_drag
+    speed_scale = (0.28 + 1.02 * shelter) * canopy_drag
     # Tangential deflection around steep slopes
     dot_grad = u0 * dh_dx + v0 * dh_dy
     defl = 1.0 / (1.0 + slope * slope)
@@ -332,8 +342,17 @@ def apply_climate_weathering(
     # 4. Coastal Salt-Spray Subflorescence Blistering, Spalled Mortar, Rainwater Runnels & Fastener Rust Bleed!
     salt_micro = _periodic_weather_fbm(H, W, [(18, 0.28), (56, 0.38), (160, 0.34)], seed=4207, device=device)
     streak_n = _periodic_weather_fbm(H, W, [(24, 0.50), (72, 0.50)], seed=4231, device=device)
-    # Vertical gravity drip streaks (blurred vertically along Y)
-    drip_streak = _gauss_blur(streak_n, sigma=1.2)
+    # Vertical gravity drip advection/streaking (anisotropic downward exponential tail along +Y!)
+    sig_y = max(8.0, float(H) / 42.0)
+    sig_x = 0.8
+    rx = max(1, int(math.ceil(3.0 * sig_x)))
+    cx_k = torch.arange(-rx, rx + 1, device=device, dtype=streak_n.dtype)
+    kx = torch.exp(-0.5 * (cx_k / sig_x) ** 2); kx = kx / kx.sum()
+    k_len = max(12, int(math.ceil(2.5 * sig_y)))
+    cy_k = torch.arange(k_len, device=device, dtype=streak_n.dtype)
+    ky_down = torch.exp(-cy_k / sig_y); ky_down = ky_down / ky_down.sum()
+    st_x = F.conv2d(F.pad(streak_n[None, None], (rx, rx, 0, 0), mode="circular"), kx.view(1, 1, 1, -1))
+    drip_streak = F.conv2d(F.pad(st_x, (0, 0, k_len - 1, 0), mode="circular"), ky_down.flip(0).view(1, 1, k_len, 1))[0, 0]
     ao_lap = (
         torch.roll(ao_t, 1, dims=0) + torch.roll(ao_t, -1, dims=0)
         + torch.roll(ao_t, 1, dims=1) + torch.roll(ao_t, -1, dims=1) - 4.0 * ao_t
@@ -384,7 +403,6 @@ def apply_climate_weathering(
     h_blur = _gauss_blur(delta_h_mm, sigma=max(1.5, float(H) / 180.0))
     pad_ao = torch.exp(-(h_blur - delta_h_mm).clamp_min(0.0) * 0.45).clamp(0.38, 1.0)
     out_ao = (ao_t * pad_ao * (1.0 - 0.16 * moss_w * (1.0 - moss_tip))).clamp(0.05, 1.0)
-    out_alb = (out_alb * (0.76 + 0.24 * pad_ao[..., None])).clamp(0.0, 1.0)
 
     # Porosity-calibrated wet roughness: merely damp stone stays satin (0.36-0.55); ONLY concave puddles drop to 0.06!
     damp_rgh = torch.lerp(rgh, (rgh * 0.52).clamp(0.24, 0.58), damp_w)
@@ -401,6 +419,7 @@ def apply_climate_weathering(
         "moss_mask": moss_w,
         "lichen_mask": lichen_w,
         "salt_mask": salt_w,
+        "drip_streak": drip_streak,
         "spall_mask": spall_p,
         "puddle_mask": puddle_mask,
         "wet_mask": damp_w.clamp(0.0, 1.0),
@@ -502,26 +521,79 @@ def simulate_snowpack_accumulation(
 
     # 1. Elevation thermal accumulation factor (temperature drops with altitude -> freezing line at freezing_frac)
     elev_acc = torch.sigmoid((h_norm - freezing_frac) * 10.5)
-    # 2. Steep rock-face avalanche shedding (cliffs > 36-50 deg slough snow into talus hollows)
-    hold_frac = 1.0 - torch.sigmoid((slope_deg - 38.0) * 0.24)
-    # 3. Wind-leeward drift deposition vs windward ridge scour (dot(wind, grad H) < 0 -> leeward shelter!)
+    # 2. Solar aspect ablation (south-facing slopes melt faster than shaded north couloirs!)
+    solar_loss = (solar_melt * (0.55 + 0.45 * n_south) * (1.15 - 0.75 * h_norm)).clamp(0.0, 1.2)
+    # Initialize snow strictly from elevation accumulation minus solar melt (NO non-conservative slope zero-clamp!)
+    snow_d = (snow_depth_m * elev_acc - snow_depth_m * solar_loss * 0.75).clamp_min(0.0)
+
+    # 3. Strictly mass-conserving wind-drift flux divergence + D8 avalanche redistribution!
     w_mag = torch.sqrt(wx * wx + wy * wy + 1e-6)
-    lee_shelter = (-(wx * dh_dx + wy * dh_dy) / (w_mag * (slope + 0.35))).clamp(-1.0, 1.0)
-    # Curvature concavity collects deep snowdrifts
     h_sm = _gauss_blur(H, sigma=max(2.0, nx / 40.0))
     concavity = ((h_sm - H) / h_span.clamp_min(0.25) * 6.0).clamp(-1.0, 1.5)
-    drift_mult = (1.0 + wind_drift * (0.62 * lee_shelter + 0.48 * concavity - 0.58 * gust)).clamp(0.08, 2.35)
+    lee_shelter = (-(wx * dh_dx + wy * dh_dy) / (w_mag * (slope + 0.35))).clamp(-1.0, 1.0)
+    # Modulate drift transport speed so snow sweeps off windward crests/gusty zones into lee hollows conservatively
+    drift_mobility = (0.55 + 0.45 * gust - 0.35 * lee_shelter - 0.20 * concavity).clamp(0.12, 1.35)
+    w_scale = max(float(w_mag.max().item()), 1e-3)
+    wx_n = (wx / w_scale).clamp(-1.0, 1.0) * (0.24 * float(max(0.0, min(1.0, wind_drift)))) * drift_mobility
+    wy_n = (wy / w_scale).clamp(-1.0, 1.0) * (0.24 * float(max(0.0, min(1.0, wind_drift)))) * drift_mobility
+    tan_repose = math.tan(math.radians(38.0)) * cell_size_m
+    tan_repose_d = tan_repose * 1.41421356
 
-    # 4. Solar aspect ablation (south-facing slopes melt faster than shaded north couloirs!)
-    solar_loss = (solar_melt * (0.55 + 0.45 * n_south) * (1.15 - 0.75 * h_norm)).clamp(0.0, 1.2)
-    snow_d = (snow_depth_m * elev_acc * hold_frac * drift_mult - snow_depth_m * solar_loss * 0.75).clamp_min(0.0)
-
-    # Iterative wind-drift smoothing + avalanche talus redistribution (10 GPU steps)
+    # Run 10 conservative upwind wind-drift flux steps (closed zero-flux basin borders!)
     for _ in range(10):
-        sn_p = F.pad(snow_d[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-        lap_s = 0.25 * (sn_p[1:-1, 2:] + sn_p[1:-1, :-2] + sn_p[2:, 1:-1] + sn_p[:-2, 1:-1]) - snow_d
-        # Advect slightly downwind & shed from steep faces
-        snow_d = (snow_d + 0.22 * lap_s * (0.35 + 0.65 * wind_drift)).clamp_min(0.0) * (0.12 + 0.88 * hold_frac)
+        fx_pos = snow_d[:, :-1] * wx_n[:, :-1].clamp_min(0.0)
+        fx_neg = snow_d[:, 1:] * (-wx_n[:, 1:]).clamp_min(0.0)
+        net_x = fx_pos - fx_neg  # positive moves i -> i+1
+        div_x = torch.zeros_like(snow_d)
+        div_x[:, :-1] = div_x[:, :-1] - net_x
+        div_x[:, 1:] = div_x[:, 1:] + net_x
+
+        fy_pos = snow_d[:-1, :] * wy_n[:-1, :].clamp_min(0.0)
+        fy_neg = snow_d[1:, :] * (-wy_n[1:, :]).clamp_min(0.0)
+        net_y = fy_pos - fy_neg  # positive moves j -> j+1
+        div_y = torch.zeros_like(snow_d)
+        div_y[:-1, :] = div_y[:-1, :] - net_y
+        div_y[1:, :] = div_y[1:, :] + net_y
+
+        snow_d = (snow_d + div_x + div_y).clamp_min(0.0)
+
+    # Run 28 strictly mass-conserving D8 avalanche sloughing steps (outflow == inflow!)
+    for _ in range(28):
+        S = H + snow_d
+        # Compute positive excess surface drop over 38-deg repose angle to all 8 neighbors
+        exL  = (S[:, 1:]   - S[:, :-1]  - tan_repose).clamp_min(0.0)
+        exR  = (S[:, :-1]  - S[:, 1:]   - tan_repose).clamp_min(0.0)
+        exU  = (S[1:, :]   - S[:-1, :]  - tan_repose).clamp_min(0.0)
+        exD  = (S[:-1, :]  - S[1:, :]   - tan_repose).clamp_min(0.0)
+        exUL = (S[1:, 1:]  - S[:-1, :-1] - tan_repose_d).clamp_min(0.0)
+        exUR = (S[1:, :-1] - S[:-1, 1:] - tan_repose_d).clamp_min(0.0)
+        exDL = (S[:-1, 1:] - S[1:, :-1] - tan_repose_d).clamp_min(0.0)
+        exDR = (S[:-1, :-1] - S[1:, 1:] - tan_repose_d).clamp_min(0.0)
+
+        pL  = F.pad(exL,  (1, 0, 0, 0)); pR  = F.pad(exR,  (0, 1, 0, 0))
+        pU  = F.pad(exU,  (0, 0, 1, 0)); pD  = F.pad(exD,  (0, 0, 0, 1))
+        pUL = F.pad(exUL, (1, 0, 1, 0)); pUR = F.pad(exUR, (0, 1, 1, 0))
+        pDL = F.pad(exDL, (1, 0, 0, 1)); pDR = F.pad(exDR, (0, 1, 0, 1))
+
+        ex_sum = pL + pR + pU + pD + pUL + pUR + pDL + pDR
+        # Limit outflow to <= 0.45 * local snow_d and <= 0.45 * excess so steep cells never go negative or oscillate
+        out_tot = torch.minimum(0.45 * snow_d, 0.25 * ex_sum)
+        scale_f = torch.where(ex_sum > 1e-6, out_tot / ex_sum.clamp_min(1e-6), torch.zeros_like(ex_sum))
+
+        fL  = pL  * scale_f; fR  = pR  * scale_f; fU  = pU  * scale_f; fD  = pD  * scale_f
+        fUL = pUL * scale_f; fUR = pUR * scale_f; fDL = pDL * scale_f; fDR = pDR * scale_f
+
+        inflow = (
+            F.pad(fR[:, :-1], (1, 0, 0, 0))
+            + F.pad(fL[:, 1:], (0, 1, 0, 0))
+            + F.pad(fD[:-1, :], (0, 0, 1, 0))
+            + F.pad(fU[1:, :], (0, 0, 0, 1))
+            + F.pad(fDR[:-1, :-1], (1, 0, 1, 0))
+            + F.pad(fDL[:-1, 1:], (0, 1, 1, 0))
+            + F.pad(fUR[1:, :-1], (1, 0, 0, 1))
+            + F.pad(fUL[1:, 1:], (0, 1, 0, 1))
+        )
+        snow_d = (snow_d - out_tot + inflow).clamp_min(0.0)
 
     snow_mask = (1.0 - torch.exp(-snow_d / max(0.08, snow_depth_m * 0.16))).clamp(0.0, 1.0)
     # Wind-scoured exposed snow crusts harden into glazed ice; melting fringes produce wet dark slush!

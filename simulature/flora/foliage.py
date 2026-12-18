@@ -766,6 +766,7 @@ def _add_curved_sprig(
     root: np.ndarray, fwd: np.ndarray, side: np.ndarray, up: np.ndarray,
     length: float, width: float, arch: float, camber: float,
     quad_idx: int, col_root: np.ndarray, col_tip: np.ndarray, flip_u: bool = False,
+    weeping_uv: bool = False,
 ) -> None:
     """Add a 3x3 curved, arched, cambered 3D botanical sprig (8 tris — NEVER a flat card!)."""
     # Exact UV window inside the 2x2 atlas quadrant (inset slightly from 0.5 borders so bilinear never bleeds across cells!)
@@ -774,16 +775,21 @@ def _add_curved_sprig(
     qy = (quad_idx // 2) * 0.5
     u_min = (qx + 0.056) if (quad_idx == 2) else (qx + 0.015)
     u_max = qx + 0.485
-    v_top, v_bot = qy + 0.015, qy + 0.485  # v_bot = stem base, v_top = spray tip!
+    v_top, v_bot = qy + 0.015, qy + 0.485  # v_bot = stem base, v_top = spray tip (or inverted when weeping_uv=True)!
 
     base_vc = len(pts)
     # 3 rows along length (t=0, 0.5, 1.0) x 3 cols across width (s=-1, 0, +1) -> 9 verts, 8 tris
     for ti, t in enumerate((0.0, 0.5, 1.0)):
         # Natural botanical forward droop/arch curve (gracefully lifts slightly at mid, bows outward at tip)
         arch_z = arch * (math.sin(t * math.pi) * 0.55 - (t * t) * 0.85)
-        w_t = width * (0.72 + 0.28 * math.sin(t * math.pi * 0.85))
+        if weeping_uv:
+            # Delicate tapering hanging willow curtain (top stem attachment at v_top -> fine draped tips at v_bot!)
+            w_t = width * (0.28 + 0.72 * math.sin(t * math.pi * 0.85)) * (1.0 - 0.58 * (t ** 1.5))
+            v_uv = v_top * (1.0 - t) + v_bot * t
+        else:
+            w_t = width * (0.72 + 0.28 * math.sin(t * math.pi * 0.85))
+            v_uv = v_bot * (1.0 - t) + v_top * t
         c_row = col_root * (1.0 - t) + col_tip * t
-        v_uv = v_bot * (1.0 - t) + v_top * t
         for si, s in enumerate((-1.0, 0.0, 1.0)):
             # Cross-wise V/camber fold so sprig always has 3D thickness & never vanishes edge-on!
             cam_z = -camber * (s * s) * (0.45 + 0.55 * t)

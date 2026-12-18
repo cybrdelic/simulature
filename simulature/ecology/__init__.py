@@ -1,6 +1,9 @@
 """Multi-species forest succession, wildfire pyrolysis, root competition & 3D adaptive Physarum mycelium."""
-from simulature.ecology.mycelium import SP_PINE, SP_CEDAR, SP_OAK, SP_ALDER
 from simulature.ecology.forest_ecology import (
+    SP_ALDER,
+    SP_CEDAR,
+    SP_OAK,
+    SP_PINE,
     SPECIES_NAMES,
     SuccessionSnapshot,
     compute_wildfire_char_pbr,

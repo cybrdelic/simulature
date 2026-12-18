@@ -252,12 +252,19 @@ def _make_broadleaf_quadrant_renderer(
                 ey = float(np.clip(oy + math.sin(ang) * fl, S * 0.14, S * 0.86))
                 twigs.append(((ox, oy), (0.5 * (ox + ex), 0.5 * (oy + ey)), (ex, ey)))
         else:
-            # 3 parallel graceful hanging willow whips!
-            for xo in (-0.20, 0.20):
-                p0 = (S * (0.50 + xo), S * 0.08)
-                p1 = (S * (0.50 + xo * 1.15 + float(rng.uniform(-0.04, 0.04))), S * 0.52)
-                p2 = (S * (0.50 + xo * 0.95), S * 0.92)
-                twigs.append((p0, p1, p2))
+            # Gracefully diverging varied-length willow whips curving gently inward toward lower tips (ZERO rigid vertical bars!)
+            twigs = [(
+                (S * 0.50, S * 0.06),
+                (S * (0.50 + float(rng.uniform(-0.08, 0.08))), S * 0.48),
+                (S * (0.50 + float(rng.uniform(-0.05, 0.05))), S * 0.94),
+            )]
+            for sgn, xo_hi, y_end in ((-1.0, 0.14, 0.78), (1.0, 0.16, 0.85), (-1.0, 0.26, 0.64), (1.0, 0.24, 0.68)):
+                x0 = S * (0.50 + sgn * xo_hi * float(rng.uniform(0.65, 1.15)))
+                xm = x0 + sgn * S * float(rng.uniform(0.03, 0.09))
+                x2 = xm - sgn * S * float(rng.uniform(0.04, 0.12))
+                y0 = S * float(rng.uniform(0.06, 0.14))
+                y2 = S * (y_end + float(rng.uniform(-0.07, 0.06)))
+                twigs.append(((x0, y0), (xm, 0.5 * (y0 + y2)), (x2, y2)))
 
         for p0, p1, p2 in twigs:
             cv.draw_curved_stroke(p0, p1, p2, 4.4, 1.8, c_twig * 0.85, c_twig * 1.15, h_base=0.42, h_bump=0.14)
@@ -612,27 +619,30 @@ def build_global_bough_prototypes(
     for c_in, c_out in tints:
         pts, uvs, cols, tris = [], [], [], []
         if is_weeping:
-            # 4 long cascading willow whip curtains draping vertically downward (-Z in sim = -Y in Y-up!)
-            for fk in range(4):
-                az = fk * (math.pi * 0.5) + float(rng.uniform(-0.35, 0.35))
-                ox, oy = math.cos(az) * 0.16, math.sin(az) * 0.16
-                fwd = np.array([math.cos(az) * 0.14, math.sin(az) * 0.14, -0.98], np.float32)
+            # Slender tapering cascading willow whip sprays with top-to-bottom UV orientation (`weeping_uv=True`)!
+            for fk in range(5):
+                az = fk * (2.0 * math.pi / 5.0) + float(rng.uniform(-0.35, 0.35))
+                ox, oy = math.cos(az) * float(rng.uniform(0.04, 0.18)), math.sin(az) * float(rng.uniform(0.04, 0.18))
+                fwd = np.array([math.cos(az) * 0.18, math.sin(az) * 0.18, -0.98], np.float32)
                 fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                 side = np.array([-math.sin(az), math.cos(az), 0.0], np.float32)
                 up = np.cross(side, fwd)
-                for seg_i in range(2):
-                    root = np.array([ox, oy, -0.05 - seg_i * 0.58], np.float32)
-                    _add_curved_sprig(
-                        pts, uvs, cols, tris, root, fwd, side, up,
-                        length=0.72, width=0.44, arch=0.06, camber=0.10,
-                        quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
-                    )
-                    # Crossed orthogonal whip card so hanging willow curtain has lush 3D volume from all sides!
-                    _add_curved_sprig(
-                        pts, uvs, cols, tris, root, fwd, up, -side,
-                        length=0.70, width=0.42, arch=0.06, camber=0.10,
-                        quad_idx=int(rng.integers(0, 4)), col_root=c_in * 0.92, col_tip=c_out * 0.96, flip_u=bool(rng.integers(0, 2)),
-                    )
+                whip_len = float(rng.uniform(0.75, 1.38))
+                w_spr = float(rng.uniform(0.24, 0.30))
+                root = np.array([ox, oy, -0.02], np.float32)
+                _add_curved_sprig(
+                    pts, uvs, cols, tris, root, fwd, side, up,
+                    length=whip_len, width=w_spr, arch=0.10, camber=0.06,
+                    quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out,
+                    flip_u=bool(rng.integers(0, 2)), weeping_uv=True,
+                )
+                # Offset crossed delicate companion strand for airy 3D drape from every view
+                _add_curved_sprig(
+                    pts, uvs, cols, tris, root + np.array([0.03 * math.sin(az), -0.03 * math.cos(az), -0.10], np.float32),
+                    fwd, up, -side, length=whip_len * 0.86, width=w_spr * 0.88, arch=0.09, camber=0.06,
+                    quad_idx=int(rng.integers(0, 4)), col_root=c_in * 0.92, col_tip=c_out * 0.96,
+                    flip_u=bool(rng.integers(0, 2)), weeping_uv=True,
+                )
         else:
             n_forks = 5 if is_flat else 4
             for fk in range(n_forks):

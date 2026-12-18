@@ -31,6 +31,12 @@ import torch
 import torch.nn.functional as F
 
 from simulature.climate.weather_fields import ClimateConfig, simulate_snowpack_accumulation, solve_climate_fields
+from simulature.ecology._biophysics import (
+    generate_hydrotropic_roots_and_solve_mycelium,
+    solve_3d_voxel_irradiance_gpu,
+    solve_regolith_creep_pde_gpu,
+    solve_rothermel_wildfire_gpu,
+)
 from simulature.terrain.uplift_hydrology import simulate_hydraulic_erosion_gpu, terrain_height_no_roots_vec
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -354,6 +360,10 @@ class BiomeSimState:
     wildfire_scar: np.ndarray | None
     individuals: list[PlantIndividual]
     metrics: dict[str, float | int | dict] = field(default_factory=dict)
+    soil_N: np.ndarray | None = None
+    mycelium_ecto_2d: np.ndarray | None = None
+    mycelium_sapro_2d: np.ndarray | None = None
+    mycelium_cords: dict[str, np.ndarray] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -480,24 +490,20 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     H = (H - float(H.min())).astype(np.float32)  # Ground minimum cleanly at Y=0.0 m
     hyd["height_m"] = H
 
-    # Regolith Soil-Depth PDE: bedrock weathering balanced by steep-slope creep stripping + sediment deposition!
+    # Coupled Heimsath Weathering-Production & Roering Nonlinear Slope-Creep Regolith PDE!
     gy, gx = np.gradient(H, dx, dx)
     slope_tan = np.hypot(gx, gy)
     slope_deg = np.degrees(np.arctan(slope_tan)).astype(np.float32)
-    # Steep rock faces (>28 deg) strip regolith to bare bedrock (<0.05 m); valley floors & alluvial sediment build deep soil!
-    precip_w = float(np.clip(spec.climate.annual_precip_mm / 1000.0, 0.18, 2.2))
     sed = hyd["sediment_m"]
-    sed_n = sed / max(float(np.quantile(sed, 0.95)), 1e-4)
-    # Bare bedrock cliff exclusion + smooth diffusive soil-mantle thickening in concavities!
-    lap_h = (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1) - 4.0 * H) / (dx * dx)
-    concav = np.clip(lap_h * 4.0, -0.4, 0.8)
-    soil_raw = (0.65 * precip_w * np.exp(-((slope_deg / 24.5) ** 2.4)) + 0.45 * np.clip(sed_n, 0.0, 1.5) + 0.35 * concav)
+    hard_zero = (np.abs(u) <= 0.39) | (np.abs(u) >= 0.72) if b == "urban_street_courtyard" else None
+    p0_scale = 0.55 if b in ("red_rock_desert", "volcanic_basalt_field") else 1.0
+    soil_depth_m = solve_regolith_creep_pde_gpu(
+        H, sed, dx, spec.climate.annual_precip_mm,
+        steps=40, bedrock_p0_scale=p0_scale, soil_cap_m=2.2, hard_zero_mask=hard_zero,
+    )
     if b == "urban_street_courtyard":
-        # Paved asphalt road has zero soil; tree-pit planters & courtyard beds along sidewalks have fertile soil!
-        soil_raw = np.where((np.abs(u) > 0.39) & (np.abs(u) < 0.72), 0.80, 0.0)
-    elif b in ("red_rock_desert", "volcanic_basalt_field"):
-        soil_raw = soil_raw * 0.55
-    soil_depth_m = np.clip(soil_raw, 0.0, 2.2).astype(np.float32)
+        # Paved asphalt/concrete strictly zero soil; tree-pit planters & courtyard beds hold fertile loam!
+        soil_depth_m = np.where((np.abs(u) > 0.39) & (np.abs(u) < 0.72), 0.80, 0.0).astype(np.float32)
 
     hyd["slope_deg"] = slope_deg
     hyd["soil_depth_m"] = soil_depth_m
@@ -674,44 +680,44 @@ def simulate_biome_ecology(
     nurse_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
     lai_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
     uptake_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    soil_n_base_t = (0.35 + 0.65 * (torch.as_tensor(soil_depth, device=DEVICE) / 1.4).clamp(0.0, 1.0)) * (0.45 + 0.55 * moist_base_t)
+    soil_n_t = soil_n_base_t.clone()
+    irrad_3d_t: torch.Tensor | None = None
     par_grid_t = insol_t.clone()
     moist_eff_t = moist_base_t.clone()
     wildfire_scar: np.ndarray | None = None
+    lx_v, lz_v, ly_v, z_max_v = 64, 64, 24, 34.0
 
     def _recompute_competition_fields():
-        nonlocal lai_grid, uptake_grid, par_grid_t, moist_eff_t, nurse_grid
+        nonlocal lai_grid, uptake_grid, par_grid_t, moist_eff_t, nurse_grid, soil_n_t, irrad_3d_t
         lai_grid.zero_()
         uptake_grid.zero_()
         nurse_grid.zero_()
         if not plants:
+            irrad_3d_t = None
             par_grid_t = insol_t.clone()
             moist_eff_t = moist_base_t.clone()
+            soil_n_t = soil_n_base_t.clone()
             return
-        # Vectorized GPU projection of ALL living crowns (Beer-Lambert PAR!) & root zones (Water Depletion!)
-        # Plus solar shadow offset along sun_dir_env!
-        sx_o = -spec.sun_dir_env[0] / max(spec.sun_dir_env[1], 0.25)
-        sz_o = -spec.sun_dir_env[2] / max(spec.sun_dir_env[1], 0.25)
         alive_rows = [p for p in plants if p[6] > 0.5]
         dead_logs = [p for p in plants if p[6] < 0.5 and p[8] > 0.5]
 
+        # 3D Volumetric Beer-Lambert Canopy Irradiance Solver (GPU, migrated from tree_biomech.py!)
+        irrad_3d_t, par_v_g, lai_v_g = solve_3d_voxel_irradiance_gpu(
+            alive_rows, canopy_pool, L, spec.sun_dir_env,
+            lx=lx_v, lz=lz_v, ly=ly_v, z_max_m=z_max_v, ext_k=0.44,
+        )
+        lai_grid = F.interpolate(lai_v_g[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
+        par_canopy_g = F.interpolate(par_v_g[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
+        par_grid_t = (insol_t * par_canopy_g).clamp(0.03, 1.0)
+
         if alive_rows:
             arr = torch.tensor(alive_rows, device=DEVICE, dtype=torch.float32)
-            px = arr[:, 0]
-            pz = arr[:, 1]
-            ph = arr[:, 3]
-            cr = torch.tensor([canopy_pool[int(r[2])].crown_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.45
+            px, pz, ph = arr[:, 0], arr[:, 1], arr[:, 3]
             rr = torch.tensor([canopy_pool[int(r[2])].root_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.85
             wu = torch.tensor([canopy_pool[int(r[2])].water_uptake for r in alive_rows], device=DEVICE) * (0.45 + 0.55 * (ph / 12.0).clamp(0.0, 1.4))
-            lp = torch.tensor([canopy_pool[int(r[2])].lai_peak for r in alive_rows], device=DEVICE) * (0.35 + 0.65 * (ph / 10.0).clamp(0.0, 1.2))
-
-            # Project crowns with subtle directional solar shadow shift -> real canopy shadow shafts!
-            sh_x = px + sx_o * (ph * 0.32)
-            sh_z = pz + sz_o * (ph * 0.32)
-            # Chunk over plants to keep VRAM ultra-light (<30 MB)
             for c0 in range(0, len(alive_rows), 32):
                 c1 = min(len(alive_rows), c0 + 32)
-                d2_c = (gx_t[None] - sh_x[c0:c1, None, None]) ** 2 + (gz_t[None] - sh_z[c0:c1, None, None]) ** 2
-                lai_grid.add_((lp[c0:c1, None, None] * torch.exp(-d2_c / (cr[c0:c1, None, None] ** 2 * 1.15))).sum(dim=0))
                 d2_r = (gx_t[None] - px[c0:c1, None, None]) ** 2 + (gz_t[None] - pz[c0:c1, None, None]) ** 2
                 uptake_grid.add_((wu[c0:c1, None, None] * torch.exp(-d2_r / (rr[c0:c1, None, None] ** 2 * 1.05))).sum(dim=0))
 
@@ -720,11 +726,10 @@ def simulate_biome_ecology(
             d2_n = (gx_t[None] - darr[:, 0, None, None]) ** 2 + (gz_t[None] - darr[:, 1, None, None]) ** 2
             nurse_grid = torch.exp(-d2_n / (3.2 ** 2)).sum(dim=0).clamp(0.0, 1.5)
 
-        # Beer-Lambert canopy PAR attenuation & precipitation-buffered root-zone water depletion!
-        # In arid climates (low precip_scale), roots fiercely deplete scarce soil water; in wet rainforests, rainfall continuously recharges soil moisture!
         recharge_damp = float(np.clip(0.85 / max(precip_scale ** 0.75, 0.22), 0.35, 1.35))
-        par_grid_t = (insol_t * torch.exp(-0.48 * lai_grid)).clamp(0.03, 1.0)
         moist_eff_t = (moist_base_t - uptake_grid * recharge_damp).clamp(0.01, 1.0)
+        # Mineral N balances weathering/litter base + decaying nurse-log release - living root uptake!
+        soil_n_t = (soil_n_base_t + 0.28 * nurse_grid - 0.35 * uptake_grid).clamp(0.08, 1.35)
 
     def _recruit_cohort(n_trials: int, use_parent_seeds: bool):
         par_np = par_grid_t.detach().cpu().numpy()
@@ -802,23 +807,22 @@ def simulate_biome_ecology(
         par_np = par_grid_t.detach().cpu().numpy()
         moist_np = moist_eff_t.detach().cpu().numpy()
 
-        # Grow each living tree under REAL taller-neighbor Beer-Lambert light shading + root-water availability + wind exposure!
+        # Grow each living tree using 3D Voxel Beer-Lambert irradiance, soil N, root water & wind!
+        irrad_np = irrad_3d_t.detach().cpu().numpy() if irrad_3d_t is not None else None
         for p in plants:
             if p[6] < 0.5:
                 continue
             sp_i = int(p[2])
             tr = canopy_pool[sp_i]
-            # Top-of-crown PAR: ONLY neighbors taller than `p` cast overhead shade on `p`!
-            shade_above = 0.0
-            for nb in plants:
-                if nb is p or nb[6] < 0.5 or nb[3] <= p[3] + 0.8:
-                    continue
-                d2 = (nb[0] - p[0]) ** 2 + (nb[1] - p[1]) ** 2
-                cr_n = canopy_pool[int(nb[2])].crown_r_ratio * nb[3] + 0.6
-                if d2 < (cr_n * 1.9) ** 2:
-                    shade_above += canopy_pool[int(nb[2])].lai_peak * 0.42 * math.exp(-d2 / max(cr_n * cr_n * 0.72, 0.5))
             ins_here = _samp(insolation, p[0], p[1])
-            par_crown = max(0.04, ins_here * math.exp(-0.52 * shade_above))
+            if irrad_np is not None:
+                ix_v = int(np.clip((p[0] + half) / L * (lx_v - 1), 0, lx_v - 1))
+                iz_v = int(np.clip((p[1] + half) / L * (lz_v - 1), 0, lz_v - 1))
+                iy_top = int(np.clip((p[3] * 0.92) / z_max_v * (ly_v - 1), 0, ly_v - 1))
+                iy_mid = int(np.clip((p[3] * 0.62) / z_max_v * (ly_v - 1), 0, ly_v - 1))
+                par_crown = max(0.04, ins_here * float(0.62 * irrad_np[iy_top, iz_v, ix_v] + 0.38 * irrad_np[iy_mid, iz_v, ix_v]))
+            else:
+                par_crown = ins_here
             moist_here = _samp(moist_np, p[0], p[1])
             gust_here = _samp(gust, p[0], p[1])
 
@@ -848,16 +852,14 @@ def simulate_biome_ecology(
         if yr % 8 == 0:
             _recruit_cohort(n_trials=max(36, spec.target_canopy_cap), use_parent_seeds=True)
 
-        # Terrain/wind-driven wildfire disturbance!
+        # Terrain/wind/fuel-driven Rothermel cellular wildfire propagation PDE!
         if spec.fire_year is not None and not fire_done and yr >= spec.fire_year:
             fire_done = True
-            # Surface wildfire burns dry upslope zones while damp riparian valleys resist ignition!
-            fire_map = np.clip((1.0 - moist_np * 1.65) * (0.55 + 0.45 * insolation), 0.0, 1.0)
-            # Localize burn corridor slightly downwind across one flank so landscape shows realistic fire-mosaic contrast!
-            ux_g = np.linspace(-1.0, 1.0, nx, dtype=np.float32)[None, :]
-            vz_g = np.linspace(-1.0, 1.0, ny, dtype=np.float32)[:, None]
-            mosaic = np.clip(0.55 + 0.55 * np.tanh((ux_g * 0.7 + vz_g * 0.5 + 0.15) * 2.2), 0.0, 1.0)
-            wildfire_scar = (fire_map * mosaic * (1.0 - water_mask)).astype(np.float32)
+            lai_cur = lai_grid.detach().cpu().numpy().astype(np.float32)
+            fuel_load = np.clip(0.32 + 0.55 * np.clip(lai_cur / 3.0, 0.0, 1.0) + 0.35 * np.clip(soil_depth / 1.2, 0.0, 1.0), 0.0, 1.2)
+            wildfire_scar = solve_rothermel_wildfire_gpu(
+                H, dx, moist_np, fuel_load, wind_x, wind_z, water_mask, soil_depth, steps=58, seed=seed,
+            )
             for p in plants:
                 if p[6] < 0.5:
                     continue
@@ -870,13 +872,15 @@ def simulate_biome_ecology(
                 if armor < 0.55 * fi and rng.random() < (0.80 - armor):
                     p[6] = 0.0; p[8] = 0.0; death_fire += 1
 
-    # Final competition field recomputation + PAR light-gap gradient for per-tree phototropic leaning!
+    # Final competition field recomputation + 3D voxel light-gap gradient + 3D Kirchhoff mycelium!
     _recompute_competition_fields()
     par_np = par_grid_t.detach().cpu().numpy().astype(np.float32)
     moist_eff_np = moist_eff_t.detach().cpu().numpy().astype(np.float32)
+    soil_n_np = soil_n_t.detach().cpu().numpy().astype(np.float32)
     lai_np = lai_grid.detach().cpu().numpy().astype(np.float32)
     nlog_np = nurse_grid.detach().cpu().numpy().astype(np.float32)
     dpar_dz, dpar_dx = np.gradient(par_np, dx, dx)
+    irrad_fin_np = irrad_3d_t.detach().cpu().numpy() if irrad_3d_t is not None else None
 
     # Assemble final biome-coupled Canopy `PlantIndividual` records (decomposed young dead saplings return to humus; mature dead trees stay as snags/nurse logs!)
     individuals: list[PlantIndividual] = []
@@ -891,9 +895,16 @@ def simulate_biome_ecology(
         yg = _samp(H, x, z)
         wx_loc = _samp(wind_x, x, z) * tr.wind_flex / 10.0
         wz_loc = _samp(wind_z, x, z) * tr.wind_flex / 10.0
-        # Phototropic gap vector points horizontally uphill along ∇PAR toward nearest sunlit canopy opening!
-        gx_l = float(np.clip(_samp(dpar_dx, x, z) * 4.5, -0.65, 0.65))
-        gz_l = float(np.clip(_samp(dpar_dz, x, z) * 4.5, -0.65, 0.65))
+        # 3D voxel phototropic gap vector pointing horizontally uphill along grad_xy(I_3D) toward sunlit canopy opening!
+        if irrad_fin_np is not None:
+            ix_v = int(np.clip((x + half) / L * (lx_v - 1), 1, lx_v - 2))
+            iz_v = int(np.clip((z + half) / L * (lz_v - 1), 1, lz_v - 2))
+            iy_m = int(np.clip((h_m * 0.62) / z_max_v * (ly_v - 1), 0, ly_v - 1))
+            gx_l = float(np.clip((irrad_fin_np[iy_m, iz_v, ix_v + 1] - irrad_fin_np[iy_m, iz_v, ix_v - 1]) * 3.8, -0.65, 0.65))
+            gz_l = float(np.clip((irrad_fin_np[iy_m, iz_v + 1, ix_v] - irrad_fin_np[iy_m, iz_v - 1, ix_v]) * 3.8, -0.65, 0.65))
+        else:
+            gx_l = float(np.clip(_samp(dpar_dx, x, z) * 4.5, -0.65, 0.65))
+            gz_l = float(np.clip(_samp(dpar_dz, x, z) * 4.5, -0.65, 0.65))
         individuals.append(PlantIndividual(
             species=tr.name, is_canopy=True, x=float(x), z=float(z), y_ground=yg,
             height_m=float(h_m), dbh_m=float(dbh_m), age_yr=float(age),
@@ -906,6 +917,13 @@ def simulate_biome_ecology(
             is_nurse_log=(nlog_f > 0.5),
             seed=int(sd_f),
         ))
+
+    # Solve 3D hydrotropic roots + Kirchhoff/Poiseuille adaptive Physarum mycelium network!
+    myc_out = generate_hydrotropic_roots_and_solve_mycelium(
+        individuals, H, moist_eff_np, soil_n_np, water_mask, L, seed=seed,
+    )
+    myc_ecto = myc_out["M_ecto_2d"]
+    myc_sapro = myc_out["M_sapro_2d"]
 
     # 4. Ecologically Coupled Understory Recruitment (strictly driven by final Beer-Lambert PAR, root-depleted moist_eff, water & nurse logs!)
     # Includes clonal rhizome patch propagation (65% of spawns bud organically near thriving neighbors -> real fern beds & wildflower carpets!)
@@ -930,7 +948,17 @@ def simulate_biome_ecology(
         wv = _samp(water_mask, x, z)
         nv = _samp(nlog_np, x, z)
 
-        fits = [(_niche_fitness(utr, pv, mv, sv, sl, wv, nv), ui) for ui, utr in enumerate(under_pool)]
+        fits = []
+        me_v = _samp(myc_ecto, x, z)
+        ms_v = _samp(myc_sapro, x, z)
+        for ui, utr in enumerate(under_pool):
+            fv = _niche_fitness(utr, pv, mv, sv, sl, wv, nv)
+            # Couple fungal fruiting strictly to solved 3D Kirchhoff mycelium maps!
+            if utr.name == "toadstool_mushrooms":
+                fv *= (0.15 + 1.85 * max(me_v, ms_v * 0.65))
+            elif utr.name == "shelf_fungi":
+                fv *= (0.08 + 2.1 * ms_v)
+            fits.append((fv, ui))
         tot_f = sum(f for f, _ in fits)
         if tot_f < 0.08:
             continue
@@ -989,4 +1017,6 @@ def simulate_biome_ecology(
         soil_moisture_base=soil_moisture_base, soil_moisture_eff=moist_eff_np,
         par_ground=par_np, canopy_lai=lai_np, snow_mask=snow_mask,
         wildfire_scar=wildfire_scar, individuals=individuals, metrics=metrics,
+        soil_N=soil_n_np, mycelium_ecto_2d=myc_ecto, mycelium_sapro_2d=myc_sapro,
+        mycelium_cords={k: myc_out[k] for k in ("cords_p0", "cords_p1", "cords_rad", "cords_flux_c", "cords_flux_np", "cords_guild")},
     )

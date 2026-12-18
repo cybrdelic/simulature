@@ -15,6 +15,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from simulature.ecology._biophysics import solve_3d_kirchhoff_mycelium_gpu
+
+SP_PINE, SP_CEDAR, SP_OAK, SP_ALDER = 0, 1, 2, 3
 SPECIES_NAMES = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder")
 
 
@@ -173,119 +176,93 @@ def solve_mycelium_network_3d(
     steps: int = 55,
     seed: int = 1891,
 ) -> dict[str, np.ndarray]:
-    """3D GPU Adaptive Physarum Mycelium Network linking ectomycorrhizal tree roots & saprotrophic deadwood hubs."""
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    """3D GPU Adaptive Kirchhoff/Poiseuille Mycelium Network (delegates to unified `_biophysics` solver)."""
+    rng = np.random.default_rng(seed)
     half = 0.5 * extent_m
-    gen = torch.Generator(device=device).manual_seed(seed)
-
-    # 3D voxel grid (Z_depth, Y, X): Z=0 is soil surface, Z=grid_z-1 is -2.0m subsoil
-    nutr_ecto = torch.zeros((grid_z, grid_xy, grid_xy), device=device, dtype=torch.float32)
-    nutr_sapro = torch.zeros((grid_z, grid_xy, grid_xy), device=device, dtype=torch.float32)
+    nodes_xyz: list[list[float]] = []
+    c_src: list[float] = []
+    np_src: list[float] = []
+    guild: list[int] = []
     mushroom_xyz: list[list[float]] = []
 
-    # Deposit root rhizosphere nutrient sources (living pines/oaks/cedars = ecto; dead nurse logs = sapro!)
     for i in range(len(tree_xy)):
-        gx = int(np.clip((tree_xy[i, 0] + half) / extent_m * (grid_xy - 1), 1, grid_xy - 2))
-        gy = int(np.clip((tree_xy[i, 1] + half) / extent_m * (grid_xy - 1), 1, grid_xy - 2))
+        tx, tz = float(tree_xy[i, 0]), float(tree_xy[i, 1])
         dbh = float(tree_dbh[i])
-        r_vox = max(2, int(round(dbh * 6.5)))
-        z_max = min(grid_z - 2, max(3, int(round(3 + dbh * 14))))
-        z0, z1 = 1, z_max
-        y0, y1 = max(0, gy - r_vox), min(grid_xy, gy + r_vox + 1)
-        x0, x1 = max(0, gx - r_vox), min(grid_xy, gx + r_vox + 1)
-        zz, yy, xx = torch.meshgrid(
-            torch.arange(z0, z1, device=device, dtype=torch.float32),
-            torch.arange(y0, y1, device=device, dtype=torch.float32) - gy,
-            torch.arange(x0, x1, device=device, dtype=torch.float32) - gx,
-            indexing="ij",
-        )
-        blob = torch.exp(-(xx * xx + yy * yy) / max(float(r_vox * r_vox) * 0.45, 1.0)) * torch.exp(-zz / max(float(z_max) * 0.55, 1.5))
         if bool(tree_alive[i]):
-            nutr_ecto[z0:z1, y0:y1, x0:x1] += blob * (0.6 + dbh * 1.8)
+            for ri in range(4):
+                az = ri * (0.5 * math.pi) + float(rng.uniform(-0.3, 0.3))
+                r_off = float(rng.uniform(0.6, 2.8)) + dbh * 1.6
+                nodes_xyz.append([
+                    float(np.clip(tx + math.cos(az) * r_off, -half * 0.94, half * 0.94)),
+                    -float(rng.uniform(0.18, 0.95)),
+                    float(np.clip(tz + math.sin(az) * r_off, -half * 0.94, half * 0.94)),
+                ])
+                sign_c = 1.0 if (i % 2 == 0) else -0.65
+                c_src.append(sign_c * (0.5 + dbh * 1.4))
+                np_src.append(-0.35 * (0.4 + dbh))
+                guild.append(0)
         else:
-            nutr_sapro[z0:z1, y0:y1, x0:x1] += blob * (0.9 + dbh * 2.2)
-            mushroom_xyz.append([float(tree_xy[i, 0]), 0.0, float(tree_xy[i, 1]), dbh])
+            mushroom_xyz.append([tx, 0.0, tz, dbh])
+            for k in range(3):
+                off = (k - 1) * 0.9
+                nodes_xyz.append([
+                    float(np.clip(tx + off, -half * 0.94, half * 0.94)),
+                    -float(rng.uniform(0.15, 0.65)),
+                    float(np.clip(tz + off * 0.4, -half * 0.94, half * 0.94)),
+                ])
+                c_src.append(0.0)
+                np_src.append(1.15 + dbh * 1.5)
+                guild.append(1)
 
-    # True multi-hub Kirchhoff/Poisson source-sink transport (Tero-Kobayashi Physarum Wood Wide Web!)
-    # Instead of radial blobs, alternating source/sink nutrient exchanges between neighboring trees drive
-    # real inter-tree current Q = -D * grad(P), reinforcing sharp branching root-to-root hyphal cords!
-    k3 = torch.ones((1, 1, 3, 3, 3), device=device, dtype=torch.float32) / 27.0
-    # Split living trees into 4 alternating exchange cohorts so current flows between every neighboring pair
-    live_idx = [i for i in range(len(tree_xy)) if bool(tree_alive[i])]
-    dead_idx = [i for i in range(len(tree_xy)) if not bool(tree_alive[i])]
+    for _ in range(180):
+        nodes_xyz.append([
+            float(rng.uniform(-half * 0.92, half * 0.92)),
+            -float(rng.uniform(0.14, 1.55)),
+            float(rng.uniform(-half * 0.92, half * 0.92)),
+        ])
+        c_src.append(-0.02)
+        np_src.append(0.12)
+        guild.append(2)
 
-    def _deposit_hubs(indices: list[int], sign_fn) -> torch.Tensor:
-        src = torch.zeros((grid_z, grid_xy, grid_xy), device=device, dtype=torch.float32)
-        for k_i, ti in enumerate(indices):
-            gx = int(np.clip((tree_xy[ti, 0] + half) / extent_m * (grid_xy - 1), 1, grid_xy - 2))
-            gy = int(np.clip((tree_xy[ti, 1] + half) / extent_m * (grid_xy - 1), 1, grid_xy - 2))
-            dbh = float(tree_dbh[ti])
-            r_v = max(2, int(round(2.5 + dbh * 4.0)))
-            z_m = min(grid_z - 2, max(3, int(round(3 + dbh * 10))))
-            y0, y1 = max(0, gy - r_v), min(grid_xy, gy + r_v + 1)
-            x0, x1 = max(0, gx - r_v), min(grid_xy, gx + r_v + 1)
-            zz, yy, xx = torch.meshgrid(
-                torch.arange(1, z_m, device=device, dtype=torch.float32),
-                torch.arange(y0, y1, device=device, dtype=torch.float32) - gy,
-                torch.arange(x0, x1, device=device, dtype=torch.float32) - gx,
-                indexing="ij",
-            )
-            blob = torch.exp(-(xx * xx + yy * yy) / max(float(r_v * r_v) * 0.45, 1.0)) * torch.exp(-zz / max(float(z_m) * 0.6, 1.5))
-            src[1:z_m, y0:y1, x0:x1] += sign_fn(k_i) * blob * (0.7 + dbh * 1.4)
-        return src
+    res = solve_3d_kirchhoff_mycelium_gpu(
+        np.asarray(nodes_xyz, dtype=np.float32),
+        np.asarray(c_src, dtype=np.float32),
+        np.asarray(np_src, dtype=np.float32),
+        np.asarray(guild, dtype=np.int32),
+        extent_m=extent_m,
+        grid_xz=grid_xy,
+        iters=max(24, int(steps)),
+        max_edge_m=max(10.0, extent_m * 0.24),
+        max_cords=1800,
+    )
 
-    # Pre-solve steady-state dipole potentials across 3 orthogonal hub partitions for isotropic web connectivity
-    ecto_pots: list[torch.Tensor] = []
-    for part in range(3):
-        s_f = _deposit_hubs(live_idx, lambda k, p=part: 1.0 if ((k + p) % 2 == 0) else -1.0)
-        pot = s_f.clone()
-        for _ in range(28):
-            pot = F.conv3d(F.pad(pot[None, None], (1, 1, 1, 1, 1, 1), mode="replicate"), k3)[0, 0] + 0.35 * s_f
-        ecto_pots.append(pot / pot.abs().max().clamp_min(1e-4))
-
-    # Saprotrophic transport connects dead nurse logs/snags to nearest living rhizosphere sinks
-    sap_s = _deposit_hubs(dead_idx, lambda _: 1.4) + _deposit_hubs(live_idx, lambda _: -0.45)
-    pot_s = sap_s.clone()
-    for _ in range(28):
-        pot_s = F.conv3d(F.pad(pot_s[None, None], (1, 1, 1, 1, 1, 1), mode="replicate"), k3)[0, 0] + 0.35 * sap_s
-    pot_s = pot_s / pot_s.abs().max().clamp_min(1e-4)
-
-    # Conductance tensor D evolves via dD/dt = |Q|^mu / (1 + |Q|^mu) - gamma * D -> sharp branching hyphal web!
-    # Seed spatially coherent soil porosity corridors so cords meander organically through root channels!
-    g_lo = F.interpolate(
-        torch.randn((1, 1, max(4, grid_z // 3), max(8, grid_xy // 6), max(8, grid_xy // 6)), generator=gen, device=device),
-        size=(grid_z, grid_xy, grid_xy), mode="trilinear", align_corners=False,
-    )[0, 0]
-    soil_por = torch.sigmoid(g_lo * 1.65)
-    D_e = (0.14 + 0.42 * soil_por + 0.25 * nutr_ecto / nutr_ecto.max().clamp_min(1e-4)).clamp(0.05, 1.0)
-    D_s = (0.12 + 0.38 * soil_por + 0.30 * nutr_sapro / nutr_sapro.max().clamp_min(1e-4)).clamp(0.05, 1.0)
-
-    def _step_physarum_multi(D: torch.Tensor, pots: list[torch.Tensor]) -> torch.Tensor:
-        for st in range(steps):
-            Pn = pots[st % len(pots)]
-            Pp = F.pad(Pn[None, None], (1, 1, 1, 1, 1, 1), mode="replicate")[0, 0]
-            gx = 0.5 * (Pp[1:-1, 1:-1, 2:] - Pp[1:-1, 1:-1, :-2])
-            gy = 0.5 * (Pp[1:-1, 2:, 1:-1] - Pp[1:-1, :-2, 1:-1])
-            gz = 0.5 * (Pp[2:, 1:-1, 1:-1] - Pp[:-2, 1:-1, 1:-1])
-            # Flux Q = D * |grad(P)| modulated by soil pore paths -> anastomosing filament network!
-            q_mag = D * torch.sqrt(gx * gx + gy * gy + gz * gz + 1e-8) * (7.5 + 14.0 * soil_por)
-            reinforce = (q_mag.pow(1.65)) / (1.0 + q_mag.pow(1.65))
-            D = (D + 0.20 * (reinforce - 0.46 * D)).clamp(0.0, 2.5)
-            D = 0.92 * D + 0.08 * F.conv3d(F.pad(D[None, None], (1, 1, 1, 1, 1, 1), mode="replicate"), k3)[0, 0]
-        # Sharpen filament ridge contrast against pruned background soil
-        D_lo = torch.quantile(D.reshape(-1), 0.35)
-        D_hi = torch.quantile(D.reshape(-1), 0.992).clamp_min(D_lo + 1e-4)
-        return ((D - D_lo) / (D_hi - D_lo)).clamp(0.0, 1.0)
-
-    ecto_3d = _step_physarum_multi(D_e, ecto_pots)
-    sapro_3d = _step_physarum_multi(D_s, [pot_s])
+    # Rasterize solved 3D Kirchhoff cords into voxel grids for backward-compatible 3D visualization & tests
+    ecto_3d = np.zeros((grid_z, grid_xy, grid_xy), dtype=np.float32)
+    sapro_3d = np.zeros((grid_z, grid_xy, grid_xy), dtype=np.float32)
+    p0s, p1s, gs = res["cords_p0"], res["cords_p1"], res["cords_guild"]
+    flux_tot = res["cords_flux_c"] + res["cords_flux_np"]
+    f_max = max(float(flux_tot.max()) if len(flux_tot) else 1.0, 1e-5)
+    for k in range(len(p0s)):
+        a, b = p0s[k], p1s[k]
+        val = float(0.35 + 0.65 * (flux_tot[k] / f_max))
+        tgt = sapro_3d if int(gs[k]) == 1 else ecto_3d
+        for si in range(9):
+            t = si / 8.0
+            pt = a * (1.0 - t) + b * t
+            ix = int(np.clip((pt[0] + half) / extent_m * (grid_xy - 1), 0, grid_xy - 1))
+            iz = int(np.clip((pt[2] + half) / extent_m * (grid_xy - 1), 0, grid_xy - 1))
+            iy = int(np.clip((-pt[1]) / 2.0 * (grid_z - 1), 0, grid_z - 1))
+            tgt[iy, iz, ix] = max(tgt[iy, iz, ix], val)
 
     return {
-        "ecto_density_3d": ecto_3d.detach().cpu().numpy().astype(np.float32),
-        "sapro_density_3d": sapro_3d.detach().cpu().numpy().astype(np.float32),
-        "ecto_topdown": ecto_3d.max(dim=0).values.detach().cpu().numpy().astype(np.float32),
-        "sapro_topdown": sapro_3d.max(dim=0).values.detach().cpu().numpy().astype(np.float32),
+        "ecto_density_3d": ecto_3d,
+        "sapro_density_3d": sapro_3d,
+        "ecto_topdown": ecto_3d.max(axis=0).astype(np.float32),
+        "sapro_topdown": sapro_3d.max(axis=0).astype(np.float32),
         "mushroom_sites": np.asarray(mushroom_xyz, dtype=np.float32).reshape(-1, 4),
+        "cords_p0": p0s,
+        "cords_p1": p1s,
+        "cords_guild": gs,
     }
 
 

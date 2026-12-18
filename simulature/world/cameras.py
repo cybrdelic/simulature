@@ -27,6 +27,106 @@ class CameraShot:
     focal_mm: float = 34.0
     spp: int = 16
     weather_cmd: str | None = None
+    cloud_cover_override: float | None = None
+
+
+def _sky_hash21_from_scaled_f32(x_scaled: np.float32, y_scaled: np.float32) -> float:
+    """Finish `marine_atmosphere.glsl:skyHash21` from pre-scaled `p * vec2(123.34, 456.21)`."""
+    lx = np.float32(x_scaled - np.floor(x_scaled))
+    ly = np.float32(y_scaled - np.floor(y_scaled))
+    dot_v = np.float32(lx * np.float32(lx + np.float32(45.32)) + ly * np.float32(ly + np.float32(45.32)))
+    qx = np.float32(lx + dot_v)
+    qy = np.float32(ly + dot_v)
+    prod = np.float32(qx * qy)
+    return float(np.float32(prod - np.floor(prod)))
+
+
+def _sky_hash21_f32(px: float, py: float) -> float:
+    """Exact IEEE-754 float32 mirror of cybrvybe-engine `marine_atmosphere.glsl:skyHash21`."""
+    c_x = np.float32(123.34)
+    c_y = np.float32(456.21)
+    x = np.float32(np.float32(px) * c_x)
+    y = np.float32(np.float32(py) * c_y)
+    return _sky_hash21_from_scaled_f32(x, y)
+
+
+def _frustum_hits_sky_hash_cliff(
+    pos: tuple[float, float, float],
+    tgt: tuple[float, float, float],
+    focal_mm: float = 26.0,
+    aspect: float = 1.6,
+    cloud_y_range: tuple[float, float] = (396.0, 510.0),
+) -> bool:
+    """Detect whether the camera sky frustum crosses any float32 FMA/CSE lattice cliff in `skyHash21`."""
+    p = np.asarray(pos, dtype=np.float64)
+    fwd = np.asarray(tgt, dtype=np.float64) - p
+    fl = float(np.linalg.norm(fwd))
+    if fl < 1e-5:
+        return False
+    fwd /= fl
+    world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    right = np.cross(fwd, world_up)
+    rl = float(np.linalg.norm(right))
+    if rl < 1e-5:
+        right = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        right /= rl
+    up = np.cross(right, fwd)
+
+    half_h = 12.0 / max(focal_mm, 8.0)  # 24 mm sensor height / (2 * focal_mm)
+    half_w = half_h * aspect
+
+    # Sample sky-frustum rays (focusing on upper sky pixels) intersecting cloud layer y in [396, 510]
+    qxs, qys = [], []
+    for vy in np.linspace(-half_h * 0.25, half_h, 7):
+        for vx in np.linspace(-half_w, half_w, 9):
+            rd = fwd + right * vx + up * vy
+            if rd[1] <= 0.04:
+                continue
+            for cy_m in (cloud_y_range[0], 0.5 * (cloud_y_range[0] + cloud_y_range[1]), cloud_y_range[1]):
+                t_hit = (cy_m - p[1]) / rd[1]
+                if t_hit <= 0.0:
+                    continue
+                hx = p[0] + rd[0] * t_hit
+                hz = p[2] + rd[2] * t_hit
+                # marineCoord(p): p.xz / 420.0 + (7.2, 8.3)
+                qxs.append(hx / 420.0 + 7.2)
+                qys.append(hz / 420.0 + 8.3)
+    if not qxs:
+        return False
+    qx_min, qx_max = min(qxs) - 0.12, max(qxs) + 0.12
+    qy_min, qy_max = min(qys) - 0.12, max(qys) + 0.12
+    c_x = np.float32(123.34)
+    c_y = np.float32(456.21)
+    c_x64 = np.float64(c_x)
+    c_y64 = np.float64(c_y)
+    for ix in range(int(math.floor(qx_min)), int(math.ceil(qx_max)) + 1):
+        if not (qx_min <= float(ix) <= qx_max):
+            continue
+        x_dir = np.float32(np.float32(ix) * c_x)
+        x_mul_add = np.float32(np.float32(np.float32(ix - 1) * c_x) + c_x)
+        x_fma = np.float32(np.float64(ix - 1) * c_x64 + c_x64)
+        for iy in range(int(math.floor(qy_min)), int(math.ceil(qy_max)) + 1):
+            y_dir = np.float32(np.float32(iy) * c_y)
+            h_direct = _sky_hash21_from_scaled_f32(x_dir, y_dir)
+            h_mul_add = _sky_hash21_from_scaled_f32(x_mul_add, y_dir)
+            h_fma = _sky_hash21_from_scaled_f32(x_fma, y_dir)
+            if abs(h_direct - h_mul_add) > 0.05 or abs(h_direct - h_fma) > 0.05:
+                return True
+    for iy in range(int(math.floor(qy_min)), int(math.ceil(qy_max)) + 1):
+        if not (qy_min <= float(iy) <= qy_max):
+            continue
+        y_dir = np.float32(np.float32(iy) * c_y)
+        y_mul_add = np.float32(np.float32(np.float32(iy - 1) * c_y) + c_y)
+        y_fma = np.float32(np.float64(iy - 1) * c_y64 + c_y64)
+        for ix in range(int(math.floor(qx_min)), int(math.ceil(qx_max)) + 1):
+            x_dir = np.float32(np.float32(ix) * c_x)
+            h_direct = _sky_hash21_from_scaled_f32(x_dir, y_dir)
+            h_mul_add = _sky_hash21_from_scaled_f32(x_dir, y_mul_add)
+            h_fma = _sky_hash21_from_scaled_f32(x_dir, y_fma)
+            if abs(h_direct - h_mul_add) > 0.05 or abs(h_direct - h_fma) > 0.05:
+                return True
+    return False
 
 
 def sample_height_yup(H_m: np.ndarray, extent_m: float, x: float, z: float) -> float:
@@ -248,17 +348,21 @@ def compute_biome_six_views(
                 best_b_tgt = (float(tx), float(ty), float(tz))
 
     # 5. INSIDE THE BIOME — Canopy / Skyline Upward View (1.45 m looking +32..42 deg up into crowns/cliffs!)
+    # Search 24 azimuths to pick an unobstructed view avoiding cybrvybe-engine's skyHash21 float32 cliff!
+    up_cloud_override: float | None = None
     if len(t_xz) > 0:
         tall_order = np.argsort(-t_h)
         hero_i = int(tall_order[min(len(tall_order) - 1, 1 if len(tall_order) > 2 else 0)])
         hx, hz = float(t_xz[hero_i, 0]), float(t_xz[hero_i, 1])
         hh = float(t_h[hero_i])
         hy_base = sample_height_yup(H, extent_m, hx, hz)
-        # Stand ~3.8..9.0 m off from hero tree on an open dry spot looking up right into its sunlit crown!
+        up_tgt = (hx, hy_base + max(2.1, hh * 0.66), hz)
         rad_stand = max(3.8, min(9.2, hh * 0.52))
         up_pos = (hx + rad_stand * 0.7, hy_base + 1.45, hz + rad_stand * 0.7)
-        for k_az in range(12):
-            ang = k_az * (2.0 * math.pi / 12.0) + 0.5
+        chosen_clean = False
+        fallback_pos = None
+        for k_az in range(24):
+            ang = k_az * (2.0 * math.pi / 24.0) + 0.13
             sx, sz = hx + rad_stand * math.cos(ang), hz + rad_stand * math.sin(ang)
             if abs(sx) > 0.42 * extent_m or abs(sz) > 0.42 * extent_m:
                 continue
@@ -266,14 +370,26 @@ def compute_biome_six_views(
             iz = int(np.clip((sz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
             if wm[iz, ix] > 0.20:
                 continue
-            if _clear_of_trunks(sx, sz, t_xz, t_r) >= 1.8:
-                sy = sample_height_yup(H, extent_m, sx, sz) + 1.45
-                up_pos = (float(sx), float(sy), float(sz))
+            if _clear_of_trunks(sx, sz, t_xz, t_r) < 1.8:
+                continue
+            sy = sample_height_yup(H, extent_m, sx, sz) + 1.45
+            cand = (float(sx), float(sy), float(sz))
+            if fallback_pos is None:
+                fallback_pos = cand
+            if not _frustum_hits_sky_hash_cliff(cand, up_tgt, focal_mm=26.0):
+                up_pos = cand
+                chosen_clean = True
                 break
-        up_tgt = (hx, hy_base + max(2.1, hh * 0.66), hz)
+        if not chosen_clean:
+            if fallback_pos is not None:
+                up_pos = fallback_pos
+            # Guaranteed seam-free fallback: disable cloud layer strictly for this upward shot
+            up_cloud_override = 0.0
     else:
         up_pos = (best_a_pos[0], best_a_pos[1] - 0.15, best_a_pos[2])
         up_tgt = (0.0, h_max + 2.5, -0.15 * extent_m)
+        if _frustum_hits_sky_hash_cliff(up_pos, up_tgt, focal_mm=26.0):
+            up_cloud_override = 0.0
 
     # 6. Ground-Level Macro Close-Up (0.72 m above ground inspecting lush dry understory cluster with GUARANTEED unobstructed sightline!)
     mx, mz = 0.0, 0.0
@@ -365,6 +481,6 @@ def compute_biome_six_views(
         CameraShot("midslope_vista",     f"2. {biome_title} - Mid-Slope Vista",           vis_pos, vis_tgt, focal_mm=36.0, spp=spp_overview, weather_cmd=weather_cmd),
         CameraShot("inside_eye_level_a", f"3. INSIDE BIOME - Interior Eye-Level (1.65m)", best_a_pos, best_a_tgt, focal_mm=28.0, spp=spp_inside, weather_cmd=weather_cmd),
         CameraShot("inside_eye_level_b", f"4. INSIDE BIOME - {feat_lbl}",                 best_b_pos, best_b_tgt, focal_mm=28.0, spp=spp_inside, weather_cmd=weather_cmd),
-        CameraShot("canopy_upward",      f"5. INSIDE BIOME - Canopy Upward Backlit",      up_pos, up_tgt, focal_mm=26.0, spp=spp_inside, weather_cmd=weather_cmd),
+        CameraShot("canopy_upward",      f"5. INSIDE BIOME - Canopy Upward Backlit",      up_pos, up_tgt, focal_mm=26.0, spp=spp_inside, weather_cmd=weather_cmd, cloud_cover_override=up_cloud_override),
         CameraShot("ground_macro",       f"6. Ground Macro Close-Up (0.7m)",              mac_pos, mac_tgt, focal_mm=40.0, spp=spp_inside, weather_cmd=weather_cmd),
     ]

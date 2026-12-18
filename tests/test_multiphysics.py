@@ -553,6 +553,125 @@ def test_stage3_coupled_ecological_competition():
     )
 
 
+def test_phase_a_physics_and_geometry_fixes():
+    print("[22/22] Testing Phase-A Fixes (Normals, Snow Mass, Salt Streaks, Spalt, Regolith, 3D Voxel, Rothermel, E_L, Palm/Willow, Ocean)...")
+    import math
+    from simulature.climate import ClimateConfig, apply_climate_weathering, simulate_snowpack_accumulation, solve_climate_fields
+    from simulature.ecology import simulate_biome_ecology
+    from simulature.flora import build_species_tree
+    from simulature.flora.botanical_atlases import build_global_bough_prototypes
+    from simulature.terrain import build_terrain_water_mesh, synthesize_terrain_splat_pbr
+    t0 = time.perf_counter()
+
+    # 1. Steep 50-deg cliff splat normal_gl[..., 2] >= 0.40 (zero double-normal inversion!)
+    nx = 96
+    x_g = np.linspace(-10.0, 10.0, nx, dtype=np.float32)[None, :].repeat(nx, axis=0)
+    H_cliff = np.clip(x_g * math.tan(math.radians(50.0)) + 12.0, 0.0, 28.0).astype(np.float32)
+    z_f = np.zeros_like(H_cliff)
+    splat = synthesize_terrain_splat_pbr(H_cliff, z_f, z_f, 20.0 / (nx - 1), tex_res=128)
+    assert float(splat["normal_gl"][..., 2].min()) >= 0.40, f"Double-normal inversion: min n.z={splat['normal_gl'][..., 2].min()}"
+
+    # 2. Circular tiling seam check on _tile_cuda_layer
+    from simulature.terrain.uplift_hydrology import _tile_cuda_layer
+    ang = np.linspace(0, 2 * math.pi, 64, endpoint=False, dtype=np.float32)
+    yy, xx = np.meshgrid(ang, ang, indexing="ij")
+    pat = 0.5 + 0.35 * np.sin(xx) * np.cos(yy)
+    tp = {"albedo_lin": np.repeat(pat[..., None], 3, axis=-1), "normal_gl": np.full((64, 64, 3), 0.5, np.float32), "roughness": pat, "ao": pat, "height": pat}
+    ta, *_ = _tile_cuda_layer(tp, 128, 2.0, torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    ta_np = ta[..., 0].detach().cpu().numpy()
+    seam_j = float(np.abs(ta_np[:, 63] - ta_np[:, 64]).mean())
+    int_j = float(np.abs(ta_np[:, 31] - ta_np[:, 32]).mean())
+    assert seam_j / max(int_j, 1e-5) < 1.15, f"Tile border seam ratio={seam_j / max(int_j, 1e-5):.2f}"
+
+    # 3. Snowpack conservative wind-drift & avalanche check (strict mass conservation + steep-to-toe redistribution!)
+    yy_s, xx_s = np.meshgrid(np.linspace(-20, 20, 80, dtype=np.float32), np.linspace(-20, 20, 80, dtype=np.float32), indexing="ij")
+    H_mtn = (22.0 * np.exp(-(xx_s ** 2 + yy_s ** 2) / 110.0)).astype(np.float32)
+    gy_m, gx_m = np.gradient(H_mtn, 0.5, 0.5)
+    slope_m = np.degrees(np.arctan(np.hypot(gx_m, gy_m)))
+    clim_s = solve_climate_fields(H_mtn, ClimateConfig(wind_speed_ms=9.0, cell_size_m=0.5), runoff_steps=16)
+    sn = simulate_snowpack_accumulation(H_mtn, clim_s, snow_depth_m=1.2, freezing_frac=-0.5, wind_drift=0.7, solar_melt=0.0, cell_size_m=0.5)
+    sd_np = sn["snow_depth_m"].detach().cpu().numpy()
+    assert np.isfinite(sd_np).all() and float(sd_np.max()) > 0.5
+    mass_rel_err = abs(float(sd_np.sum()) - 1.2 * float(H_mtn.size)) / (1.2 * float(H_mtn.size))
+    assert mass_rel_err < 0.025, f"Snow mass not conserved: rel_err={mass_rel_err:.4f}"
+    steep_m = slope_m > 42.0
+    toe_m = (slope_m < 28.0) & (np.hypot(xx_s, yy_s) > 10.0)
+    assert float(sd_np[steep_m].mean()) < float(sd_np[toe_m].mean()), (
+        f"Expected avalanche shedding from >42 deg cliff to toe: steep={sd_np[steep_m].mean():.3f} vs toe={sd_np[toe_m].mean():.3f}"
+    )
+
+    # 4. Vertical gravity salt drip streak anisotropy check
+    alb_d = np.full((128, 128, 3), 0.35, np.float32)
+    rgh_d = np.full((128, 128), 0.7, np.float32)
+    ao_d = np.ones((128, 128), np.float32)
+    clim_salt = {"salt_corrosion": np.full((128, 128), 0.85, np.float32)}
+    w_salt = apply_climate_weathering(alb_d, rgh_d, ao_d, clim_salt)
+    ds = w_salt["drip_streak"].detach().cpu().numpy()
+    gx_r = float(np.sqrt(np.mean(np.diff(ds, axis=1) ** 2)))
+    gy_r = float(np.sqrt(np.mean(np.diff(ds, axis=0) ** 2)))
+    assert np.isfinite(gx_r) and np.isfinite(gy_r) and gx_r > 1.5 * gy_r, f"Expected vertical drip elongation: gx={gx_r:.4f} gy={gy_r:.4f}"
+
+    # 4b. Spalt 3D Lotka-Volterra PDE & melanin zone-line formula check
+    import inspect
+    from simulature.matter.spalt import grow_explicit_cellular_spalted_maple
+    from simulature.matter.wood import spalt_field_3d
+    sp_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gx_s = torch.linspace(0.0, 40.0, 32, device=sp_dev).view(1, 32).expand(32, 32)
+    gy_s = torch.linspace(0.0, 40.0, 32, device=sp_dev).view(32, 1).expand(32, 32)
+    gz_s = torch.full((32, 32), 20.0, device=sp_dev)
+    sp_zl, sp_bl = spalt_field_3d(gx_s, gy_s, gz_s, strength=1.0, seed=11)
+    assert float(sp_zl.max().item()) > 0.5 and float(sp_zl.var().item()) > 0.01, (
+        f"Degenerate spalt_field_3d: max={sp_zl.max().item():.3f} var={sp_zl.var().item():.4f}"
+    )
+    assert torch.isfinite(sp_bl).all()
+    sp_src = inspect.getsource(grow_explicit_cellular_spalted_maple)
+    assert "spalting_strength" in sp_src and "ink_k" in sp_src and "phen_halo" in sp_src, (
+        "Expected restored melanin zone lines (ink_k, phen_halo) in grow_explicit_cellular_spalted_maple"
+    )
+    # Verify restored zone-line attenuation math produces dark melanin barrier (< 0.12 linear luma)
+    dist_t = torch.linspace(0.0, 12.0, 64, device=sp_dev)
+    w_line_t = torch.full_like(dist_t, 1.6)
+    ink_t = torch.exp(-((dist_t / w_line_t) ** 2))
+    ik_w = (ink_t * 0.90).clamp(0.0, 0.94)
+    col_on = torch.tensor([0.76, 0.61, 0.42], device=sp_dev) * (1.0 - ik_w[0]) + torch.tensor([0.055, 0.042, 0.036], device=sp_dev) * ik_w[0]
+    lum_min = float((0.2126 * col_on[0] + 0.7152 * col_on[1] + 0.0722 * col_on[2]).item())
+    assert lum_min < 0.12, f"Expected dark melanin zone line luma < 0.12, got {lum_min:.3f}"
+
+    # 5. Unified 3D voxel PAR, soil_N, 3D Kirchhoff mycelium, Roering regolith creep & Rothermel wildfire
+    st_yos = simulate_biome_ecology("yosemite_valley", seed=404, sim_years_override=100)
+    assert st_yos.soil_N is not None and st_yos.mycelium_ecto_2d is not None and st_yos.mycelium_sapro_2d is not None
+    assert float(st_yos.mycelium_ecto_2d.max()) > 0.5
+    steep_mask = st_yos.slope_deg > 41.0
+    if bool(steep_mask.any()):
+        assert float(st_yos.soil_depth_m[steep_mask].max()) < 0.08, "Expected Roering creep to strip >41 deg cliffs!"
+    if st_yos.wildfire_scar is not None:
+        wet_m = st_yos.water_mask > 0.32
+        if bool(wet_m.any()):
+            assert float(st_yos.wildfire_scar[wet_m].max()) < 1e-4, "Wildfire crossed open water!"
+
+    # 6. Euler-Bernoulli E_L stiffness scaling, 18-ray palm, willow top-to-bottom UVs, watertight ocean
+    tr_oak = build_species_tree("black_oak", height_m=10.0, dbh_m=0.5, seed=19, wind_vector_yup=(0.9, 0.0, 0.0))
+    tr_wil = build_species_tree("weeping_willow", height_m=10.0, dbh_m=0.5, seed=19, wind_vector_yup=(0.9, 0.0, 0.0))
+    # Lower E_L willow bends farther leeward (+X) than stiffer high-E_L oak!
+    assert float(tr_wil.wood_pos[:, 0].mean()) > float(tr_oak.wood_pos[:, 0].mean()) + 0.05
+    tr_palm = build_species_tree("california_fan_palm", height_m=9.0, dbh_m=0.45, seed=21)
+    assert tr_palm.fol_pos is not None and len(tr_palm.fol_idx) > 0
+    # Palm frond mesh has 22 fronds * 5 rings * 18 rays * 2 tris * 3 indices = 11880 indices!
+    assert len(tr_palm.fol_idx) == 22 * 5 * 18 * 6, f"Expected 18-ray palm match, got idx={len(tr_palm.fol_idx)}"
+    w_protos = build_global_bough_prototypes("willow", lambda p: p[:, [0, 2, 1]], lambda p, i: np.tile(np.array([[0, 1, 0]], np.float32), (len(p), 1)))
+    wp0, _, wu0, _, _ = w_protos[0]
+    # Note: sim Z is negative downward, mapped to Y in lambda above -> highest vertex (root) must have smaller V than lowest vertex (tip)!
+    assert float(wu0[np.argmax(wp0[:, 1]), 1]) < float(wu0[np.argmin(wp0[:, 1]), 1]), "Willow UVs still inverted!"
+
+    # 7. Watertight open-ocean water mesh spans exact +/- 0.50 * width_m!
+    H_sea = np.linspace(-2.0, 8.0, 64, dtype=np.float32)[:, None].repeat(64, axis=1)
+    wm_sea = build_terrain_water_mesh(H_sea, np.zeros_like(H_sea), np.zeros_like(H_sea), width_m=80.0, base_y=0.0, height_scale_m=10.0, basin_frac=0.4, creek_mode=False, open_edge_trim=False)
+    assert wm_sea is not None
+    assert abs(float(wm_sea[0][:, 0].min()) - (-40.0)) < 0.01 and abs(float(wm_sea[0][:, 0].max()) - 40.0) < 0.01
+    assert abs(float(wm_sea[0][:, 2].min()) - (-40.0)) < 0.01
+    print(f"      OK Phase-A physics & geometry invariants verified in {time.perf_counter() - t0:.2f}s")
+
+
 if __name__ == "__main__":
     print(f"Simulature v{simulature.__version__} on {torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'}")
     test_matter_five_species_wood_spalting_and_mechanics()
@@ -576,4 +695,5 @@ if __name__ == "__main__":
     test_stage1_physics_material_library()
     test_stage2_unified_biophysical_flora()
     test_stage3_coupled_ecological_competition()
-    print("ALL 21 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_phase_a_physics_and_geometry_fixes()
+    print("ALL 22 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

@@ -97,7 +97,7 @@ def gen_weathered_brick(out_dir: Path, res: int = 1024, seed: int = 1201):
     b_rgb = torch.lerp(b_rgb, torch.tensor([0.74, 0.72, 0.66], device=DEVICE) ** 2.2, effl[..., None])
 
     c_mortar = torch.tensor([0.48, 0.45, 0.39], device=DEVICE) ** 2.2 * (0.85 + 0.30 * clay_grit.clamp(-0.6, 0.8)[..., None])
-    albedo = torch.lerp(c_mortar, b_rgb, brick_m[..., None]) * (0.45 + 0.55 * ao[..., None])
+    albedo = torch.lerp(c_mortar, b_rgb, brick_m[..., None]).clamp(0.04, 1.0)
     rough = torch.lerp(torch.full_like(mortar, 0.94), (0.82 - 0.08 * bk + 0.08 * clay_grit + 0.10 * effl), brick_m).clamp(0.62, 0.97)
     _save_triplet(out_dir, "weathered_brick_2k", albedo.clamp(0.0, 1.0), normal, ao, rough, torch.zeros_like(rough))
     print(f"  weathered_brick_2k    {time.perf_counter()-t0:.2f}s (kiln-fired running bond + mortar + spalling + efflorescence)")
@@ -147,7 +147,7 @@ def gen_terracotta_tiles(out_dir: Path, res: int = 1024, seed: int = 1202):
     lichen_gold = _smoothstep(1.15, 1.95, _multiscale(res, [(34, 34, 0.55), (96, 96, 0.45)], gen)) * barrel * 0.65
     alb = torch.lerp(alb, torch.tensor([0.16, 0.24, 0.075], device=DEVICE) ** 2.2, (moss_trough * 0.78)[..., None])
     alb = torch.lerp(alb, torch.tensor([0.68, 0.58, 0.24], device=DEVICE) ** 2.2, (lichen_gold * 0.55)[..., None])
-    albedo = (alb * (1.0 + 0.10 * clay_mic[..., None]).clamp(0.7, 1.3) * (0.44 + 0.56 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = (alb * (1.0 + 0.10 * clay_mic[..., None]).clamp(0.7, 1.3)).clamp(0.04, 1.0)
     rough = (0.70 - 0.16 * barrel + 0.22 * moss_trough + 0.08 * lichen_gold + 0.06 * clay_mic).clamp(0.42, 0.96)
     _save_triplet(out_dir, "terracotta_tiles_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  terracotta_tiles_2k   {time.perf_counter()-t0:.2f}s (Spanish barrel geometry + weathered clay slip + trough moss)")
@@ -214,7 +214,7 @@ def gen_peeling_painted_wood(out_dir: Path, res: int = 1024, seed: int = 1203):
 
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.20, hbao_strength=1.32, max_radius_mm=22.0)
     ao = (ao * (1.0 - 0.62 * lap_drop) * (1.0 - 0.45 * butt_gap)).clamp(0.08, 1.0)
-    albedo = (albedo * (0.46 + 0.54 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = albedo.clamp(0.04, 1.0)
     rough = torch.lerp(topcoat_rgh, torch.full_like(peeled, 0.88), peeled * 0.85).clamp(0.28, 0.96)
     _save_triplet(out_dir, "peeling_painted_wood_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  peeling_painted_wood  {time.perf_counter()-t0:.2f}s (clapboard planks + sharp curled peeling paint + primer)")
@@ -264,7 +264,7 @@ def gen_copper_verdigris(out_dir: Path, res: int = 1024, seed: int = 1204):
     verd_col = torch.lerp(c_verd_dk, c_verd_lt, _smoothstep(-0.9, 1.1, patina_micro + 0.6 * runoff)[..., None])
     alb = torch.lerp(c_cuprite.view(1, 1, 3), c_copper.view(1, 1, 3) * (0.94 + 0.12 * brush[..., None]), bare_cu[..., None])
     alb = torch.lerp(alb, verd_col, verdigris[..., None])
-    albedo = (alb * (0.58 + 0.42 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = alb.clamp(0.04, 1.0)
 
     metallic = (0.96 * bare_cu + 0.32 * cuprite * (1.0 - verdigris)).clamp(0.0, 0.97)
     rough = (0.20 * bare_cu + 0.52 * cuprite + 0.88 * verdigris + 0.03 * patina_micro).clamp(0.14, 0.95)
@@ -311,7 +311,7 @@ def gen_galvanized_steel(out_dir: Path, res: int = 1024, seed: int = 1205):
     c_zn_lt = torch.tensor([0.84, 0.86, 0.89], device=DEVICE) ** 2.2
     c_wrust = torch.tensor([0.78, 0.79, 0.77], device=DEVICE) ** 2.2
     zn_col = torch.lerp(c_zn_dk, c_zn_lt, (0.68 * sp_tone + 0.20 * sp_ori + 0.12 * dendrite).clamp(0, 1)[..., None])
-    albedo = torch.lerp(zn_col, c_wrust, (white_rust * 0.65)[..., None]) * (0.86 + 0.14 * ao[..., None])
+    albedo = torch.lerp(zn_col, c_wrust, (white_rust * 0.65)[..., None]).clamp(0.04, 1.0)
 
     metallic = (0.96 - 0.68 * white_rust).clamp(0.20, 0.97)
     rough = (0.12 + 0.34 * (1.0 - sp_tone) + 0.08 * dendrite + 0.58 * white_rust + 0.02 * micro).clamp(0.11, 0.90)
@@ -357,7 +357,7 @@ def gen_woven_canvas(out_dir: Path, res: int = 1024, seed: int = 1206):
     c_weft = torch.tensor([0.41, 0.37, 0.29], device=DEVICE) ** 2.2
     alb = torch.where(is_warp[..., None], c_warp, c_weft)
     alb = alb * (0.90 + 0.18 * _smoothstep(-1.2, 1.2, fold)[..., None] + 0.08 * fuzz[..., None]).clamp(0.7, 1.28)
-    albedo = (alb * (0.48 + 0.52 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = alb.clamp(0.04, 1.0)
     rough = (0.92 - 0.06 * yarn_h + 0.05 * fuzz).clamp(0.78, 0.98)
     _save_triplet(out_dir, "woven_canvas_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  woven_canvas_2k       {time.perf_counter()-t0:.2f}s (interwoven warp/weft twisted yarns + fold wear)")

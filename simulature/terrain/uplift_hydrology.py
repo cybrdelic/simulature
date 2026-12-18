@@ -605,7 +605,7 @@ def _tile_cuda_layer(
     device,
     warp_xy: tuple | None = None,
 ) -> tuple:
-    """Toroidally tile a loaded CUDA material pack onto `(tex_res, tex_res)` with optional organic warp breakup."""
+    """Toroidally tile a loaded CUDA material pack onto `(tex_res, tex_res)` in ONE batched grid_sample call."""
     import torch
     import torch.nn.functional as F
 
@@ -614,24 +614,35 @@ def _tile_cuda_layer(
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
     u = (gx * tile_rep + (warp_xy[0] if warp_xy is not None else 0.0)).remainder(1.0)
     v = (gy * tile_rep + (warp_xy[1] if warp_xy is not None else 0.0)).remainder(1.0)
-    grid = torch.stack([u * 2.0 - 1.0, v * 2.0 - 1.0], dim=-1)[None]
+    del gy, gx, ys, xs
 
-    def _samp(arr: np.ndarray, is_rgb: bool) -> torch.Tensor:
-        t = torch.as_tensor(np.ascontiguousarray(arr, dtype=np.float32), device=device)
-        if is_rgb:
-            t4 = t.permute(2, 0, 1)[None]
-            out = F.grid_sample(t4, grid, mode="bilinear", padding_mode="border", align_corners=False)[0].permute(1, 2, 0)
-        else:
-            t4 = t[None, None]
-            out = F.grid_sample(t4, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, 0]
-        return out
+    alb_t = torch.as_tensor(np.ascontiguousarray(tile_pack["albedo_lin"], dtype=np.float32), device=device).permute(2, 0, 1)
+    nrm_t = torch.as_tensor(np.ascontiguousarray(tile_pack["normal_gl"], dtype=np.float32), device=device).permute(2, 0, 1)
+    rgh_t = torch.as_tensor(np.ascontiguousarray(tile_pack["roughness"], dtype=np.float32), device=device)[None]
+    ao_t = torch.as_tensor(np.ascontiguousarray(tile_pack["ao"], dtype=np.float32), device=device)[None]
+    h_t = torch.as_tensor(np.ascontiguousarray(tile_pack["height"], dtype=np.float32), device=device)[None]
+    th, tw = alb_t.shape[1], alb_t.shape[2]
+    t9 = torch.cat([alb_t, nrm_t, rgh_t, ao_t, h_t], dim=0)[None]
+    del alb_t, nrm_t, rgh_t, ao_t, h_t
+
+    pad = 2
+    ug = (u * float(tw) + float(pad)) / float(tw + 2 * pad)
+    vg = (v * float(th) + float(pad)) / float(th + 2 * pad)
+    del u, v
+    grid_c = torch.stack([ug * 2.0 - 1.0, vg * 2.0 - 1.0], dim=-1)[None]
+    del ug, vg
+
+    t9_pad = F.pad(t9, (pad, pad, pad, pad), mode="circular")
+    del t9
+    out9 = F.grid_sample(t9_pad, grid_c, mode="bilinear", padding_mode="border", align_corners=False)[0]
+    del t9_pad, grid_c
 
     return (
-        _samp(tile_pack["albedo_lin"], True),
-        _samp(tile_pack["normal_gl"], True),
-        _samp(tile_pack["roughness"], False),
-        _samp(tile_pack["ao"], False),
-        _samp(tile_pack["height"], False),
+        out9[0:3].permute(1, 2, 0).contiguous(),
+        out9[3:6].permute(1, 2, 0).contiguous(),
+        out9[6].contiguous(),
+        out9[7].contiguous(),
+        out9[8].contiguous(),
     )
 
 
@@ -648,6 +659,7 @@ def build_terrain_water_mesh(
     creek_mode: bool = True,
     creek_depth_m: float = 0.016,
     uv_rep: float = 5.0,
+    open_edge_trim: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Synthesize a smooth terrain-following sloped optical water surface mesh + shoreline foam weights.
 
@@ -736,8 +748,9 @@ def build_terrain_water_mesh(
     depth_vis = np.maximum(0.0, Y_wat_sm - Y_ter)
     # Mask quads that have genuine visible water (at least 1 corner submerged or immediately touching bank)
     cx, cz = float(center_xz[0]), float(center_xz[1])
-    xs = np.linspace(-0.496 * width_m, 0.496 * width_m, nx, dtype=np.float32)
-    zs = np.linspace(-0.496 * width_m, 0.496 * width_m, ny, dtype=np.float32)
+    edge_f = 0.496 if open_edge_trim else 0.500
+    xs = np.linspace(-edge_f * width_m, edge_f * width_m, nx, dtype=np.float32)
+    zs = np.linspace(-edge_f * width_m, edge_f * width_m, ny, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
 
     # Subtle shoreline/riffle foam weight (1 near very shallow bank/rapids, 0 in deep calm water)
@@ -751,8 +764,9 @@ def build_terrain_water_mesh(
         (depth_vis[:-1, :-1] > 0.0005) | (depth_vis[:-1, 1:] > 0.0005)
         | (depth_vis[1:, :-1] > 0.0005) | (depth_vis[1:, 1:] > 0.0005)
     )
-    # Trim exact outer 1-cell border so water never pokes out past plinth cutaway skirt!
-    cell_wet[0, :] = False; cell_wet[-1, :] = False; cell_wet[:, 0] = False; cell_wet[:, -1] = False
+    if open_edge_trim:
+        # Trim exact outer 1-cell border so inland water never pokes out past plinth cutaway skirt!
+        cell_wet[0, :] = False; cell_wet[-1, :] = False; cell_wet[:, 0] = False; cell_wet[:, -1] = False
     if not bool(cell_wet.any()):
         return None
 
@@ -813,6 +827,36 @@ def synthesize_terrain_splat_pbr(
     import torch.nn.functional as F
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        return _synthesize_terrain_splat_pbr_impl(
+            height_m, flow_accum, water_depth, cell_dx,
+            tex_res=tex_res, biome=biome, season=season,
+            snow_mask=snow_mask, wildfire_scar=wildfire_scar,
+            material_tiles=material_tiles, tile_rep=tile_rep,
+            submerged_bed_only=submerged_bed_only, seed=seed,
+            device=device, torch=torch, F=F,
+        )
+
+
+def _synthesize_terrain_splat_pbr_impl(
+    height_m: np.ndarray,
+    flow_accum: np.ndarray,
+    water_depth: np.ndarray,
+    cell_dx: float,
+    *,
+    tex_res: int,
+    biome: str,
+    season: str,
+    snow_mask: np.ndarray | None,
+    wildfire_scar: np.ndarray | None,
+    material_tiles: dict[str, dict[str, np.ndarray]] | None,
+    tile_rep: float,
+    submerged_bed_only: bool,
+    seed: int,
+    device,
+    torch,
+    F,
+) -> dict[str, np.ndarray]:
     H = torch.as_tensor(np.ascontiguousarray(height_m, dtype=np.float32), dtype=torch.float32, device=device)
     FL = torch.as_tensor(np.ascontiguousarray(flow_accum, dtype=np.float32), dtype=torch.float32, device=device)
     WD = torch.as_tensor(np.ascontiguousarray(water_depth, dtype=np.float32), dtype=torch.float32, device=device)
@@ -820,21 +864,26 @@ def synthesize_terrain_splat_pbr(
     H_hi = F.interpolate(H[None, None], size=(tex_res, tex_res), mode="bicubic", align_corners=False)[0, 0]
     FL_hi = F.interpolate(FL[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
     WD_hi = F.interpolate(WD[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
+    del FL, WD
 
     dx_hi = cell_dx * (float(H.shape[1]) / float(tex_res))
     Hp = F.pad(H_hi[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
     gx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
     gy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    del Hp
     slope = torch.sqrt(gx * gx + gy * gy + 1e-8)
     slope_deg = torch.atan(slope) * (180.0 / math.pi)
-    lap = Hp[1:-1, 2:] + Hp[1:-1, :-2] + Hp[2:, 1:-1] + Hp[:-2, 1:-1] - 4.0 * H_hi
+    del gx, gy, slope
 
     # Macro-scale elevation & smoothed slope (prevents tiny 30 cm root mounds from turning into bright cliff rock!)
     H_mac = F.avg_pool2d(F.pad(H_hi[None, None], (16, 16, 16, 16), mode="replicate"), 33, stride=1)[0, 0]
     H_mp = F.pad(H_mac[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    del H_mac
     mgx = (H_mp[1:-1, 2:] - H_mp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
     mgy = (H_mp[2:, 1:-1] - H_mp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    del H_mp
     macro_slope_deg = torch.atan(torch.sqrt(mgx * mgx + mgy * mgy + 1e-8)) * (180.0 / math.pi)
+    del mgx, mgy
     h_norm = (H_hi - H_hi.min()) / (H_hi.max() - H_hi.min()).clamp_min(1e-4)
 
     # Multi-scale geological grain noise on GPU
@@ -852,11 +901,13 @@ def synthesize_terrain_splat_pbr(
         t = ((x - e0) / max(e1 - e0, 1e-5)).clamp(0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
 
-    # Physical geomorphological material weights (spatially continuous drainage channels, zero noisy hillslope speckles!)
+    # Physical geomorphological material weights (strided quantile avoids 16.7M-element GPU sort spikes at 4K!)
     FL_sm = F.avg_pool2d(F.pad(FL_hi[None, None], (3, 3, 3, 3), mode="replicate"), 7, stride=1)[0, 0]
     WD_sm = F.avg_pool2d(F.pad(WD_hi[None, None], (3, 3, 3, 3), mode="replicate"), 7, stride=1)[0, 0]
-    fl_norm = FL_sm / (FL_sm.quantile(0.96).clamp_min(1e-4))
-    wd_norm = WD_sm / (WD_sm.quantile(0.97).clamp_min(1e-4))
+    del FL_hi, WD_hi
+    fl_norm = FL_sm / (FL_sm[::4, ::4].quantile(0.96).clamp_min(1e-4))
+    wd_norm = WD_sm / (WD_sm[::4, ::4].quantile(0.97).clamp_min(1e-4))
+    del FL_sm, WD_sm
     # Spring snowmelt swells rivers; summer drought drops waterlines cleanly
     water_boost = 1.40 if season == "spring" else (0.78 if season == "summer" else 1.0)
     # Continuous water ONLY inside genuine valley/basin bottoms or major incised drainage thalwegs (never dry ridges!)
@@ -864,6 +915,7 @@ def synthesize_terrain_splat_pbr(
     chan_flow = (_ss(0.75, 1.85, fl_norm) * _ss(0.58, 0.25, h_norm)).clamp(0.0, 1.0)
     low_chan = _ss(0.16, 0.04, h_norm) * _ss(14.0, 4.0, macro_slope_deg)
     water_drive = ((wd_norm * 0.85 + 0.65 * fl_norm) * valley_gate + chan_flow * 0.95 + low_chan * 1.15) * water_boost
+    del valley_gate, chan_flow
     water_mask = (_ss(0.52, 1.08, water_drive) * _ss(20.0, 7.0, macro_slope_deg)).clamp(0.0, 1.0)
     riparian = (_ss(0.16, 0.64, water_drive * 1.15 + 0.45 * low_chan) * (1.0 - 0.78 * water_mask) * _ss(28.0, 11.0, macro_slope_deg)).clamp(0.0, 1.0)
     if biome == "red_rock_desert":
@@ -873,128 +925,156 @@ def synthesize_terrain_splat_pbr(
     eff_cliff_slope = 0.62 * macro_slope_deg + 0.38 * slope_deg
     cliff_rock = _ss(17.5, 30.0, eff_cliff_slope + 3.5 * n_mac) * _ss(0.14, 0.36, h_norm)
     scree_talus = (_ss(11.0, 22.0, eff_cliff_slope + 2.5 * n_med) * (1.0 - cliff_rock) * _ss(0.12, 0.32, h_norm)).clamp(0.0, 1.0)
+    del eff_cliff_slope, macro_slope_deg
 
     if biome == "coastal_bluff":
-        c_duff  = torch.tensor([0.34, 0.29, 0.18], device=device) ** 2.2   # sun-cured golden coastal bluff grass & loam
-        c_rock  = torch.tensor([0.52, 0.41, 0.28], device=device) ** 2.2   # stratified Monterey sandstone cliff
-        c_talus = torch.tensor([0.42, 0.36, 0.26], device=device) ** 2.2   # crumbled sandstone scree
-        c_rip   = torch.tensor([0.16, 0.24, 0.11], device=device) ** 2.2   # coastal sage & wet intertidal kelp/scrub
-        c_water_deep = torch.tensor([0.022, 0.115, 0.165], device=device) ** 2.2
+        c_duff  = torch.tensor([0.52, 0.46, 0.31], device=device) ** 2.2   # sun-cured golden coastal bluff grass & loam
+        c_rock  = torch.tensor([0.66, 0.56, 0.42], device=device) ** 2.2   # stratified Monterey sandstone cliff
+        c_talus = torch.tensor([0.58, 0.50, 0.38], device=device) ** 2.2   # crumbled sandstone scree
+        c_rip   = torch.tensor([0.32, 0.42, 0.22], device=device) ** 2.2   # coastal sage & wet intertidal kelp/scrub
+        c_water_deep = torch.tensor([0.08, 0.28, 0.38], device=device) ** 2.2
     elif biome == "alpine_cirque":
-        c_duff  = torch.tensor([0.22, 0.24, 0.15], device=device) ** 2.2   # high-alpine tundra & sedge
-        c_rock  = torch.tensor([0.38, 0.39, 0.41], device=device) ** 2.2   # dark glacial-carved granite arêtes
-        c_talus = torch.tensor([0.30, 0.30, 0.31], device=device) ** 2.2   # angular moraine boulder scree
-        c_rip   = torch.tensor([0.14, 0.25, 0.12], device=device) ** 2.2   # wet alpine tarn moss
-        c_water_deep = torch.tensor([0.025, 0.145, 0.215], device=device) ** 2.2  # glacial-flour turquoise tarn!
+        c_duff  = torch.tensor([0.42, 0.45, 0.31], device=device) ** 2.2   # high-alpine tundra & sedge
+        c_rock  = torch.tensor([0.56, 0.57, 0.59], device=device) ** 2.2   # glacial-carved granite arêtes
+        c_talus = torch.tensor([0.48, 0.48, 0.49], device=device) ** 2.2   # angular moraine boulder scree
+        c_rip   = torch.tensor([0.28, 0.44, 0.24], device=device) ** 2.2   # wet alpine tarn moss
+        c_water_deep = torch.tensor([0.10, 0.34, 0.46], device=device) ** 2.2  # glacial-flour turquoise tarn!
     elif biome == "alluvial_meander":
-        c_duff  = torch.tensor([0.20, 0.25, 0.11], device=device) ** 2.2   # fertile green alluvial floodplain meadow
-        c_rock  = torch.tensor([0.34, 0.30, 0.24], device=device) ** 2.2   # cutbank silt/clay terrace
-        c_talus = torch.tensor([0.46, 0.40, 0.29], device=device) ** 2.2   # sandy gravel point bars
-        c_rip   = torch.tensor([0.11, 0.26, 0.08], device=device) ** 2.2   # lush marsh willow/sedge wetlands
-        c_water_deep = torch.tensor([0.045, 0.115, 0.105], device=device) ** 2.2
+        c_duff  = torch.tensor([0.38, 0.46, 0.24], device=device) ** 2.2   # fertile green alluvial floodplain meadow
+        c_rock  = torch.tensor([0.52, 0.47, 0.39], device=device) ** 2.2   # cutbank silt/clay terrace
+        c_talus = torch.tensor([0.62, 0.56, 0.44], device=device) ** 2.2   # sandy gravel point bars
+        c_rip   = torch.tensor([0.26, 0.44, 0.20], device=device) ** 2.2   # lush marsh willow/sedge wetlands
+        c_water_deep = torch.tensor([0.14, 0.28, 0.26], device=device) ** 2.2
     else:  # yosemite_valley
-        c_duff  = torch.tensor([0.27, 0.19, 0.115], device=device) ** 2.2  # warm Sierra pine-needle duff & humus
-        c_rock  = torch.tensor([0.50, 0.49, 0.465], device=device) ** 2.2  # bright Sierra exfoliating granite domes!
-        c_talus = torch.tensor([0.36, 0.335, 0.295], device=device) ** 2.2 # granitic grus scree & angular talus
-        c_rip   = torch.tensor([0.145, 0.265, 0.078], device=device) ** 2.2# vivid emerald streamside moss & sedge meadow
-        c_water_deep = torch.tensor([0.028, 0.130, 0.175], device=device) ** 2.2
+        c_duff  = torch.tensor([0.45, 0.35, 0.24], device=device) ** 2.2   # warm Sierra pine-needle duff & humus
+        c_rock  = torch.tensor([0.66, 0.65, 0.62], device=device) ** 2.2   # bright Sierra exfoliating granite domes!
+        c_talus = torch.tensor([0.54, 0.51, 0.46], device=device) ** 2.2   # granitic grus scree & angular talus
+        c_rip   = torch.tensor([0.30, 0.46, 0.19], device=device) ** 2.2   # emerald streamside moss & sedge meadow
+        c_water_deep = torch.tensor([0.10, 0.30, 0.40], device=device) ** 2.2
 
     # Seasonal chlorophyll & meadow tint shifts
     if season == "spring":
-        c_rip = torch.tensor([0.16, 0.34, 0.085], device=device) ** 2.2
+        c_rip = torch.tensor([0.32, 0.52, 0.20], device=device) ** 2.2
     elif season == "autumn":
-        c_rip = torch.tensor([0.48, 0.28, 0.065], device=device) ** 2.2    # golden-amber autumn sedge & oak leaf carpet!
-        c_duff = torch.tensor([0.36, 0.22, 0.095], device=device) ** 2.2
+        c_rip = torch.tensor([0.64, 0.44, 0.18], device=device) ** 2.2    # golden-amber autumn sedge & oak leaf carpet!
+        c_duff = torch.tensor([0.52, 0.36, 0.20], device=device) ** 2.2
     elif season == "winter":
-        c_rip = torch.tensor([0.18, 0.17, 0.12], device=device) ** 2.2     # dormant winter marsh grass
+        c_rip = torch.tensor([0.38, 0.36, 0.28], device=device) ** 2.2     # dormant winter marsh grass
 
-    c_cobble = torch.tensor([0.22, 0.21, 0.19], device=device) ** 2.2
+    c_cobble = torch.tensor([0.42, 0.40, 0.37], device=device) ** 2.2
 
-    # Compose layered geological albedo, micro-normals & roughness (using tiled CUDA materials when provided!)
+    # Compose layered geological albedo, micro-normals & roughness SEQUENTIALLY to cap peak 4K VRAM!
     warp_xy = (0.045 * n_mac, 0.045 * _n(16))
     mt = material_tiles or {}
-    tile_nrm_acc = torch.zeros((tex_res, tex_res, 2), device=device)  # tangent XY micro-normal perturbation
-    tile_ao_acc = torch.ones((tex_res, tex_res), device=device)
-    tile_rgh_acc: torch.Tensor | None = None
-
-    def _get_tiled(slot: str, fallback_rgb: torch.Tensor, fallback_rgh: float, rep_mul: float = 1.0):
-        if slot in mt:
-            ta, tn, tr, tao, th = _tile_cuda_layer(mt[slot], tex_res, tile_rep * rep_mul, device, warp_xy=warp_xy)
-            return ta, tn, tr, tao, th
-        # High-frequency fallback if no CUDA tile passed for this slot
-        return fallback_rgb, None, torch.full((tex_res, tex_res), fallback_rgh, device=device), torch.ones((tex_res, tex_res), device=device), (0.5 + 0.25 * n_mic).clamp(0.0, 1.0)
-
-    g_fb = c_duff.view(1, 1, 3) * (0.84 + 0.32 * _ss(-1.4, 1.4, n_mac + 0.5 * n_med)[..., None]) * (1.0 + 0.16 * n_mic[..., None]).clamp(0.55, 1.38)
-    t_fb = c_talus.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.2, 1.2, n_med + 0.65 * n_mic)[..., None])
-    r_fb = c_rock.view(1, 1, 3) * (0.82 + 0.22 * strata[..., None] + 0.18 * n_mic[..., None]).clamp(0.45, 1.38)
-    rip_fb = c_rip.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.1, 1.1, n_med + 0.4 * n_mic)[..., None])
-    bed_fb = c_cobble.view(1, 1, 3) * (0.72 + 0.52 * _ss(-1.2, 1.2, n_med * 0.6 + n_mic * 0.8)[..., None])
-
-    g_alb, g_nrm, g_rgh, g_ao, g_h = _get_tiled("ground", g_fb, 0.90, rep_mul=1.15)
-    t_alb, t_nrm, t_rgh, t_ao, t_h = _get_tiled("talus", t_fb, 0.86, rep_mul=1.0)
-    r_alb, r_nrm, r_rgh, r_ao, r_h = _get_tiled("rock", r_fb, 0.78, rep_mul=0.85)
-    rip_alb, rip_nrm, rip_rgh, rip_ao, rip_h = _get_tiled("riparian", rip_fb, 0.88, rep_mul=1.2)
-    bed_alb, bed_nrm, bed_rgh, bed_ao, bed_h = _get_tiled("bed", bed_fb, 0.52, rep_mul=1.35)
-
-    # Subtle macro tonal variation across tiled CUDA sheets so zero repetition is ever visible
     mac_mod = (0.88 + 0.24 * _ss(-1.4, 1.4, n_mac))[..., None]
-    if "ground" in mt:
-        # Gently tint tiled ground toward seasonal/biome palette while keeping 100% crisp micro-detail!
-        if season == "autumn":
-            g_alb = g_alb * torch.tensor([1.22, 0.96, 0.72], device=device).view(1, 1, 3)
-        g_alb = (g_alb * mac_mod).clamp(0.0, 0.92)
-    if "rock" in mt:
-        r_alb = (r_alb * (0.86 + 0.18 * strata[..., None]) * mac_mod).clamp(0.0, 0.92)
-    if "talus" in mt:
-        t_alb = (t_alb * mac_mod).clamp(0.0, 0.92)
 
-    # Height-blended multi-material compositing (sharp natural transitions between rock, scree, duff & moss!)
-    w_talus = _ss(0.15, 0.85, scree_talus + 0.28 * (t_h - g_h) * (scree_talus > 0.05).float())
-    w_rock = _ss(0.18, 0.82, cliff_rock + 0.30 * (r_h - g_h) * (cliff_rock > 0.05).float())
-    w_rip = (_ss(0.15, 0.85, riparian + 0.24 * (rip_h - g_h) * (riparian > 0.05).float()) * 0.86).clamp(0.0, 0.92)
-
-    alb = torch.lerp(g_alb, t_alb, w_talus[..., None])
-    alb = torch.lerp(alb, r_alb, w_rock[..., None])
-    alb = torch.lerp(alb, rip_alb, w_rip[..., None])
-
-    tile_rgh_acc = torch.lerp(g_rgh, t_rgh, w_talus)
-    tile_rgh_acc = torch.lerp(tile_rgh_acc, r_rgh, w_rock)
-    tile_rgh_acc = torch.lerp(tile_rgh_acc, rip_rgh, w_rip)
-
-    tile_ao_acc = torch.lerp(g_ao, t_ao, w_talus)
-    tile_ao_acc = torch.lerp(tile_ao_acc, r_ao, w_rock)
-    tile_ao_acc = torch.lerp(tile_ao_acc, rip_ao, w_rip)
+    def _get_tiled(slot: str, fallback_rgb_fn, fallback_rgh: float, rep_mul: float = 1.0):
+        if slot in mt:
+            return _tile_cuda_layer(mt[slot], tex_res, tile_rep * rep_mul, device, warp_xy=warp_xy)
+        return (
+            fallback_rgb_fn(),
+            None,
+            torch.full((tex_res, tex_res), fallback_rgh, device=device),
+            torch.ones((tex_res, tex_res), device=device),
+            (0.5 + 0.25 * n_mic).clamp(0.0, 1.0),
+        )
 
     def _blend_n(acc_xy, n_tex, w):
         if n_tex is None:
             return acc_xy
-        n_xy = (n_tex[..., :2] * 2.0 - 1.0)
-        return torch.lerp(acc_xy, n_xy, w[..., None])
+        return torch.lerp(acc_xy, n_tex[..., :2] * 2.0 - 1.0, w[..., None])
 
-    if g_nrm is not None:
-        tile_nrm_acc = g_nrm[..., :2] * 2.0 - 1.0
+    # Layer 1: ground base
+    alb, g_nrm, tile_rgh_acc, tile_ao_acc, g_h = _get_tiled(
+        "ground",
+        lambda: c_duff.view(1, 1, 3) * (0.84 + 0.32 * _ss(-1.4, 1.4, n_mac + 0.5 * n_med)[..., None]) * (1.0 + 0.16 * n_mic[..., None]).clamp(0.55, 1.38),
+        0.90, rep_mul=1.15,
+    )
+    if "ground" in mt:
+        if season == "autumn":
+            alb = alb * torch.tensor([1.22, 0.96, 0.72], device=device).view(1, 1, 3)
+        alb = (alb * mac_mod).clamp(0.0, 0.92)
+    tile_nrm_acc = (g_nrm[..., :2] * 2.0 - 1.0) if g_nrm is not None else torch.zeros((tex_res, tex_res, 2), device=device)
+    del g_nrm
+
+    # Layer 2: talus scree (height-blended, then immediately freed)
+    t_alb, t_nrm, t_rgh, t_ao, t_h = _get_tiled(
+        "talus",
+        lambda: c_talus.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.2, 1.2, n_med + 0.65 * n_mic)[..., None]),
+        0.86, rep_mul=1.0,
+    )
+    if "talus" in mt:
+        t_alb = (t_alb * mac_mod).clamp(0.0, 0.92)
+    w_talus = _ss(0.15, 0.85, scree_talus + 0.28 * (t_h - g_h) * (scree_talus > 0.05).float())
+    del t_h
+    alb = torch.lerp(alb, t_alb, w_talus[..., None])
+    tile_rgh_acc = torch.lerp(tile_rgh_acc, t_rgh, w_talus)
+    tile_ao_acc = torch.lerp(tile_ao_acc, t_ao, w_talus)
     tile_nrm_acc = _blend_n(tile_nrm_acc, t_nrm, w_talus)
-    tile_nrm_acc = _blend_n(tile_nrm_acc, r_nrm, w_rock)
-    tile_nrm_acc = _blend_n(tile_nrm_acc, rip_nrm, w_rip)
+    del t_alb, t_nrm, t_rgh, t_ao, w_talus
 
-    # Riverbed cobbles/sand + capillary wet bank darkening (skip wet darkening on arid dry desert washes!)
+    # Layer 3: rock cliffs (keep r_h only if snow blending needs it)
+    r_alb, r_nrm, r_rgh, r_ao, r_h = _get_tiled(
+        "rock",
+        lambda: c_rock.view(1, 1, 3) * (0.82 + 0.22 * strata[..., None] + 0.18 * n_mic[..., None]).clamp(0.45, 1.38),
+        0.78, rep_mul=0.85,
+    )
+    if "rock" in mt:
+        r_alb = (r_alb * (0.86 + 0.18 * strata[..., None]) * mac_mod).clamp(0.0, 0.92)
+    w_rock = _ss(0.18, 0.82, cliff_rock + 0.30 * (r_h - g_h) * (cliff_rock > 0.05).float())
+    alb = torch.lerp(alb, r_alb, w_rock[..., None])
+    tile_rgh_acc = torch.lerp(tile_rgh_acc, r_rgh, w_rock)
+    tile_ao_acc = torch.lerp(tile_ao_acc, r_ao, w_rock)
+    tile_nrm_acc = _blend_n(tile_nrm_acc, r_nrm, w_rock)
+    del r_alb, r_nrm, r_rgh, r_ao
+    if snow_mask is None:
+        del r_h
+        r_h = None
+
+    # Layer 4: riparian zone
+    rip_alb, rip_nrm, rip_rgh, rip_ao, rip_h = _get_tiled(
+        "riparian",
+        lambda: c_rip.view(1, 1, 3) * (0.80 + 0.38 * _ss(-1.1, 1.1, n_med + 0.4 * n_mic)[..., None]),
+        0.88, rep_mul=1.2,
+    )
+    w_rip = (_ss(0.15, 0.85, riparian + 0.24 * (rip_h - g_h) * (riparian > 0.05).float()) * 0.86).clamp(0.0, 0.92)
+    del rip_h, g_h
+    alb = torch.lerp(alb, rip_alb, w_rip[..., None])
+    tile_rgh_acc = torch.lerp(tile_rgh_acc, rip_rgh, w_rip)
+    tile_ao_acc = torch.lerp(tile_ao_acc, rip_ao, w_rip)
+    tile_nrm_acc = _blend_n(tile_nrm_acc, rip_nrm, w_rip)
+    del rip_alb, rip_nrm, rip_rgh, rip_ao, w_rip, mac_mod
+
+    # Layer 5: riverbed cobbles/sand + capillary wet bank darkening (skip wet darkening on arid dry desert washes!)
     wet_bank = _ss(0.10, 0.52, water_drive + 0.45 * low_chan) * (0.0 if biome == "red_rock_desert" else 1.0)
+    del water_drive, low_chan
+    need_bed = (biome == "coastal_bluff") or bool((water_mask > 1e-4).any())
+    bed_alb = bed_nrm = bed_rgh = bed_ao = None
+    if need_bed:
+        bed_alb, bed_nrm, bed_rgh, bed_ao, _ = _get_tiled(
+            "bed",
+            lambda: c_cobble.view(1, 1, 3) * (0.72 + 0.52 * _ss(-1.2, 1.2, n_med * 0.6 + n_mic * 0.8)[..., None]),
+            0.52, rep_mul=1.35,
+        )
     # In coastal_bluff, paint golden sandy beach cove beneath the cliff line!
-    if biome == "coastal_bluff":
+    if biome == "coastal_bluff" and bed_alb is not None:
         beach_m = _ss(0.32, 0.14, h_norm) * (1.0 - w_rock)
         alb = torch.lerp(alb, bed_alb, beach_m[..., None])
         tile_rgh_acc = torch.lerp(tile_rgh_acc, bed_rgh, beach_m)
         tile_nrm_acc = _blend_n(tile_nrm_acc, bed_nrm, beach_m)
+        del beach_m
+    del w_rock, h_norm
     alb = alb * (1.0 - 0.34 * wet_bank[..., None])
 
     # Whitewater riffles ONLY where high-discharge channel water plunges over steep rocky steps!
     riffle_foam = (water_mask * _ss(0.70, 1.65, fl_norm) * _ss(7.5, 16.5, slope_deg) * _ss(-0.1, 1.1, n_mic)).clamp(0.0, 0.80)
+    del fl_norm, slope_deg
     if submerged_bed_only:
-        # When a real 3D refractive water mesh sits above the terrain, keep the submerged channel bed crisp wet cobbles/sand!
-        alb = torch.lerp(alb, (bed_alb * 0.76).clamp(0.0, 0.9), water_mask[..., None])
-        tile_rgh_acc = torch.lerp(tile_rgh_acc, (bed_rgh * 0.42).clamp(0.08, 0.55), water_mask)
-        tile_nrm_acc = _blend_n(tile_nrm_acc, bed_nrm, water_mask)
-        tile_ao_acc = torch.lerp(tile_ao_acc, bed_ao, water_mask)
+        if bed_alb is not None:
+            alb = torch.lerp(alb, (bed_alb * 0.76).clamp(0.0, 0.9), water_mask[..., None])
+            tile_rgh_acc = torch.lerp(tile_rgh_acc, (bed_rgh * 0.42).clamp(0.08, 0.55), water_mask)
+            tile_nrm_acc = _blend_n(tile_nrm_acc, bed_nrm, water_mask)
+            tile_ao_acc = torch.lerp(tile_ao_acc, bed_ao, water_mask)
     else:
         depth_opt = (water_mask * (0.35 + 1.45 * wd_norm.clamp(0.0, 2.0))).clamp(0.0, 2.5)
         sigma_w = torch.tensor([0.58, 0.18, 0.09], device=device).view(1, 1, 3)
@@ -1003,6 +1083,8 @@ def synthesize_terrain_splat_pbr(
         c_foam = torch.tensor([0.82, 0.85, 0.87], device=device).view(1, 1, 3) ** 2.2
         water_col = torch.lerp(water_col, c_foam, riffle_foam[..., None])
         alb = torch.lerp(alb, water_col, water_mask[..., None])
+        del depth_opt, trans_w, water_col
+    del bed_alb, bed_nrm, bed_rgh, bed_ao, wd_norm
 
     # Optional wildfire burn-scar charcoal & wood-ash overlay (e.g., Autumn post-fire season!)
     if wildfire_scar is not None:
@@ -1015,6 +1097,7 @@ def synthesize_terrain_splat_pbr(
         ash_w = (_ss(0.55, 1.35, n_med + 0.5 * n_mic) * wf * 0.55).clamp(0.0, 0.65)
         alb = torch.lerp(alb, c_char, (wf * 0.88)[..., None])
         alb = torch.lerp(alb, c_ash, ash_w[..., None])
+        del wf, ash_w
 
     # Optional GPU wind-drifted snowpack with tiled alpine sastrugi micro-detail & Beer-Lambert glacier-blue shadows!
     sn_hi = torch.zeros((tex_res, tex_res), device=device)
@@ -1023,59 +1106,82 @@ def synthesize_terrain_splat_pbr(
         if sn.shape != (tex_res, tex_res):
             sn = F.interpolate(sn[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=False)[0, 0]
         sn_hi = sn.clamp(0.0, 1.0)
+        del sn
         c_sn_hi = torch.tensor([0.82, 0.84, 0.865], device=device).view(1, 1, 3)
         c_sn_sh = torch.tensor([0.46, 0.64, 0.84], device=device).view(1, 1, 3)
-        sast = _ss(-0.8, 1.1, n_mac * 0.6 + n_med * 0.4)
-        sn_fb = torch.lerp(c_sn_sh, c_sn_hi, sast[..., None])
-        sn_alb, sn_nrm, sn_rgh, sn_ao, sn_h = _get_tiled("snow", sn_fb, 0.58, rep_mul=0.90)
+        sn_alb, sn_nrm, sn_rgh, sn_ao, sn_h = _get_tiled(
+            "snow",
+            lambda: torch.lerp(c_sn_sh, c_sn_hi, _ss(-0.8, 1.1, n_mac * 0.6 + n_med * 0.4)[..., None]),
+            0.58, rep_mul=0.90,
+        )
         # Height-blend snow so rocky protrusions poke crisply through thin snow margins!
         sn_blend = _ss(0.12, 0.82, sn_hi + 0.22 * (sn_h - r_h) * (sn_hi > 0.04).float() * (sn_hi < 0.95).float())
         alb = torch.lerp(alb, sn_alb, sn_blend[..., None])
         tile_rgh_acc = torch.lerp(tile_rgh_acc, sn_rgh, sn_blend)
         tile_nrm_acc = _blend_n(tile_nrm_acc, sn_nrm, sn_blend)
         tile_ao_acc = torch.lerp(tile_ao_acc, sn_ao, sn_blend)
+        del sn_alb, sn_nrm, sn_rgh, sn_ao, sn_h, r_h
         sn_hi = sn_blend
+    del n_mac, warp_xy
 
-    # Micro-detail height perturbation -> tangent normal & terrain cavity AO (fused with RNM tiled CUDA normals!)
+    # Micro-detail height perturbation ONLY -> tangent normal & terrain cavity AO!
+    # NEVER add macro H_hi here: Terrain_Core vertices already carry grad(H_hi), so adding it
+    # double-rotates steep cliff normals past 90 deg into RT terminator blackout!
     dh_micro = (
-        0.048 * cliff_rock * (0.6 * strata + 0.4 * n_mic)
-        + 0.028 * scree_talus * n_mic
-        + 0.020 * (1.0 - water_mask) * (1.0 - 0.7 * sn_hi) * n_mic
-        + 0.014 * sn_hi * n_med
+        0.032 * cliff_rock * (0.6 * strata + 0.4 * n_mic)
+        + 0.022 * scree_talus * n_mic
+        + 0.016 * (1.0 - water_mask) * (1.0 - 0.7 * sn_hi) * n_mic
+        + 0.012 * sn_hi * n_med
     )
-    h_tot = H_hi + dh_micro
-    htp = F.pad(h_tot[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    del strata
+    htp = F.pad(dh_micro[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    del dh_micro
     tx = (htp[1:-1, 2:] - htp[1:-1, :-2]) / (2.0 * max(dx_hi, 1e-3))
     ty = (htp[2:, 1:-1] - htp[:-2, 1:-1]) / (2.0 * max(dx_hi, 1e-3))
+    del htp
     if not submerged_bed_only:
-        tx = torch.lerp(tx, tx * 0.08 + (0.04 + 0.14 * riffle_foam) * n_mic, water_mask)
-        ty = torch.lerp(ty, ty * 0.08 + (0.04 + 0.14 * riffle_foam) * n_med, water_mask)
-    # Fuse crisp high-res tiled CUDA micro-normals via tangent addition (RNM-equivalent for small slope)
-    n_micro_w = 0.78 if mt else 0.0
+        tx = torch.lerp(tx, (0.04 + 0.14 * riffle_foam) * n_mic, water_mask)
+        ty = torch.lerp(ty, (0.04 + 0.14 * riffle_foam) * n_med, water_mask)
+    del n_mic, n_med
+    # Fuse crisp high-res tiled CUDA micro-normals and clamp slope so normal_gl.z >= 0.41 everywhere!
+    n_micro_w = 0.72 if mt else 0.0
     nx_f = -tx + n_micro_w * tile_nrm_acc[..., 0]
     ny_f = +ty + n_micro_w * tile_nrm_acc[..., 1]
+    del tx, ty, tile_nrm_acc
+    n_xy_mag = torch.sqrt(nx_f * nx_f + ny_f * ny_f + 1e-10)
+    clamp_s = torch.clamp(2.2 / n_xy_mag.clamp_min(2.2), max=1.0)
+    nx_f = nx_f * clamp_s
+    ny_f = ny_f * clamp_s
     inv_l = torch.rsqrt(nx_f * nx_f + ny_f * ny_f + 1.0)
     normal_gl = (0.5 + 0.5 * torch.stack([nx_f * inv_l, ny_f * inv_l, inv_l], dim=-1)).clamp(0.0, 1.0)
+    del nx_f, ny_f, n_xy_mag, clamp_s, inv_l
 
     k5 = torch.ones((1, 1, 5, 5), device=device) / 25.0
     h_sm = F.conv2d(F.pad(H_hi[None, None], (2, 2, 2, 2), mode="replicate"), k5)[0, 0]
-    ao_macro = torch.exp(-(h_sm - H_hi).clamp_min(0.0) * 1.3).clamp(0.32, 1.0)
-    ao = (ao_macro * (0.45 + 0.55 * tile_ao_acc)).clamp(0.24, 1.0)
-    alb = (alb * (0.66 + 0.34 * ao_macro[..., None])).clamp(0.0, 0.88)
+    ao_macro = torch.exp(-(h_sm - H_hi).clamp_min(0.0) * 1.1).clamp(0.45, 1.0)
+    del h_sm, H_hi, H
+    # Store AO strictly in occlusionTexture channel — NEVER crush albedo with double/triple-baked AO!
+    ao = (ao_macro * (0.55 + 0.45 * tile_ao_acc)).clamp(0.35, 1.0)
+    del ao_macro, tile_ao_acc
+    alb = alb.clamp(0.015, 0.88)
 
     if mt:
         rough = (tile_rgh_acc * (1.0 - 0.28 * wet_bank * (1.0 - water_mask))).clamp(0.08, 0.96)
     else:
         rough = (0.91 - 0.14 * cliff_rock - 0.26 * wet_bank * (1.0 - water_mask)).clamp(0.38, 0.96)
+    del tile_rgh_acc, wet_bank, scree_talus
     if not submerged_bed_only:
         rough = torch.lerp(rough, 0.06 + 0.48 * riffle_foam, water_mask)
+    del riffle_foam
     if snow_mask is not None and "snow" not in mt:
         ice_sparkle = (torch.rand((tex_res, tex_res), generator=gen, device=device) > 0.965).float()
         snow_rgh = (0.62 - 0.50 * ice_sparkle).clamp(0.10, 0.78)
         rough = torch.lerp(rough, snow_rgh, sn_hi)
+        del ice_sparkle, snow_rgh
+    del sn_hi
     rough = rough.clamp(0.05, 0.96)
 
-    return {
+    out = {
         "albedo_lin": alb.detach().cpu().numpy().astype(np.float32),
         "normal_gl": normal_gl.detach().cpu().numpy().astype(np.float32),
         "roughness": rough.detach().cpu().numpy().astype(np.float32),
@@ -1084,3 +1190,7 @@ def synthesize_terrain_splat_pbr(
         "cliff_mask": cliff_rock.detach().cpu().numpy().astype(np.float32),
         "riparian_mask": riparian.detach().cpu().numpy().astype(np.float32),
     }
+    del alb, normal_gl, rough, ao, water_mask, cliff_rock, riparian
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return out

@@ -276,9 +276,12 @@ def spalt_field_3d(
     strength: float = 0.85,
     seed: int = 747,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """3D volumetric fungal antagonism melanized zone lines & white-rot bleaching (0.0 mm corner-matched!).
+    """3D periodic competing-colony reaction-diffusion PDE for fungal antagonism zone lines & white-rot bleaching.
 
-    Returns `(zone_line [0..1], bleach_mask [0..1])` evaluated strictly at 3D trunk coordinates `(x3, y3, z3)`.
+    Evolves 3 Xylaria/Trametes fungal strains on a (40, 40, 40) periodic GPU lattice with 3x anisotropic
+    diffusion along longitudinal wood grain (X) vs radial/tangential (Y, Z) and Lotka-Volterra mutual
+    competition inhibition, then trilinearly samples at 3D trunk coordinates `(x3, y3, z3)` for exact
+    0.0 mm corner-matched antagonism barriers (`|c_1 - c_2| -> 0`).
     """
     if strength <= 1e-4:
         z = torch.zeros_like(x3)
@@ -286,45 +289,66 @@ def spalt_field_3d(
     device = x3.device
     gen = torch.Generator(device=device).manual_seed(seed + 991)
 
-    def _trilin(lx: float, ly: float, lz: float, gsz: int = 9) -> torch.Tensor:
-        v = torch.randn((1, 1, gsz, gsz, gsz), device=device, generator=gen)
-        v[..., -1] = v[..., 0]
-        v[..., -1, :] = v[..., 0, :]
-        v[:, :, -1] = v[:, :, 0]
-        grid = torch.stack(
-            [(x3 / lx).remainder(1.0), (y3 / ly).remainder(1.0), (z3 / lz).remainder(1.0)], dim=-1
+    G = 40
+    # Seed 3 competing fungal inoculation colonies + subtle heterogeneous nutrient conductivity
+    zz, yy, xx = torch.meshgrid(
+        torch.linspace(0.0, 1.0, G + 1, device=device)[:-1],
+        torch.linspace(0.0, 1.0, G + 1, device=device)[:-1],
+        torch.linspace(0.0, 1.0, G + 1, device=device)[:-1],
+        indexing="ij",
+    )
+    c = torch.zeros((3, G, G, G), device=device, dtype=torch.float32)
+    nutr = (0.75 + 0.50 * torch.rand((G, G, G), generator=gen, device=device)).clamp(0.45, 1.25)
+    for _ in range(3):
+        nutr = (
+            0.40 * nutr
+            + 0.10 * (
+                torch.roll(nutr, 1, 0) + torch.roll(nutr, -1, 0)
+                + torch.roll(nutr, 1, 1) + torch.roll(nutr, -1, 1)
+                + torch.roll(nutr, 1, 2) + torch.roll(nutr, -1, 2)
+            )
         )
-        return F.grid_sample(v, (2.0 * grid - 1.0)[None, None], align_corners=True)[0, 0, 0]
+    for sp_i in range(3):
+        n_inoc = 4
+        for _ in range(n_inoc):
+            cx_i = float(torch.rand((), generator=gen, device=device).item())
+            cy_i = float(torch.rand((), generator=gen, device=device).item())
+            cz_i = float(torch.rand((), generator=gen, device=device).item())
+            dx = (xx - cx_i + 0.5).remainder(1.0) - 0.5
+            dy = (yy - cy_i + 0.5).remainder(1.0) - 0.5
+            dz = (zz - cz_i + 0.5).remainder(1.0) - 0.5
+            d2 = (dx * dx) / (0.14 ** 2) + (dy * dy + dz * dz) / (0.09 ** 2)
+            c[sp_i] = torch.maximum(c[sp_i], torch.exp(-d2))
 
-    # Macro 3D fungal colony territories A, B, C (60-140mm sweeping domains warped organically along wood grain!)
-    wx = 18.0 * _trilin(220.0, 110.0, 110.0, gsz=7) + 6.0 * _trilin(120.0, 65.0, 65.0, gsz=13)
-    wy = 12.0 * _trilin(195.0, 95.0, 95.0, gsz=7) + 4.5 * _trilin(110.0, 60.0, 60.0, gsz=13)
-    wz = 12.0 * _trilin(195.0, 95.0, 95.0, gsz=7) + 4.5 * _trilin(110.0, 60.0, 60.0, gsz=13)
-    # Domain-warped 3D coordinates produce sinuous ink-calligraphic antagonism fronts!
-    x3w, y3w, z3w = x3 + wx, y3 + wy, z3 + wz
+    # 35 explicit anisotropic reaction-diffusion Lotka-Volterra steps (3x faster diffusion along X grain!)
+    d_x, d_yz = 0.085, 0.028
+    for _ in range(35):
+        lap_x = torch.roll(c, 1, dims=3) + torch.roll(c, -1, dims=3) - 2.0 * c
+        lap_y = torch.roll(c, 1, dims=2) + torch.roll(c, -1, dims=2) - 2.0 * c
+        lap_z = torch.roll(c, 1, dims=1) + torch.roll(c, -1, dims=1) - 2.0 * c
+        c_sum = c.sum(dim=0, keepdim=True)
+        other = c_sum - c
+        # Logistic growth with mutual inter-colony antagonism inhibition
+        react = 0.24 * c * (nutr[None] - c - 1.35 * other)
+        c = (c + d_x * lap_x + d_yz * (lap_y + lap_z) + react).clamp(0.0, 1.25)
 
-    def _trilin_w(lx: float, ly: float, lz: float, gsz: int = 7) -> torch.Tensor:
-        v = torch.randn((1, 1, gsz, gsz, gsz), device=device, generator=gen)
-        v[..., -1] = v[..., 0]
-        v[..., -1, :] = v[..., 0, :]
-        v[:, :, -1] = v[:, :, 0]
-        grid = torch.stack(
-            [(x3w / lx).remainder(1.0), (y3w / ly).remainder(1.0), (z3w / lz).remainder(1.0)], dim=-1
-        )
-        return F.grid_sample(v, (2.0 * grid - 1.0)[None, None], align_corners=True)[0, 0, 0]
+    # Periodic wrap-padded trilinear sampling at exact 3D trunk mm coordinates (0.0 mm seam!)
+    pad = 1
+    c_pad = F.pad(c[None], (pad, pad, pad, pad, pad, pad), mode="circular")
+    lx, ly, lz = 320.0, 140.0, 140.0
+    ux = ((x3 / lx).remainder(1.0) * float(G) + float(pad)) / float(G + 2 * pad)
+    uy = ((y3 / ly).remainder(1.0) * float(G) + float(pad)) / float(G + 2 * pad)
+    uz = ((z3 / lz).remainder(1.0) * float(G) + float(pad)) / float(G + 2 * pad)
+    grid = torch.stack([ux * 2.0 - 1.0, uy * 2.0 - 1.0, uz * 2.0 - 1.0], dim=-1)[None, None]
+    sampled = F.grid_sample(c_pad, grid, mode="bilinear", padding_mode="border", align_corners=False)[0, :, 0]
 
-    c1 = _trilin_w(340.0, 145.0, 145.0, gsz=7) + 0.24 * _trilin_w(140.0, 75.0, 75.0, gsz=11)
-    c2 = _trilin_w(310.0, 138.0, 138.0, gsz=7) + 0.24 * _trilin_w(130.0, 70.0, 70.0, gsz=11)
-    c3 = _trilin_w(290.0, 152.0, 152.0, gsz=7) + 0.22 * _trilin_w(125.0, 68.0, 68.0, gsz=11)
-
-    # Bold ink-black melanin barrier walls where competing Xylaria fungal territories meet (|c_i - c_j| ~ 0)
-    stacked = torch.stack([c1, c2, c3], dim=0)
-    top2, _ = torch.topk(stacked, k=2, dim=0)
-    gap = (top2[0] - top2[1]).abs()
+    top2, _ = torch.topk(sampled, k=2, dim=0)
+    c1, c2 = top2[0], top2[1]
+    gap = (c1 - c2).clamp_min(0.0)
+    active = torch.sigmoid((c2 - 0.04) * 28.0)
     s = float(min(max(strength, 0.0), 1.0))
-    zone_line = (torch.exp(-((gap / (0.048 + 0.032 * s)) ** 2)) * (0.78 + 0.22 * s)).clamp(0.0, 1.0)
-    # White-rot delignification bleaches interior colony pockets cleanly contrasted against dark zone ink!
-    bleach_raw = _smoothstep(0.08, 0.65, top2[0] - 0.05) * (1.0 - 0.92 * zone_line)
+    zone_line = (torch.exp(-((gap / (0.055 + 0.035 * s)) ** 2)) * active * (0.78 + 0.22 * s)).clamp(0.0, 1.0)
+    bleach_raw = _smoothstep(0.18, 0.72, c1) * (1.0 - 0.92 * zone_line)
     bleach_mask = (bleach_raw * s * 0.78).clamp(0.0, 0.88)
     return zone_line, bleach_mask
 

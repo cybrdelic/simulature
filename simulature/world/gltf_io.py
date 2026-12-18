@@ -378,7 +378,7 @@ def find_engine_exe() -> Path:
 def run_world_rt_shots(
     glb_path: Path,
     light: WorldLightPreset,
-    shots: list[tuple[str, tuple[float, float, float], tuple[float, float, float], float, Path, int, str | None]],
+    shots: list[tuple],
     *,
     width: int = 1024,
     height: int = 640,
@@ -387,12 +387,21 @@ def run_world_rt_shots(
     exe = exe or find_engine_exe()
     t0 = time.perf_counter()
     lines: list[str] = []
-    for _key, pos, tgt, focal, out_p, spp, wcmd in shots:
+    for shot in shots:
+        if len(shot) >= 8:
+            _key, pos, tgt, focal, out_p, spp, wcmd, cloud_ovr = shot[:8]
+        else:
+            _key, pos, tgt, focal, out_p, spp, wcmd = shot[:7]
+            cloud_ovr = None
         out_p.parent.mkdir(parents=True, exist_ok=True)
         if wcmd:
             lines.append(wcmd)
+        if cloud_ovr is not None:
+            lines.append(f"daylight 1.0 {light.sun_intensity:.1f} {float(cloud_ovr):.3f}")
         lines.append(f"cam {pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f} {tgt[0]:.3f},{tgt[1]:.3f},{tgt[2]:.3f} {focal:.1f}")
         lines.append(f"png {out_p} {spp}")
+        if cloud_ovr is not None:
+            lines.append(f"daylight 1.0 {light.sun_intensity:.1f} {light.cloud_cover:.3f}")
         if wcmd:
             lines.append("weather 0 0 0")
     lines.append("quit")

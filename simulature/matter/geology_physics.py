@@ -98,7 +98,7 @@ def gen_columnar_basalt(out_dir: Path, res: int = 1024, seed: int = 1701):
     lich_m = _smoothstep(1.15, 1.85, _multiscale(res, [(14, 14, 0.5), (42, 42, 0.35), (110, 110, 0.15)], gen)) * _smoothstep(-0.2, 0.7, step_h) * (1.0 - joint_mask)
     rock = torch.lerp(rock, c_lich, (lich_m * 0.55)[..., None])
 
-    albedo = (rock * (1.0 - 0.76 * joint_mask[..., None]) * (1.0 - 0.55 * vesicles[..., None]) * (0.45 + 0.55 * ao[..., None])).clamp(0.0, 1.0)
+    albedo = (rock * (1.0 - 0.58 * joint_mask[..., None]) * (1.0 - 0.42 * vesicles[..., None])).clamp(0.022, 1.0)
     rough = (0.76 - 0.14 * plag + 0.16 * vesicles + 0.14 * joint_mask + 0.12 * lich_m + 0.06 * aphanitic).clamp(0.44, 0.96)
     _save_triplet(out_dir, "columnar_basalt_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
     print(f"  columnar_basalt_2k    {time.perf_counter()-t0:.2f}s (Hookean thermal-contraction columns + cup/hackle + vesicles)")
@@ -142,7 +142,7 @@ def gen_pahoehoe_lava(out_dir: Path, res: int = 1024, seed: int = 1702):
 
     alb = torch.lerp(c_glass, c_irid, (crest * 0.58)[..., None])
     alb = torch.lerp(alb, c_scor, (scoria_mask * 0.72 + ves * 0.35).clamp(0.0, 0.85)[..., None])
-    alb = (alb * (1.0 + 0.10 * glass_micro[..., None]).clamp(0.7, 1.25) * (1.0 - 0.65 * quench_cracks[..., None]) * (0.46 + 0.54 * ao[..., None])).clamp(0.0, 1.0)
+    alb = (alb * (1.0 + 0.10 * glass_micro[..., None]).clamp(0.7, 1.25) * (1.0 - 0.48 * quench_cracks[..., None])).clamp(0.022, 1.0)
 
     # Glassy quenched crests have authentic low roughness (0.22-0.38); vesicular scoria & troughs stay matte (0.76-0.92)!
     rough = (0.64 - 0.34 * crest + 0.26 * scoria_mask + 0.18 * ves + 0.14 * quench_cracks).clamp(0.20, 0.95)
@@ -199,7 +199,7 @@ def gen_red_slickrock(out_dir: Path, res: int = 1024, seed: int = 1703):
     alb = torch.lerp(alb, c_buff, (lag_frac * 0.55).clamp(0.0, 0.65)[..., None])
     alb = alb * (1.0 + 0.14 * quartz_grain[..., None]).clamp(0.72, 1.30)
     alb = torch.lerp(alb, c_varn, (varnish_m * 0.78)[..., None])
-    alb = (alb * (1.0 - 0.62 * joints[..., None]) * (0.48 + 0.52 * ao[..., None])).clamp(0.0, 1.0)
+    alb = (alb * (1.0 - 0.46 * joints[..., None])).clamp(0.04, 1.0)
 
     # Desert varnish has characteristic waxy semi-gloss sheen (clay-Mn glaze ~0.36); raw sandstone stays gritty matte (~0.85)!
     rough = (0.85 - 0.06 * bed_norm - 0.44 * varnish_m + 0.06 * quartz_grain + 0.08 * joints).clamp(0.32, 0.96)
@@ -250,7 +250,7 @@ def gen_glacial_blue_ice(out_dir: Path, res: int = 1024, seed: int = 1704):
     c_air  = torch.tensor([0.78, 0.88, 0.94], device=DEVICE)
     alb = torch.lerp(c_deep, c_mid, _smoothstep(0.15, 0.88, scallops)[..., None])
     alb = torch.lerp(alb, c_air, (bubbles * 0.45 + deep_crack * 0.55 + surf_crack * 0.65).clamp(0.0, 0.88)[..., None])
-    alb = (alb * (0.68 + 0.32 * ao[..., None])).clamp(0.0, 0.95)
+    alb = alb.clamp(0.04, 0.95)
 
     # Melt-glazed glacial ice has crisp wet specular sheen (0.06-0.18), roughening sharply along fractured white veins!
     rough = (0.10 + 0.14 * bubbles + 0.36 * surf_crack + 0.05 * (1.0 - scallops)).clamp(0.05, 0.62)
@@ -292,7 +292,7 @@ def gen_karst_travertine(out_dir: Path, res: int = 1024, seed: int = 1705):
     alb = torch.lerp(alb, c_ochre, (seep * 0.48).clamp(0.0, 0.52)[..., None])
     alb = torch.lerp(alb, c_algae, (pools * 0.36 * seep).clamp(0.0, 0.40)[..., None])
     alb = alb * (1.0 + 0.11 * calcite_grain[..., None]).clamp(0.76, 1.26)
-    alb = (alb * (1.0 - 0.58 * vugs[..., None]) * (0.46 + 0.54 * ao[..., None])).clamp(0.0, 1.0)
+    alb = (alb * (1.0 - 0.42 * vugs[..., None])).clamp(0.04, 1.0)
 
     # Damp calcite pool films are glossier (0.28-0.44); porous vuggy travertine rims stay matte chalky (0.78-0.94)
     rough = (0.82 - 0.36 * pools + 0.14 * vugs + 0.05 * calcite_grain).clamp(0.26, 0.96)
@@ -312,7 +312,7 @@ def gen_broadleaf_litter(out_dir: Path, res: int = 1024, seed: int = 1706):
     rough = lit["roughness"]
 
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.22, hbao_strength=1.24, max_radius_mm=24.0)
-    alb = (alb * (0.44 + 0.56 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
     _save_triplet(out_dir, "broadleaf_litter_2k", alb, normal, ao, rough.clamp(0.45, 0.96), torch.zeros_like(rough))
     print(f"  broadleaf_litter_2k   {time.perf_counter()-t0:.2f}s (360 veined/curled 3D settled botanical leaves + twigs)")
 
@@ -329,7 +329,7 @@ def gen_velvet_moss_carpet(out_dir: Path, res: int = 1024, seed: int = 1707):
     tips = ms["shoot_tip"]
 
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.18, hbao_strength=1.26, max_radius_mm=16.0)
-    alb = (alb * (0.42 + 0.58 * ao[..., None])).clamp(0.0, 1.0)
+    alb = alb.clamp(0.04, 1.0)
     # Fine fuzzy bryophyte foliage has high micro-roughness (0.76-0.94) paired with grazing KHR_materials_sheen in glTF!
     rough = (0.91 - 0.14 * tips).clamp(0.72, 0.96)
     _save_triplet(out_dir, "velvet_moss_carpet_2k", alb, normal, ao, rough, torch.zeros_like(rough))

@@ -53,6 +53,232 @@ TREE_MATERIAL_MAP: dict[str, tuple[str, str]] = {
     "dead_standing_snag":  ("ponderosa_pine",      "none"),
 }
 
+# Species wood mechanical constants: (E_L_pa [Pa], green_density_kg_m3)
+SPECIES_WOOD_MECH: dict[str, tuple[float, float]] = {
+    "ponderosa_pine":      (8.9e9,  450.0),
+    "incense_cedar":       (7.2e9,  370.0),
+    "black_oak":           (12.5e9, 680.0),
+    "white_alder":         (9.5e9,  480.0),
+    "coast_redwood":       (9.2e9,  415.0),
+    "quaking_aspen":       (8.1e9,  420.0),
+    "weeping_willow":      (6.2e9,  420.0),
+    "japanese_red_maple":  (11.4e9, 630.0),
+    "savanna_acacia":      (13.8e9, 760.0),
+    "bamboo_grove":        (18.0e9, 650.0),
+    "red_mangrove":        (14.2e9, 820.0),
+    "california_fan_palm": (3.8e9,  440.0),
+    "desert_joshua_tree":  (2.9e9,  390.0),
+    "dead_standing_snag":  (6.5e9,  360.0),
+}
+
+
+@dataclass(frozen=True)
+class CrownDensitySpec:
+    species: str
+    target_lai: float              # Leaf Area Index (m^2 leaf area / m^2 ground projection)
+    pine_main_fascicles: int       # 3-needle fascicles on leader shoot (conifers only; 0 for non-conifers)
+    pine_fork_count: int           # secondary forked twigs per bough prototype
+    pine_fork_fascicles: int       # 3-needle fascicles per forked sub-twig
+    sprig_forks: int               # woody forks / fronds per broadleaf/palm bough
+    sprigs_per_fork: int           # curved leaf sprigs per fork
+    crown_shyness_gap_m: float     # minimum inter-crown canopy gap (meters)
+    foliage_density_scale: float   # bough scatter density multiplier
+
+
+SPECIES_CROWN_SPECS: dict[str, CrownDensitySpec] = {
+    "ponderosa_pine":      CrownDensitySpec("ponderosa_pine",      4.6, 22, 5, 16, 4, 3, 0.85, 1.25),
+    "incense_cedar":       CrownDensitySpec("incense_cedar",       5.8,  0, 0,  0, 5, 4, 0.45, 1.30),
+    "black_oak":           CrownDensitySpec("black_oak",           4.2,  0, 0,  0, 5, 3, 0.65, 1.18),
+    "white_alder":         CrownDensitySpec("white_alder",         3.9,  0, 0,  0, 4, 4, 0.40, 1.15),
+    "california_fan_palm": CrownDensitySpec("california_fan_palm", 2.8,  0, 0,  0, 22, 1, 0.55, 1.00),
+}
+
+
+def compute_crown_lai(
+    species: str,
+    bough_count: int,
+    crown_radius_m: float,
+    bough_leaf_area_m2: float = 0.62,
+    extinction_k: float = 0.52,
+) -> dict[str, float]:
+    """Compute effective Leaf Area Index (LAI) and Beer-Lambert canopy light transmittance."""
+    spec = SPECIES_CROWN_SPECS[species]
+    proj_area = max(math.pi * crown_radius_m * crown_radius_m, 0.25)
+    lai = (float(max(bough_count, 0)) * bough_leaf_area_m2 * spec.foliage_density_scale) / proj_area
+    transmittance = math.exp(-extinction_k * lai)
+    return {
+        "lai": round(lai, 3),
+        "target_lai": spec.target_lai,
+        "coverage_ratio": round(lai / max(spec.target_lai, 1e-4), 3),
+        "beer_lambert_transmittance": round(transmittance, 4),
+    }
+
+
+def _integrate_elastica_trunk(
+    origin: np.ndarray,
+    H: float,
+    trunk_top_frac: float,
+    r_base: float,
+    n_trunk: int,
+    trunk_crook: float,
+    lean_az: float,
+    wind_v: np.ndarray,
+    gap_v: np.ndarray,
+    species: str,
+    snow_load_kg_m2: float = 0.0,
+) -> list[np.ndarray]:
+    """Integrate Euler-Bernoulli elastica curvature kappa(s) = M(s) / (E_L * I(s)) along tapered trunk.
+
+    Uses real wood modulus `E_L` and green density `rho` so stiff high-`E_L` oaks bend dramatically
+    less than flexible lower-`E_L` willows/pines under identical wind drag moments!
+    """
+    E_L, rho_wood = SPECIES_WOOD_MECH.get(species, (9.0e9, 480.0))
+    y_top = H * trunk_top_frac
+    ds = y_top / float(max(1, n_trunk - 1))
+    lean_x = math.cos(lean_az) * trunk_crook
+    lean_z = math.sin(lean_az) * trunk_crook
+
+    # Wind lateral force density calibrated to real aerodynamic drag + thigmomorphogenetic set
+    wx, wz = float(wind_v[0]), float(wind_v[2])
+    gx, gz = float(gap_v[0]), float(gap_v[2])
+    # Convert dimensionless biome wind cue (~0..1.2) into effective gust pressure (m/s equivalent)
+    w_speed = math.hypot(wx, wz) * 14.0
+    drag_scale = 0.5 * 1.225 * 0.72 * max(H * 0.35, 1.2)  # aerodynamic area factor * rho_air * Cd
+    # Amplify permanent creep/reaction-wood curvature (thigmomorphogenesis integrates decades of storms!)
+    thigmo_gain = 140.0
+    snow_mult = 1.0 + 0.025 * max(0.0, float(snow_load_kg_m2))
+
+    # Build tapered moment of inertia I(s) = (pi/4) * r(s)^4 and integrate bending moment M(s) top-down
+    fx_n = np.zeros(n_trunk, dtype=np.float32)
+    fz_n = np.zeros(n_trunk, dtype=np.float32)
+    I_s = np.zeros(n_trunk, dtype=np.float32)
+    for i in range(n_trunk):
+        f = i / float(max(1, n_trunk - 1))
+        r_s = max(0.018, r_base * (1.0 - 0.78 * f))
+        I_s[i] = max(1e-7, math.pi * 0.25 * (r_s ** 4))
+        crown_w = 1.0 if f > 0.30 else 0.25
+        # Aerodynamic wind drag F ~ v^2 + slight phototropic growth tropism
+        fx_n[i] = (drag_scale * wx * w_speed * crown_w) * thigmo_gain
+        fz_n[i] = (drag_scale * wz * w_speed * crown_w) * thigmo_gain
+
+    # Bending moment M(s) = int_s^L (x - s) * f(x) dx
+    M_x = np.zeros(n_trunk, dtype=np.float32)
+    M_z = np.zeros(n_trunk, dtype=np.float32)
+    for i in range(n_trunk):
+        s_i = i * ds
+        lever = np.arange(i, n_trunk, dtype=np.float32) * ds - s_i
+        M_x[i] = float(np.sum(lever * fx_n[i:])) * ds
+        M_z[i] = float(np.sum(lever * fz_n[i:])) * ds
+
+    # Double-integrate elastica curvature kappa = M / (E_L * I) -> slope theta -> position (x, y, z)
+    th_x = 0.0
+    th_z = 0.0
+    cx = float(origin[0])
+    cy = float(origin[1]) - 0.14
+    cz = float(origin[2])
+    pts: list[np.ndarray] = [np.array([cx, cy, cz], dtype=np.float32)]
+    max_ang = 0.68  # prevent unrealistic upside-down snap
+    for i in range(1, n_trunk):
+        f = i / float(max(1, n_trunk - 1))
+        kap_x = float(M_x[i - 1]) / (E_L * float(I_s[i - 1]))
+        kap_z = float(M_z[i - 1]) / (E_L * float(I_s[i - 1]))
+        # Self-weight + snow P-delta amplification bends slender loaded stems further!
+        p_delta = 1.0 + 0.00018 * rho_wood * (H / max(r_base * 20.0, 1.0)) * snow_mult
+        th_x = float(np.clip(th_x + kap_x * ds * p_delta, -max_ang, max_ang))
+        th_z = float(np.clip(th_z + kap_z * ds * p_delta, -max_ang, max_ang))
+        # Add phototropic apical growth lean (independent of wind elastic stiffness)
+        px_tot = th_x + gx * 0.24 * (f ** 1.15)
+        pz_tot = th_z + gz * 0.24 * (f ** 1.15)
+        # Preserve segment arc length ds -> inextensible elastica drops crown vertically as it bends!
+        sl_mag = math.hypot(px_tot, pz_tot)
+        t_dir = np.array([px_tot, 1.0, pz_tot], dtype=np.float32)
+        t_dir /= max(float(np.linalg.norm(t_dir)), 1e-6)
+        cx += float(t_dir[0]) * ds
+        cy += float(t_dir[1]) * ds
+        cz += float(t_dir[2]) * ds
+        sway = math.sin(f * math.pi * 1.45) * trunk_crook * 0.45
+        p = np.array([
+            cx + lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2),
+            cy + (0.14 if i > 0 else 0.0),
+            cz + lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2),
+        ], dtype=np.float32)
+        # Keep monotonic gentle upward height despite crook
+        if p[1] < pts[-1][1] + 0.12 * ds:
+            p[1] = pts[-1][1] + 0.12 * ds
+        pts.append(p)
+        if sl_mag > 0.95:
+            th_x *= 0.92; th_z *= 0.92
+    return pts
+
+
+def apply_biophysical_crown_shyness_to_trees(
+    placed_trees: list[tuple[SpeciesTreeMesh, float, float, float, float, float]],
+    gap_pad_m: float = 0.42,
+) -> tuple[int, int]:
+    """Exact antisymmetric serpentine power-diagram Crown Shyness in Y-up coordinates (migrated from `tree_biomech.py`).
+
+    Each entry in `placed_trees` is `(tree_mesh, x_yup, z_yup, y_ground, height_m, crown_radius_m)`.
+    Carves interlocking blue-sky channels (`wave_ij == -wave_ji`) across overlapping living crowns'
+    instanced foliage `boughs` lists in-place. Returns `(n_boughs_abraded, n_pairs_checked)`.
+    """
+    n = len(placed_trees)
+    if n < 2:
+        return 0, 0
+    abraded = 0
+    pairs = 0
+    for i in range(n):
+        tr_i, xi, zi, yi, hi, ri = placed_trees[i]
+        if not tr_i.boughs or hi < 4.5:
+            continue
+        id_i = i + 1
+        planes = []
+        for j in range(n):
+            if j == i:
+                continue
+            tr_j, xj, zj, yj, hj, rj = placed_trees[j]
+            if not tr_j.boughs or hj < 4.5:
+                continue
+            dx, dz = xj - xi, zj - zi
+            dist = math.hypot(dx, dz)
+            if dist < 0.25 or dist > (ri + rj + 3.2):
+                continue
+            # Check vertical crown band overlap
+            if (yj + hj + 0.8) < (yi + hi * 0.25) or (yj + hj * 0.25) > (yi + hi + 0.8):
+                continue
+            pairs += 1
+            id_j = j + 1
+            ux, uz = dx / dist, dz / dist
+            sgn = 1.0 if id_i < id_j else -1.0
+            px_c, pz_c = -uz * sgn, ux * sgn
+            phase = ((min(id_i, id_j) * 73856093) ^ (max(id_i, id_j) * 19349663)) % 10000 * 0.0006283
+            w_frac = float(np.clip(ri / max(ri + rj, 0.5), 0.38, 0.62))
+            mid = dist * w_frac
+            planes.append((ux, uz, px_c, pz_c, sgn, phase, mid, yj + hj * 0.20, yj + hj + 1.0))
+        if not planes:
+            continue
+        kept = []
+        for b in tr_i.boughs:
+            pos = b[1]
+            rx, ry, rz = pos[0] - xi, pos[1], pos[2] - zi
+            d_own = math.hypot(rx, rz)
+            ok = True
+            if d_own > 1.1:
+                for ux, uz, px_c, pz_c, sgn, phase, mid, yb_j, yt_j in planes:
+                    if ry < yb_j or ry > yt_j:
+                        continue
+                    proj = rx * ux + rz * uz
+                    perp = rx * px_c + rz * pz_c
+                    wave = sgn * (0.34 * math.sin(perp * 0.85 + phase) + 0.14 * math.cos(perp * 1.9 - ry * 0.16 + phase * 1.7))
+                    if proj > (mid + wave - gap_pad_m):
+                        ok = False
+                        break
+            if ok:
+                kept.append(b)
+        if len(kept) >= max(8, int(0.38 * len(tr_i.boughs))):
+            abraded += len(tr_i.boughs) - len(kept)
+            tr_i.boughs = kept
+    return abraded, pairs
+
 
 @dataclass
 class SpeciesTreeMesh:
@@ -218,16 +444,22 @@ def _build_california_fan_palm(
     rads = rads * (1.0 + 0.032 * np.sin(ts * K * 3.8))
     w_chunks = [_sweep_tube(pts, rads, n_sides=20, uv_u_scale=2.0, uv_v_scale=0.65, ao_base=0.64)]
 
-    # Shaggy dried thatched frond beard hanging beneath green crown (characteristic desert Washingtonia!)
+    # Closed curved-trunk-following fibrous petiole thatch beard hugging upper Washingtonia trunk spline!
     crown = pts[-1]
-    sk_y0 = crown[1] - H * 0.20
-    sk_pts = np.stack([
-        np.full(8, crown[0], np.float32),
-        np.linspace(sk_y0, crown[1] - 0.15, 8, dtype=np.float32),
-        np.full(8, crown[2], np.float32),
-    ], axis=-1)
-    sk_r = np.linspace(r_base * 1.42, r_base * 1.15, 8, dtype=np.float32) * (1.0 + 0.09 * np.sin(np.linspace(0, 14, 8)))
-    w_chunks.append(_sweep_tube(sk_pts, sk_r, n_sides=18, uv_u_scale=2.0, uv_v_scale=1.2, ao_base=0.52, tint_rgb=(0.68, 0.56, 0.38)))
+    sk_src = pts[-7:]
+    sk_n = len(sk_src)
+    t_sk = np.linspace(0.0, 1.0, sk_n, dtype=np.float32)
+    # Taper closed cleanly into trunk radius at top and bottom (zero floating hollow open cone!)
+    sk_r = r_base * (0.88 + 0.62 * np.maximum(0.0, np.sin(t_sk * math.pi)) ** 0.72) * (1.0 + 0.08 * np.sin(t_sk * 18.0))
+    w_chunks.append(_sweep_tube(sk_src, sk_r, n_sides=18, uv_u_scale=2.0, uv_v_scale=1.2, ao_base=0.50, tint_rgb=(0.64, 0.52, 0.34)))
+    # Ring of reflexed dried hanging petiole bases tightly clasping crown neck
+    for di in range(10):
+        az_d = di * (2.0 * math.pi / 10.0) + float(rng.uniform(-0.18, 0.18))
+        ca_d, sa_d = math.cos(az_d), math.sin(az_d)
+        p_d0 = sk_src[-2] + np.array([ca_d * r_base * 0.9, 0.0, sa_d * r_base * 0.9], np.float32)
+        p_d1 = sk_src[-4] + np.array([ca_d * r_base * 1.48, -0.18, sa_d * r_base * 1.48], np.float32)
+        p_d2 = sk_src[-6] + np.array([ca_d * r_base * 1.05, -0.45, sa_d * r_base * 1.05], np.float32)
+        w_chunks.append(_sweep_tube(np.stack([p_d0, p_d1, p_d2]), np.array([0.048, 0.062, 0.025], np.float32), n_sides=6, tint_rgb=(0.56, 0.44, 0.28)))
 
     # 22 TRUE 3D elastic origami-pleated palmate fan fronds (curved spiny petiole + 18 folded accordion rays!)
     fol_chunks = []
@@ -256,7 +488,7 @@ def _build_california_fan_palm(
         f_fwd = _norm(p2 - p1)
         f_up = _norm(np.cross(side_w, f_fwd))
         fan_r = H * float(rng.uniform(0.15, 0.21))
-        n_rays = 16
+        n_rays = 18
         n_rings = 5
         P_f = np.empty(((n_rings + 1) * (n_rays + 1), 3), np.float32)
         U_f = np.empty(((n_rings + 1) * (n_rays + 1), 2), np.float32)
@@ -499,6 +731,7 @@ def build_species_tree(
     wind_vector_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
     phototropic_gap_yup: tuple[float, float, float] = (0.0, 0.0, 0.0),
     moisture_stress: float = 0.0,
+    snow_load_kg_m2: float = 0.0,
 ) -> SpeciesTreeMesh:
     """Build any of Simulature's 14 biophysical 3D trees coupled to local wind, light gap & moisture stress."""
     if species not in SUPPORTED_TREE_SPECIES:
@@ -535,7 +768,7 @@ def build_species_tree(
         "quaking_aspen":      (0.34, 0.88, 3, 0.25, 220, 0.28,  0.02, 0.04, 0.94, 0.10, True),
         "black_oak":          (0.30, 0.44, 3, 0.46, 285, 0.24,  0.02, 0.13, 1.12, 0.36, False),
         "white_alder":        (0.28, 0.54, 3, 0.38, 255, 0.28,  0.00, 0.08, 1.02, 0.28, False),
-        "weeping_willow":     (0.28, 0.46, 3, 0.50, 275, 0.16, -0.34, 0.14, 1.35, 0.34, False),
+        "weeping_willow":     (0.28, 0.46, 3, 0.50, 275, 0.16, -0.34, 0.14, 0.78, 0.34, False),
         "japanese_red_maple": (0.24, 0.36, 3, 0.52, 255, 0.18, -0.06, 0.08, 0.98, 0.42, False),
         "savanna_acacia":     (0.42, 0.56, 3, 0.66, 280, 0.28,  0.02, 0.10, 1.24, 0.30, False),
         "red_mangrove":       (0.34, 0.56, 3, 0.44, 230, 0.22, -0.04, 0.10, 1.06, 0.30, False),
@@ -558,24 +791,19 @@ def build_species_tree(
 
     n_trunk = 16 if excurrent else 9
     lean_az = float(rng.uniform(0.0, 2.0 * math.pi))
-    lean_x = math.cos(lean_az) * trunk_crook
-    lean_z = math.sin(lean_az) * trunk_crook
-    # Combined horizontal biomechanical lean from prevailing wind + light-seeking phototropism!
-    env_x = float(wind_v[0]) * 0.22 + float(gap_v[0]) * 0.14
-    env_z = float(wind_v[2]) * 0.22 + float(gap_v[2]) * 0.14
-    for i in range(n_trunk):
-        f = i / float(n_trunk - 1)
-        y = f * H * trunk_top_frac
-        sway = math.sin(f * math.pi * 1.45) * trunk_crook * 0.45
-        p = origin + np.array([
-            lean_x * (f ** 1.3) + sway * math.cos(lean_az + 1.2) + env_x * H * (f ** 1.55),
-            y * (1.0 - 0.14 * min(1.0, wind_mag) * f) - (0.14 if i == 0 else 0.0),
-            lean_z * (f ** 1.3) + sway * math.sin(lean_az + 1.2) + env_z * H * (f ** 1.55),
-        ], dtype=np.float32)
+    trunk_pts = _integrate_elastica_trunk(
+        origin, H, trunk_top_frac, r_base, n_trunk, trunk_crook, lean_az, wind_v, gap_v, species,
+        snow_load_kg_m2=snow_load_kg_m2,
+    )
+    for i, p in enumerate(trunk_pts):
         nodes_pos.append(p)
         nodes_par.append(i - 1)
         nodes_dir.append(np.array([0.0, 1.0, 0.0], dtype=np.float32) if i == 0 else _norm(p - nodes_pos[i - 1]))
         nodes_ord.append(0)
+    # Real elastic snow-load sag lowers branch droop parameter on conifers!
+    E_L_sp, rho_sp = SPECIES_WOOD_MECH.get(species, (9.0e9, 480.0))
+    if snow_load_kg_m2 > 0.0:
+        droop_w -= min(0.45, (snow_load_kg_m2 * 9.81) / (E_L_sp * 1.2e-7) * 0.08 * (rho_sp / 480.0))
 
     # 2. Palubicki-Runions 3D Light-Competition Space Colonization
     attr = _sample_crown_attractors(species, H, crown_start, crown_rad, n_attr, origin, rng)
@@ -794,7 +1022,7 @@ def build_species_tree(
                 if is_tip or (len(children[i]) == 1 and (i % 2 == 0)):
                     # Keep willow curtain aligned upright (local -Z = horizontal outward, so hanging -Y curtains point straight down!)
                     h_dir = _norm(np.array([d[0] + float(rng.uniform(-0.3, 0.3)), 0.05, d[2] + float(rng.uniform(-0.3, 0.3))], np.float32))
-                    scl = bough_scale_base * float(rng.uniform(0.95, 1.38))
+                    scl = bough_scale_base * float(rng.uniform(0.76, 1.18))
                     boughs.append((int(rng.integers(0, n_protos)), p.tolist(), _bough_quat_from_dir(h_dir, rng, roll_jitter=0.12), scl))
             elif species == "savanna_acacia":
                 # Flat horizontal umbrella plates strictly across upper table crown!

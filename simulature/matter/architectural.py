@@ -255,7 +255,7 @@ def gen_asphalt_weathered(out_dir: Path, res: int = 2048, seed: int = 101):
     # Subtle wheel-track rubber darkening & aggregate exposure contrast
     albedo = albedo * (1.0 - 0.13 * wheel_track[..., None] * (1.0 - 0.55 * exposed_stone[..., None]))
     albedo = torch.lerp(albedo, torch.tensor([0.024, 0.025, 0.028], device=DEVICE), (tar_seal * 0.84)[..., None])
-    albedo = albedo * (1.0 - 0.80 * crack_open[..., None]) * (0.62 + 0.38 * ao[..., None])
+    albedo = (albedo * (1.0 - 0.62 * crack_open[..., None])).clamp(0.022, 1.0)
 
     rough = 0.86 - 0.22 * exposed_stone - 0.11 * wheel_track * exposed_stone + 0.06 * silt_w
     rough = torch.lerp(rough, torch.full_like(rough, 0.26), tar_seal * 0.84)
@@ -402,7 +402,7 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expan
     albedo = torch.lerp(albedo, torch.tensor([0.21, 0.185, 0.148], device=DEVICE), (tannin * 0.30)[..., None])
     albedo = torch.lerp(albedo, torch.tensor([0.23, 0.215, 0.195], device=DEVICE), (spall_chip * 0.55)[..., None])
     albedo = torch.lerp(albedo, torch.tensor([0.055, 0.052, 0.046], device=DEVICE), (joint * 0.92)[..., None])
-    albedo = albedo * (1.0 - 0.48 * hairline[..., None]) * (0.60 + 0.40 * ao[..., None])
+    albedo = (albedo * (1.0 - 0.36 * hairline[..., None])).clamp(0.04, 1.0)
 
     rough = (
         0.86
@@ -489,7 +489,7 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     rain_streak = _multiscale(res, [(22, 4, 0.55), (54, 9, 0.45)], gen)
     drip_src = _periodic_blur(lip, sigma_y=max(2.0, 16.0 * px_per_mm), sigma_x=max(0.8, 3.0 * px_per_mm))
     drip_stain = _smoothstep(0.08, 0.42, drip_src) * _smoothstep(-0.2, 1.2, rain_streak) * 0.16
-    albedo = albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.52 * hairline[..., None]) * (0.54 + 0.46 * ao[..., None])
+    albedo = (albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.38 * hairline[..., None])).clamp(0.04, 1.0)
 
     rough = (0.91 - 0.22 * flatness - 0.36 * silica_glint + 0.06 * recess_w * sand_grit.clamp_min(0.0) + 0.05 * plowed_groove.clamp(0, 1)).clamp(0.42, 0.97)
     metal = torch.zeros_like(rough)
@@ -598,7 +598,7 @@ def gen_roof_gravel(out_dir: Path, res: int = 2048, seed: int = 505):
     deep_cav = 1.0 - _smoothstep(h_low - 1.0, h_low + 4.8, h_mm)
     albedo = torch.where((cid > 0)[..., None], stone_rgb, tar_rgb)
     albedo = torch.lerp(albedo, silt_rgb, (deep_cav * 0.48)[..., None])
-    albedo = albedo * (0.30 + 0.70 * ao[..., None])
+    albedo = albedo.clamp(0.04, 1.0)
 
     rough = torch.where(is_qtz | is_cht, 0.44 + 0.16 * tc[cid], 0.74 + 0.16 * tc[cid])
     rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.36))
@@ -684,7 +684,7 @@ def gen_cast_iron(out_dir: Path, res: int = 1024, seed: int = 606):
 
     # Spalled cavities expose darker inner magnetite/iron pitting beneath the flaked crust!
     surf_col = torch.lerp(surf_col, c_magnetite * 1.15, (spall * 0.55)[..., None])
-    albedo = surf_col * (1.0 - 0.50 * gas_pore[..., None]) * (0.50 + 0.50 * ao[..., None])
+    albedo = (surf_col * (1.0 - 0.38 * gas_pore[..., None])).clamp(0.022, 1.0)
 
     # Continuous physical metallic & roughness stratification (bare abraded iron = 0.96 metallic, 0.18 rgh; mill-scale = 0.46; powdery rust = 0.96!)
     ox_dielectric = (thick_crust * 0.94 + thin_patina * 0.56 + bloom_w * 0.52).clamp(0.0, 1.0)
@@ -771,7 +771,7 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
     albedo = torch.lerp(albedo, c_heavy, heavy_speck[..., None])
     shell_w = (is_shell.float() * (0.65 + 0.25 * lag_tb) + (grain_u > 0.955).float() * 0.22).clamp(0.0, 0.86)
     albedo = torch.lerp(albedo, c_shell, shell_w[..., None])
-    albedo = albedo * (0.68 + 0.32 * ao[..., None])
+    albedo = albedo.clamp(0.04, 1.0)
 
     # Individual micro-facet quartz & biotite crystal glints (breaks plastic/carved-wax wave look under raking light!)
     quartz_glint = (grain_u > 0.952).float() * (0.55 + 0.45 * crest_norm)
@@ -839,7 +839,7 @@ def gen_wood_fence_and_shakes(out_dir: Path, scratch_dir: Path, res: int = 2048,
     bevel = (1.0 - ((edge - 0.032) / 0.045).clamp(0.0, 1.0)) * (1.0 - gap)
     h_fence_mm = (f_h * 2.2 - bevel * 1.4 - gap * 9.5)
     n_fence, ao_fence = _height_to_normal_hbao(h_fence_mm, tile_mm=1900.0, normal_blur_px=0.35, hbao_strength=1.1, max_radius_mm=22.0)
-    f_col = f_col * (1.0 - 0.82 * gap[..., None]) * (0.68 + 0.32 * ao_fence[..., None])
+    f_col = (f_col * (1.0 - 0.65 * gap[..., None])).clamp(0.022, 1.0)
     f_r = (0.72 + 0.22 * f_r + 0.10 * gap).clamp(0.55, 0.96)
     _save_triplet(out_dir, "wood_fence_weathered_2k", f_col, n_fence, ao_fence, f_r, torch.zeros_like(f_r))
 
@@ -876,7 +876,7 @@ def gen_wood_fence_and_shakes(out_dir: Path, scratch_dir: Path, res: int = 2048,
     h_shake_mm = r_loc * 9.0 + s_h * 2.8 - v_gap * 8.0 - butt_drop * 6.0
     n_shake, ao_shake = _height_to_normal_hbao(h_shake_mm, tile_mm=1600.0, normal_blur_px=0.35, hbao_strength=1.15, max_radius_mm=26.0)
     ao_shake = (ao_shake * (1.0 - 0.52 * undercut_shadow) * (1.0 - 0.65 * v_gap)).clamp(0.10, 1.0)
-    s_col = s_col * (0.45 + 0.55 * ao_shake[..., None])
+    s_col = s_col.clamp(0.04, 1.0)
     s_r = (0.74 + 0.20 * s_r + 0.08 * undercut_shadow).clamp(0.58, 0.96)
     _save_triplet(out_dir, "cedar_shake_2k", s_col, n_shake, ao_shake, s_r, torch.zeros_like(s_r))
     if torch.cuda.is_available():

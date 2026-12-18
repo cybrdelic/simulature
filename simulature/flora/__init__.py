@@ -9,18 +9,18 @@ from simulature.flora.botanical_atlases import (
     make_cactus_and_plant_pbr_maps,
     make_global_tree_atlases,
 )
-from simulature.flora.crown_density import (
-    CrownDensitySpec,
-    SPECIES_CROWN_SPECS,
-    compute_crown_lai,
-)
 from simulature.flora.tree_builder import (
     EXTENDED_TREE_SPECIES,
     SIERRA_TREE_SPECIES,
+    SPECIES_CROWN_SPECS,
+    SPECIES_WOOD_MECH,
     SUPPORTED_TREE_SPECIES,
     TREE_MATERIAL_MAP,
+    CrownDensitySpec,
     SpeciesTreeMesh,
+    apply_biophysical_crown_shyness_to_trees,
     build_species_tree,
+    compute_crown_lai,
 )
 from simulature.flora.botanical_plants import (
     SUPPORTED_BOTANICAL_PLANTS,
@@ -37,7 +37,9 @@ __all__ = [
     "make_global_tree_atlases",
     "CrownDensitySpec",
     "SPECIES_CROWN_SPECS",
+    "SPECIES_WOOD_MECH",
     "compute_crown_lai",
+    "apply_biophysical_crown_shyness_to_trees",
     "SIERRA_TREE_SPECIES",
     "EXTENDED_TREE_SPECIES",
     "SUPPORTED_TREE_SPECIES",
