@@ -1,0 +1,974 @@
+"""Coupled First-Principles Geomorphology -> Microclimate -> Multi-Decade Ecological Competition Engine.
+
+THE CORE OF SIMULATURE. Replaces manual random-scatter prop placement with genuine GPU-accelerated
+ecological simulation on real-scale (1:1 m, 80-100 m) terrain basins:
+
+  1. Geomorphology & Regolith Soil-Depth PDE:
+       8-dir GPU hydraulic erosion + bedrock slope weathering/stripping (`soil_depth_m`).
+       Steep cliffs expose bare bedrock where trees cannot root; valleys/benches accumulate deep soil.
+  2. Coupled Microclimate (`simulature.climate`):
+       Terrain-deflected wind vectors (`wind_x`, `wind_y`), rainfall runoff & water-table moisture,
+       topographic horizon-raycast solar insolation, temperature lapse, and wind-drifted snowpack.
+  3. Multi-Decade GPU Competition Loop (40-160 yr):
+       - 3D Beer-Lambert PAR Light Competition: taller crowns attenuate PAR beneath them
+         (`PAR = insolation * exp(-k * LAI)`), driving shade-intolerant self-thinning,
+         shade-tolerant understory release (ferns, monstera, redwood saplings), and per-tree
+         phototropic leaning (`phototropic_gap_vec`) toward open canopy light gaps!
+       - Root-Zone Rain/Moisture Competition: living plants deplete soil moisture across their
+         root zone (`r_root ~ height`), naturally emerging arid competitive spacing in deserts/savannas
+         and dense lush riparian corridors along creeks, lagoons & wet hollows!
+       - Wind-Advected Seed Dispersal, Windthrow & Wildfire Disturbance: mature adults disperse
+         seeds downwind along local `wind_xy`; exposed ridges shear/flag crowns & generate nurse logs;
+         surface wildfire leaves thick-barked survivors, scorch heights, and dead standing snags!
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from simulature.climate.weather_fields import ClimateConfig, simulate_snowpack_accumulation, solve_climate_fields
+from simulature.terrain.uplift_hydrology import simulate_hydraulic_erosion_gpu, terrain_height_no_roots_vec
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+# ---------------------------------------------------------------------------
+# 1. Physiological Species Ecological Traits
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SpeciesTrait:
+    name: str
+    is_canopy: bool                 # True = tree/tall shrub casting canopy PAR shade; False = understory/ground flora
+    light_min: float                # minimum PAR fraction [0..1] for survival
+    light_opt: float                # optimal PAR fraction
+    light_max: float                # upper PAR tolerance (shade-loving ferns/monstera scorch in full desert sun!)
+    moist_min: float                # minimum soil moisture [0..1]
+    moist_opt: float                # optimal soil moisture
+    moist_max: float                # upper waterlogging tolerance (1.0 = aquatic/riparian/intertidal)
+    soil_min_m: float               # minimum regolith soil depth (m) needed to anchor roots
+    max_slope_deg: float            # maximum terrain slope (deg)
+    h_init_m: float                 # sapling initial height (m)
+    h_max_m: float                  # mature asymptotic height (m)
+    dbh_max_m: float                # mature trunk DBH (m)
+    growth_m_yr: float              # optimal vertical growth rate (m/yr)
+    crown_r_ratio: float            # crown radius / height
+    root_r_ratio: float             # root water-uptake radius / height
+    water_uptake: float             # peak root soil-moisture depletion strength
+    lai_peak: float                 # crown Leaf Area Index (controls Beer-Lambert shading!)
+    wind_flex: float                # susceptibility to krummholz wind-bending [0..1]
+    fire_bark_tol: float            # wildfire survival tolerance [0..1]
+    seed_range_m: float             # mean seed dispersal distance (m)
+    aquatic_only: bool = False      # e.g. water_lily_pads (floats strictly on standing water)
+    nurse_log_affinity: float = 0.0 # facilitation bonus near decaying nurse logs (ferns, fungi, redwood saplings)
+
+
+SPECIES_TRAITS: dict[str, SpeciesTrait] = {
+    # --- Canopy Trees (14 Unified Hallé-Oldeman Species) ---
+    "ponderosa_pine":      SpeciesTrait("ponderosa_pine",      True,  0.42, 0.92, 1.00, 0.16, 0.42, 0.78, 0.28, 30.0, 2.4, 22.0, 0.85, 0.34, 0.32, 0.48, 0.24, 4.6, 0.82, 0.92, 18.0),
+    "incense_cedar":       SpeciesTrait("incense_cedar",       True,  0.14, 0.62, 0.95, 0.28, 0.58, 0.88, 0.30, 28.0, 2.2, 18.5, 0.78, 0.28, 0.30, 0.42, 0.26, 5.6, 0.55, 0.54, 15.0, nurse_log_affinity=0.25),
+    "black_oak":           SpeciesTrait("black_oak",           True,  0.34, 0.84, 1.00, 0.18, 0.46, 0.76, 0.32, 27.0, 2.0, 13.5, 0.66, 0.24, 0.46, 0.54, 0.26, 4.2, 0.45, 0.60, 12.0),
+    "white_alder":         SpeciesTrait("white_alder",         True,  0.28, 0.76, 1.00, 0.52, 0.84, 1.00, 0.22, 24.0, 2.4, 14.5, 0.44, 0.38, 0.38, 0.40, 0.22, 4.0, 0.60, 0.26, 16.0),
+    "coast_redwood":       SpeciesTrait("coast_redwood",       True,  0.10, 0.75, 1.00, 0.46, 0.78, 0.95, 0.36, 29.0, 3.0, 28.0, 1.45, 0.42, 0.28, 0.44, 0.28, 6.8, 0.32, 0.90, 20.0, nurse_log_affinity=0.55),
+    "quaking_aspen":       SpeciesTrait("quaking_aspen",       True,  0.45, 0.92, 1.00, 0.34, 0.64, 0.88, 0.24, 27.0, 2.2, 14.5, 0.36, 0.34, 0.24, 0.38, 0.20, 3.4, 0.65, 0.38, 22.0),
+    "weeping_willow":      SpeciesTrait("weeping_willow",      True,  0.35, 0.85, 1.00, 0.58, 0.90, 1.00, 0.25, 22.0, 2.0, 12.5, 0.72, 0.32, 0.48, 0.45, 0.25, 4.4, 0.70, 0.28, 16.0),
+    "japanese_red_maple":  SpeciesTrait("japanese_red_maple",  True,  0.16, 0.58, 0.88, 0.36, 0.65, 0.88, 0.26, 26.0, 1.4,  8.0, 0.36, 0.16, 0.48, 0.44, 0.22, 3.8, 0.40, 0.30, 14.0),
+    "savanna_acacia":      SpeciesTrait("savanna_acacia",      True,  0.52, 0.96, 1.00, 0.08, 0.26, 0.55, 0.22, 24.0, 1.6,  9.5, 0.52, 0.18, 0.62, 0.95, 0.48, 2.8, 0.62, 0.72, 16.0),
+    "bamboo_grove":        SpeciesTrait("bamboo_grove",        True,  0.22, 0.74, 1.00, 0.52, 0.82, 0.96, 0.24, 28.0, 3.0, 10.5, 0.12, 0.55, 0.32, 0.36, 0.24, 4.2, 0.88, 0.35, 10.0),
+    "red_mangrove":        SpeciesTrait("red_mangrove",        True,  0.35, 0.88, 1.00, 0.66, 0.95, 1.00, 0.16, 18.0, 1.8,  9.0, 0.42, 0.22, 0.42, 0.46, 0.18, 4.6, 0.55, 0.20, 14.0),
+    "california_fan_palm": SpeciesTrait("california_fan_palm", True,  0.48, 0.95, 1.00, 0.24, 0.62, 0.95, 0.26, 24.0, 2.5, 14.0, 0.50, 0.24, 0.26, 0.42, 0.24, 3.0, 0.75, 0.78, 16.0),
+    "desert_joshua_tree":  SpeciesTrait("desert_joshua_tree",  True,  0.55, 0.96, 1.00, 0.015, 0.10, 0.32, 0.12, 26.0, 1.4,  6.2, 0.42, 0.09, 0.36, 0.85, 0.08, 1.6, 0.35, 0.45, 14.0),
+    # --- Biophysical Non-Woody Plants & Understory ---
+    "saguaro_cactus":      SpeciesTrait("saguaro_cactus",      True,  0.55, 0.96, 1.00, 0.015, 0.09, 0.28, 0.10, 28.0, 1.6,  6.2, 0.46, 0.08, 0.22, 0.90, 0.08, 1.2, 0.12, 0.25, 12.0),
+    "prickly_pear":        SpeciesTrait("prickly_pear",        False, 0.50, 0.95, 1.00, 0.015, 0.11, 0.36, 0.07, 30.0, 0.5,  1.1, 0.10, 0.06, 0.55, 0.85, 0.22, 0.8, 0.10, 0.30,  6.0),
+    "blue_agave":          SpeciesTrait("blue_agave",          False, 0.50, 0.95, 1.00, 0.015, 0.12, 0.38, 0.08, 32.0, 0.5,  1.1, 0.12, 0.07, 0.60, 0.85, 0.22, 0.9, 0.10, 0.35,  6.0),
+    "sagebrush":           SpeciesTrait("sagebrush",           False, 0.48, 0.92, 1.00, 0.020, 0.16, 0.48, 0.07, 34.0, 0.5,  1.2, 0.08, 0.08, 0.65, 0.80, 0.20, 1.0, 0.45, 0.25,  8.0),
+    "banana_plant":        SpeciesTrait("banana_plant",        True,  0.26, 0.72, 1.00, 0.46, 0.82, 0.98, 0.22, 26.0, 1.8,  4.4, 0.22, 0.46, 0.54, 0.42, 0.20, 3.8, 0.75, 0.15, 10.0),
+    "monstera_deliciosa":  SpeciesTrait("monstera_deliciosa",  False, 0.05, 0.36, 0.74, 0.48, 0.82, 0.98, 0.16, 29.0, 0.7,  1.4, 0.06, 0.20, 0.65, 0.38, 0.12, 1.6, 0.20, 0.10,  7.0),
+    "elephant_ear":        SpeciesTrait("elephant_ear",        False, 0.06, 0.40, 0.78, 0.50, 0.86, 1.00, 0.18, 28.0, 0.8,  1.6, 0.08, 0.24, 0.65, 0.40, 0.14, 1.8, 0.25, 0.10,  7.0),
+    "bracken_fern":        SpeciesTrait("bracken_fern",        False, 0.05, 0.36, 0.74, 0.34, 0.70, 0.96, 0.14, 30.0, 0.4,  0.9, 0.04, 0.16, 0.65, 0.35, 0.12, 1.4, 0.30, 0.45,  8.0, nurse_log_affinity=0.65),
+    "bunchgrass":          SpeciesTrait("bunchgrass",          False, 0.32, 0.88, 1.00, 0.08, 0.42, 0.82, 0.06, 36.0, 0.3,  0.6, 0.04, 0.18, 0.55, 0.55, 0.14, 0.8, 0.60, 0.70,  8.0),
+    "cattail_reeds":       SpeciesTrait("cattail_reeds",       False, 0.38, 0.88, 1.00, 0.70, 0.96, 1.00, 0.12, 16.0, 0.8,  1.5, 0.04, 0.30, 0.32, 0.35, 0.10, 1.4, 0.65, 0.40,  8.0),
+    "water_lily_pads":     SpeciesTrait("water_lily_pads",     False, 0.40, 0.90, 1.00, 0.90, 1.00, 1.00, 0.00,  8.0, 0.1,  0.2, 0.02, 0.10, 0.75, 0.20, 0.02, 0.5, 0.05, 0.00,  5.0, aquatic_only=True),
+    "wildflower_clusters": SpeciesTrait("wildflower_clusters", False, 0.48, 0.92, 1.00, 0.26, 0.56, 0.84, 0.10, 28.0, 0.3,  0.5, 0.02, 0.20, 0.55, 0.35, 0.08, 0.5, 0.45, 0.50,  8.0),
+    "toadstool_mushrooms": SpeciesTrait("toadstool_mushrooms", False, 0.02, 0.22, 0.52, 0.52, 0.82, 0.98, 0.12, 32.0, 0.1,  0.2, 0.02, 0.10, 0.40, 0.20, 0.02, 0.1, 0.05, 0.10,  4.0, nurse_log_affinity=0.90),
+    "shelf_fungi":         SpeciesTrait("shelf_fungi",         False, 0.02, 0.22, 0.55, 0.48, 0.80, 0.98, 0.08, 45.0, 0.1,  0.2, 0.02, 0.08, 0.35, 0.15, 0.01, 0.1, 0.05, 0.10,  4.0, nurse_log_affinity=0.95),
+}
+
+
+# ---------------------------------------------------------------------------
+# 2. Declarative Biome Specifications (12 Contrasting Global Biomes!)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class BiomeSpec:
+    name: str
+    title: str
+    extent_m: float
+    grid_n: int
+    erode_steps: int
+    climate: ClimateConfig
+    sun_dir_env: tuple[float, float, float]  # normalized Y-up solar vector for topographic shadows & PAR
+    canopy_species: tuple[str, ...]
+    understory_species: tuple[str, ...]
+    sim_years: int = 110
+    fire_year: int | None = None
+    water_basin_frac: float | None = None    # normalized elevation fraction for flat lake/ocean/lagoon
+    creek_mode: bool = True                  # build terrain-following sloped creek surface
+    creek_depth_m: float = 0.38
+    light_preset: str = "golden_afternoon"
+    water_attenuation_rgb: tuple[float, float, float] = (0.42, 0.78, 0.84)
+    water_attenuation_dist: float = 1.8
+    # Material tile stems mapped cleanly to Simulature CUDA packs: (dir_tag, stem)
+    ground_mat: str = "forest_duff_2k"
+    rock_mat: str = "sierra_granite_2k"
+    talus_mat: str = "sierra_granite_2k"
+    riparian_mat: str = "velvet_moss_carpet_2k"
+    bed_mat: str = "river_cobbles_2k"
+    boulder_mat: str = "sierra_granite_2k"
+    target_canopy_cap: int = 88
+    target_understory_cap: int = 240
+    has_lianas: bool = False
+
+
+BIOME_SPECS: dict[str, BiomeSpec] = {
+    # --- WAVE 1 HERO BIOMES ---
+    "yosemite_valley": BiomeSpec(
+        name="yosemite_valley", title="Yosemite Montane Watershed",
+        extent_m=88.0, grid_n=160, erode_steps=65,
+        climate=ClimateConfig(wind_dir_deg=245.0, wind_speed_ms=5.8, annual_precip_mm=980.0, mean_temp_c=11.5, cell_size_m=0.55),
+        sun_dir_env=(-0.62, 0.56, 0.55),
+        canopy_species=("ponderosa_pine", "incense_cedar", "black_oak", "white_alder"),
+        understory_species=("bracken_fern", "bunchgrass", "wildflower_clusters", "toadstool_mushrooms"),
+        sim_years=130, fire_year=92, water_basin_frac=0.14, creek_mode=True, creek_depth_m=0.45,
+        light_preset="golden_afternoon",
+        ground_mat="forest_duff_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
+        target_canopy_cap=105, target_understory_cap=240,
+    ),
+    "red_rock_desert": BiomeSpec(
+        name="red_rock_desert", title="Red Rock Sonoran-Navajo Canyon",
+        extent_m=88.0, grid_n=160, erode_steps=45,
+        climate=ClimateConfig(wind_dir_deg=220.0, wind_speed_ms=7.2, annual_precip_mm=165.0, mean_temp_c=24.5, cell_size_m=0.55),
+        sun_dir_env=(-0.72, 0.54, 0.44),
+        canopy_species=("saguaro_cactus", "desert_joshua_tree", "california_fan_palm"),
+        understory_species=("prickly_pear", "blue_agave", "sagebrush", "bunchgrass"),
+        sim_years=140, fire_year=None, water_basin_frac=None, creek_mode=False, creek_depth_m=0.0,
+        light_preset="desert_sun",
+        ground_mat="coastal_sand_2k", rock_mat="red_slickrock_2k", talus_mat="red_slickrock_2k",
+        riparian_mat="coastal_sand_2k", bed_mat="red_slickrock_2k", boulder_mat="red_slickrock_2k",
+        target_canopy_cap=46, target_understory_cap=190,
+    ),
+    "tropical_rainforest": BiomeSpec(
+        name="tropical_rainforest", title="Tropical Basalt Waterfall Rainforest",
+        extent_m=84.0, grid_n=160, erode_steps=75,
+        climate=ClimateConfig(wind_dir_deg=110.0, wind_speed_ms=4.4, annual_precip_mm=2950.0, mean_temp_c=26.5, cell_size_m=0.525),
+        sun_dir_env=(0.28, 0.86, 0.42),
+        canopy_species=("california_fan_palm", "bamboo_grove", "banana_plant", "black_oak", "white_alder"),
+        understory_species=("monstera_deliciosa", "elephant_ear", "bracken_fern", "water_lily_pads", "toadstool_mushrooms"),
+        sim_years=110, fire_year=None, water_basin_frac=0.16, creek_mode=True, creek_depth_m=0.52,
+        light_preset="tropical_canopy",
+        water_attenuation_rgb=(0.30, 0.72, 0.66), water_attenuation_dist=1.35,
+        ground_mat="broadleaf_litter_2k", rock_mat="columnar_basalt_2k", talus_mat="columnar_basalt_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="columnar_basalt_2k",
+        target_canopy_cap=120, target_understory_cap=280, has_lianas=True,
+    ),
+    "pnw_temperate_rainforest": BiomeSpec(
+        name="pnw_temperate_rainforest", title="Pacific Northwest Old-Growth Redwood Gorge",
+        extent_m=92.0, grid_n=160, erode_steps=70,
+        climate=ClimateConfig(wind_dir_deg=260.0, wind_speed_ms=6.4, annual_precip_mm=2450.0, mean_temp_c=10.2, cell_size_m=0.575),
+        sun_dir_env=(-0.48, 0.64, 0.60),
+        canopy_species=("coast_redwood", "incense_cedar", "white_alder", "japanese_red_maple"),
+        understory_species=("bracken_fern", "toadstool_mushrooms", "wildflower_clusters", "bunchgrass"),
+        sim_years=160, fire_year=None, water_basin_frac=0.13, creek_mode=True, creek_depth_m=0.48,
+        light_preset="pnw_dappled",
+        water_attenuation_rgb=(0.36, 0.74, 0.78), water_attenuation_dist=1.65,
+        ground_mat="broadleaf_litter_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
+        target_canopy_cap=115, target_understory_cap=290,
+    ),
+    # --- WAVE 2 BIOMES ---
+    "coastal_bluff": BiomeSpec(
+        name="coastal_bluff", title="California Wind-Sheared Coastal Bluff & Cove",
+        extent_m=88.0, grid_n=160, erode_steps=50,
+        climate=ClimateConfig(wind_dir_deg=255.0, wind_speed_ms=14.5, annual_precip_mm=560.0, coastal_salinity=0.92, mean_temp_c=15.0, cell_size_m=0.55),
+        sun_dir_env=(-0.66, 0.50, 0.56),
+        canopy_species=("ponderosa_pine", "black_oak"),
+        understory_species=("sagebrush", "bunchgrass", "blue_agave", "wildflower_clusters"),
+        sim_years=110, fire_year=None, water_basin_frac=0.19, creek_mode=False, creek_depth_m=0.0,
+        light_preset="golden_afternoon",
+        water_attenuation_rgb=(0.24, 0.68, 0.80), water_attenuation_dist=1.9,
+        ground_mat="coastal_sand_2k", rock_mat="coastal_sandstone_2k", talus_mat="coastal_sandstone_2k",
+        riparian_mat="coastal_sand_2k", bed_mat="coastal_sand_2k", boulder_mat="coastal_sandstone_2k",
+        target_canopy_cap=52, target_understory_cap=200,
+    ),
+    "arctic_tundra_fjord": BiomeSpec(
+        name="arctic_tundra_fjord", title="Arctic Permafrost Headland & Calving Glacier Fjord",
+        extent_m=92.0, grid_n=160, erode_steps=45,
+        climate=ClimateConfig(wind_dir_deg=315.0, wind_speed_ms=12.0, annual_precip_mm=680.0, mean_temp_c=-3.5, cell_size_m=0.575),
+        sun_dir_env=(-0.78, 0.30, 0.55),
+        canopy_species=("quaking_aspen", "ponderosa_pine"),
+        understory_species=("bunchgrass", "sagebrush"),
+        sim_years=95, fire_year=None, water_basin_frac=0.22, creek_mode=False, creek_depth_m=0.0,
+        light_preset="arctic_low",
+        water_attenuation_rgb=(0.18, 0.46, 0.68), water_attenuation_dist=2.4,
+        ground_mat="alpine_snow_crust_2k", rock_mat="columnar_basalt_2k", talus_mat="glacial_blue_ice_2k",
+        riparian_mat="alpine_snow_crust_2k", bed_mat="river_cobbles_2k", boulder_mat="glacial_blue_ice_2k",
+        target_canopy_cap=28, target_understory_cap=110,
+    ),
+    "savanna_steppe": BiomeSpec(
+        name="savanna_steppe", title="East African Acacia Savanna & Granite Kopje",
+        extent_m=96.0, grid_n=160, erode_steps=42,
+        climate=ClimateConfig(wind_dir_deg=140.0, wind_speed_ms=7.8, annual_precip_mm=440.0, mean_temp_c=25.8, cell_size_m=0.60),
+        sun_dir_env=(-0.74, 0.42, 0.52),
+        canopy_species=("savanna_acacia",),
+        understory_species=("bunchgrass", "blue_agave", "sagebrush"),
+        sim_years=125, fire_year=85, water_basin_frac=0.10, creek_mode=False, creek_depth_m=0.0,
+        light_preset="desert_sun",
+        water_attenuation_rgb=(0.55, 0.52, 0.36), water_attenuation_dist=0.95,
+        ground_mat="mudflat_clay_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
+        riparian_mat="mudflat_clay_2k", bed_mat="mudflat_clay_2k", boulder_mat="sierra_granite_2k",
+        target_canopy_cap=38, target_understory_cap=260,
+    ),
+    "mangrove_karst_wetland": BiomeSpec(
+        name="mangrove_karst_wetland", title="Intertidal Mangrove & Karst Travertine Lagoon",
+        extent_m=84.0, grid_n=160, erode_steps=40,
+        climate=ClimateConfig(wind_dir_deg=165.0, wind_speed_ms=5.2, annual_precip_mm=2100.0, coastal_salinity=0.72, mean_temp_c=27.2, cell_size_m=0.525),
+        sun_dir_env=(0.40, 0.80, 0.44),
+        canopy_species=("red_mangrove", "california_fan_palm"),
+        understory_species=("cattail_reeds", "water_lily_pads", "bracken_fern"),
+        sim_years=105, fire_year=None, water_basin_frac=0.30, creek_mode=False, creek_depth_m=0.0,
+        light_preset="tropical_canopy",
+        water_attenuation_rgb=(0.34, 0.64, 0.52), water_attenuation_dist=1.25,
+        ground_mat="mudflat_clay_2k", rock_mat="karst_travertine_2k", talus_mat="karst_travertine_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="coastal_sand_2k", boulder_mat="karst_travertine_2k",
+        target_canopy_cap=68, target_understory_cap=200,
+    ),
+    # --- WAVE 3 BIOMES ---
+    "volcanic_basalt_field": BiomeSpec(
+        name="volcanic_basalt_field", title="Volcanic Pahoehoe Caldera & Columnar Rim",
+        extent_m=88.0, grid_n=160, erode_steps=35,
+        climate=ClimateConfig(wind_dir_deg=200.0, wind_speed_ms=9.0, annual_precip_mm=620.0, mean_temp_c=16.0, cell_size_m=0.55),
+        sun_dir_env=(-0.70, 0.48, 0.52),
+        canopy_species=("ponderosa_pine", "california_fan_palm"),
+        understory_species=("bracken_fern", "bunchgrass", "sagebrush"),
+        sim_years=80, fire_year=None, water_basin_frac=0.14, creek_mode=False, creek_depth_m=0.0,
+        light_preset="golden_afternoon",
+        water_attenuation_rgb=(0.30, 0.66, 0.72), water_attenuation_dist=1.5,
+        ground_mat="pahoehoe_lava_2k", rock_mat="columnar_basalt_2k", talus_mat="columnar_basalt_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="columnar_basalt_2k", boulder_mat="columnar_basalt_2k",
+        target_canopy_cap=30, target_understory_cap=140,
+    ),
+    "alpine_cirque": BiomeSpec(
+        name="alpine_cirque", title="High-Sierra Glacial Cirque & Turquoise Tarn",
+        extent_m=92.0, grid_n=160, erode_steps=60,
+        climate=ClimateConfig(wind_dir_deg=270.0, wind_speed_ms=11.5, annual_precip_mm=1150.0, mean_temp_c=2.5, cell_size_m=0.575),
+        sun_dir_env=(-0.60, 0.52, 0.61),
+        canopy_species=("ponderosa_pine", "quaking_aspen"),
+        understory_species=("bunchgrass", "wildflower_clusters"),
+        sim_years=110, fire_year=None, water_basin_frac=0.18, creek_mode=True, creek_depth_m=0.40,
+        light_preset="winter_crisp",
+        water_attenuation_rgb=(0.24, 0.72, 0.88), water_attenuation_dist=2.2,
+        ground_mat="alpine_snow_crust_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
+        target_canopy_cap=42, target_understory_cap=150,
+    ),
+    "alluvial_meander": BiomeSpec(
+        name="alluvial_meander", title="Alluvial Meandering Floodplain & Willow Oxbow",
+        extent_m=88.0, grid_n=160, erode_steps=55,
+        climate=ClimateConfig(wind_dir_deg=230.0, wind_speed_ms=5.0, annual_precip_mm=1050.0, mean_temp_c=14.5, cell_size_m=0.55),
+        sun_dir_env=(-0.65, 0.50, 0.57),
+        canopy_species=("weeping_willow", "white_alder", "quaking_aspen", "black_oak"),
+        understory_species=("cattail_reeds", "water_lily_pads", "wildflower_clusters", "bunchgrass"),
+        sim_years=115, fire_year=None, water_basin_frac=0.22, creek_mode=True, creek_depth_m=0.46,
+        light_preset="golden_afternoon",
+        water_attenuation_rgb=(0.44, 0.66, 0.56), water_attenuation_dist=1.3,
+        ground_mat="broadleaf_litter_2k", rock_mat="coastal_sandstone_2k", talus_mat="river_cobbles_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="river_cobbles_2k",
+        target_canopy_cap=72, target_understory_cap=240,
+    ),
+    "urban_street_courtyard": BiomeSpec(
+        name="urban_street_courtyard", title="Urban Asphalt Street, Courtyard & Street Trees",
+        extent_m=48.0, grid_n=144, erode_steps=0,
+        climate=ClimateConfig(wind_dir_deg=245.0, wind_speed_ms=4.5, annual_precip_mm=780.0, mean_temp_c=17.0, cell_size_m=0.333),
+        sun_dir_env=(-0.62, 0.58, 0.52),
+        canopy_species=("japanese_red_maple", "quaking_aspen"),
+        understory_species=("wildflower_clusters", "bunchgrass"),
+        sim_years=45, fire_year=None, water_basin_frac=None, creek_mode=False, creek_depth_m=0.0,
+        light_preset="clear_day",
+        ground_mat="asphalt_weathered_2k", rock_mat="ashlar_limestone_2k", talus_mat="cobblestone_pavers_2k",
+        riparian_mat="concrete_broom_2k", bed_mat="asphalt_weathered_2k", boulder_mat="ashlar_limestone_2k",
+        target_canopy_cap=14, target_understory_cap=48,
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# 3. Simulated Biome Individual & World State Data Structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PlantIndividual:
+    species: str
+    is_canopy: bool
+    x: float
+    z: float
+    y_ground: float
+    height_m: float
+    dbh_m: float
+    age_yr: float
+    alive: bool
+    local_wind_xz: tuple[float, float]
+    phototropic_gap_xz: tuple[float, float]
+    moisture_stress: float
+    light_received: float
+    char_h_m: float = 0.0
+    is_nurse_log: bool = False
+    seed: int = 1
+
+
+@dataclass
+class BiomeSimState:
+    spec: BiomeSpec
+    season: str
+    extent_m: float
+    height_m: np.ndarray            # (ny, nx) Y-up metric terrain elevation
+    soil_depth_m: np.ndarray        # (ny, nx) regolith soil thickness (m)
+    slope_deg: np.ndarray           # (ny, nx) terrain slope (deg)
+    flow_accum: np.ndarray          # (ny, nx) hydraulic drainage accumulation
+    water_depth_m: np.ndarray       # (ny, nx) hydraulic surface water depth
+    water_mask: np.ndarray          # (ny, nx) active open water mask [0..1]
+    wind_x: np.ndarray              # (ny, nx) terrain-deflected wind X (m/s)
+    wind_z: np.ndarray              # (ny, nx) terrain-deflected wind Z (m/s)
+    gust_exposure: np.ndarray       # (ny, nx) normalized gust exposure
+    insolation: np.ndarray          # (ny, nx) topographic solar irradiance [0..1]
+    soil_moisture_base: np.ndarray  # (ny, nx) pre-competition hydrological soil moisture [0..1]
+    soil_moisture_eff: np.ndarray   # (ny, nx) post-competition available moisture after root uptake [0..1]
+    par_ground: np.ndarray          # (ny, nx) Beer-Lambert canopy-shaded ground PAR [0..1]
+    canopy_lai: np.ndarray          # (ny, nx) spatial canopy Leaf Area Index
+    snow_mask: np.ndarray | None    # (ny, nx) winter/alpine snowpack [0..1]
+    wildfire_scar: np.ndarray | None
+    individuals: list[PlantIndividual]
+    metrics: dict[str, float | int | dict] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# 4. Geomorphology & Regolith Soil-Depth PDE
+# ---------------------------------------------------------------------------
+
+def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str, np.ndarray]:
+    """Generate real-scale (1:1 m) biome geomorphology via hydraulic erosion + regolith soil-depth PDE."""
+    nx = ny = spec.grid_n
+    L = spec.extent_m
+    xs = np.linspace(-0.5 * L, 0.5 * L, nx, dtype=np.float32)
+    zs = np.linspace(-0.5 * L, 0.5 * L, ny, dtype=np.float32)
+    X, Z = np.meshgrid(xs, zs)
+    u = X / (0.5 * L)
+    v = Z / (0.5 * L)
+
+    rng = np.random.default_rng(seed)
+    fbm = np.zeros((ny, nx), dtype=np.float32)
+    for freq, amp in ((2.0, 1.0), (4.5, 0.52), (9.0, 0.25), (19.0, 0.12)):
+        px = float(rng.uniform(0, 2 * math.pi))
+        pz = float(rng.uniform(0, 2 * math.pi))
+        ang = float(rng.uniform(0, math.pi))
+        xr = u * math.cos(ang) - v * math.sin(ang)
+        zr = u * math.sin(ang) + v * math.cos(ang)
+        fbm += amp * np.sin(xr * freq * math.pi + px) * np.cos(zr * freq * math.pi + pz)
+    fbm /= max(float(fbm.std()), 1e-4)
+
+    b = spec.name
+    if b == "yosemite_valley":
+        H0 = terrain_height_no_roots_vec(X, Z + 12.0) + 0.55 * fbm
+    elif b == "red_rock_desert":
+        # Monumental stepped Navajo sandstone canyon mesas flanking a sinuous dry sandy arroyo & dune benches!
+        arroyo_c = 0.16 * np.sin(v * 2.8 + 0.4) - 0.08 * np.cos(v * 5.2)
+        d_arr = np.abs(u - arroyo_c)
+        # Stepped canyon walls rising crisply on left & right flanks (stratified horizontal sandstone benches!)
+        wall_raw = np.clip((d_arr - 0.34) / 0.48, 0.0, 1.0)
+        mesa = 15.5 * (wall_raw ** 1.45) + 1.15 * np.sin(wall_raw * math.pi * 5.0) * (wall_raw * (1.0 - wall_raw) * 4.0)
+        # Shallow dry sandy wash incised down canyon center + sweeping wind-sculpted sand apron!
+        wash = -1.65 * np.exp(-((d_arr / 0.10) ** 2.2))
+        dunes = 0.85 * np.sin((u * 4.5 + v * 2.2) * math.pi) * (1.0 - wall_raw)
+        H0 = mesa + wash + dunes + (0.45 + 0.95 * wall_raw) * fbm
+    elif b == "tropical_rainforest":
+        # Dramatic stepped basalt waterfall gorge plunging into a deep emerald plunge-pool & lush humid riverbanks!
+        chan_c = 0.14 * np.sin(v * 2.6 - 0.3)
+        d_ch = np.abs(u - chan_c)
+        # Upper cliff bench at v < -0.22 plunging over stepped basalt waterfall ledges into lower valley basin!
+        step1 = 6.2 * 0.5 * (1.0 + np.tanh((-v - 0.25) / 0.09))
+        step2 = 3.8 * 0.5 * (1.0 + np.tanh((-v + 0.08) / 0.11))
+        gorge_walls = 9.5 * (np.clip((d_ch - 0.16) / 0.72, 0.0, 1.0) ** 1.35)
+        plunge = -2.2 * np.exp(-(((u - chan_c) / 0.24) ** 2 + ((v - 0.32) / 0.26) ** 2))
+        H0 = step1 + step2 + gorge_walls + plunge + 1.15 * fbm
+    elif b == "pnw_temperate_rainforest":
+        # Deep mossy old-growth redwood ravine with broad alluvial terraces flanking a clear meandering salmon creek!
+        creek_c = 0.20 * np.sin(v * 2.4 + 0.5)
+        d_cr = np.abs(u - creek_c)
+        terrace = 10.5 * (np.clip((d_cr - 0.14) / 0.78, 0.0, 1.0) ** 1.35)
+        creek_cut = -1.8 * np.exp(-((d_cr / 0.11) ** 2.2))
+        slope_tilt = 2.4 * (-v)
+        H0 = terrace + creek_cut + slope_tilt + 0.95 * fbm
+    elif b == "coastal_bluff":
+        cliff_edge = 0.06 + 0.16 * np.sin(u * 2.5 + 0.4) + 0.06 * np.cos(u * 5.6 - 0.7)
+        d_cl = v - cliff_edge
+        bluff_raw = 0.5 * (1.0 + np.tanh(d_cl / 0.085))
+        strata = 0.65 * np.sin(bluff_raw * math.pi * 4.0) * (bluff_raw * (1.0 - bluff_raw) * 4.0)
+        beach = 2.6 * np.clip((d_cl + 0.38) / 0.48, -0.5, 1.0) * (1.0 - bluff_raw)
+        arroyo = -2.2 * np.exp(-((u - 0.15 * np.sin(v * 2.8)) ** 2) / 0.045) * np.clip((d_cl + 0.05) * 2.5, 0.0, 1.0)
+        H0 = 12.2 * bluff_raw + strata + beach + arroyo + (0.30 + 0.85 * bluff_raw) * fbm
+    elif b == "arctic_tundra_fjord":
+        # Glacial U-fjord water channel flanked by permafrost tundra headland & steep calving ice wall!
+        fjord = -3.8 * np.exp(-(((u + 0.10 * np.sin(v * 2.5)) / 0.36) ** 2.4)) * np.clip((v + 0.45) * 1.8, 0.0, 1.0)
+        headland = 9.5 * np.clip((np.abs(u) - 0.25) / 0.65, 0.0, 1.0) ** 1.35
+        glacier_wall = 11.5 * 0.5 * (1.0 + np.tanh((-v - 0.34 + 0.10 * np.sin(u * 4.2)) / 0.07))
+        H0 = headland + glacier_wall + fjord + 0.95 * fbm
+    elif b == "savanna_steppe":
+        # Broad gently rolling golden steppe with a weathered granite kopje outcrop & seasonal watering pan!
+        kopje = 9.5 * np.exp(-(((u + 0.36) / 0.24) ** 2 + ((v + 0.28) / 0.22) ** 2) ** 1.3)
+        pan = -1.35 * np.exp(-(((u - 0.28) / 0.22) ** 2 + ((v - 0.26) / 0.20) ** 2))
+        H0 = 1.6 * (u * 0.3 - v * 0.4) + kopje + pan + 0.72 * fbm
+    elif b == "mangrove_karst_wetland":
+        # Shallow turquoise tidal lagoon rimmed by raised karst travertine ledges & muddy intertidal mangrove shoals!
+        lagoon = -2.8 * np.exp(-(((u - 0.08 * np.sin(v * 3.0)) / 0.46) ** 2.2))
+        karst_rim = 7.8 * np.clip((np.hypot(u * 0.9, v * 0.85) - 0.52) / 0.45, 0.0, 1.0) ** 1.25
+        H0 = karst_rim + lagoon + 0.55 * fbm
+    elif b == "volcanic_basalt_field":
+        # Collapsed volcanic caldera rim + ropy pahoehoe lava terrace + crater lake basin!
+        r_cal = np.hypot(u * 0.92, (v + 0.08) * 0.92)
+        rim = 13.5 * np.exp(-(((r_cal - 0.64) / 0.24) ** 2))
+        crater = -2.8 * np.exp(-((r_cal / 0.34) ** 2.4))
+        H0 = rim + crater + 0.95 * fbm
+    elif b == "alpine_cirque":
+        r_c = np.sqrt((u * 0.95) ** 2 + ((v - 0.25) * 0.85) ** 2)
+        bowl = 16.5 * np.clip(r_c, 0.0, 1.5) ** 1.45 * (0.45 + 0.55 * np.clip(v + 0.55, 0.0, 1.0))
+        spurs = 3.2 * np.abs(np.sin(np.arctan2(v - 0.25, u) * 3.0 + 0.7)) * np.clip(r_c, 0.0, 1.2)
+        H0 = bowl + spurs + 1.65 * fbm
+    elif b == "alluvial_meander":
+        meander = 0.28 * np.sin(u * 3.1 + 0.3) + 0.12 * np.sin(u * 6.4 - 0.8)
+        d_ch = np.abs(v - meander)
+        valley = 3.2 * (v * v) - 1.85 * np.exp(-((d_ch / 0.12) ** 2.4))
+        oxbow = -0.95 * np.exp(-(((u + 0.35) ** 2 + (v + 0.38) ** 2) / 0.04))
+        H0 = valley + oxbow + 0.55 * fbm
+    else:  # urban_street_courtyard
+        in_road = np.abs(u) <= 0.34
+        road_crown = 0.08 * np.maximum(0.0, 1.0 - (u / 0.34) ** 2) * in_road
+        curb = 0.16 * 0.5 * (1.0 + np.tanh((np.abs(u) - 0.34) / 0.015))
+        H0 = (road_crown + curb).astype(np.float32)
+
+    dx = L / float(max(nx - 1, 1))
+    if spec.erode_steps > 0:
+        hyd = simulate_hydraulic_erosion_gpu(H0.astype(np.float32), dx, dx, steps=spec.erode_steps)
+    else:
+        Hf = H0.astype(np.float32)
+        hyd = {"height_m": Hf, "water_depth_m": np.zeros_like(Hf), "flow_accum": np.zeros_like(Hf), "sediment_m": np.zeros_like(Hf)}
+
+    H = hyd["height_m"]
+    H = (H - float(H.min())).astype(np.float32)  # Ground minimum cleanly at Y=0.0 m
+    hyd["height_m"] = H
+
+    # Regolith Soil-Depth PDE: bedrock weathering balanced by steep-slope creep stripping + sediment deposition!
+    gy, gx = np.gradient(H, dx, dx)
+    slope_tan = np.hypot(gx, gy)
+    slope_deg = np.degrees(np.arctan(slope_tan)).astype(np.float32)
+    # Steep rock faces (>28 deg) strip regolith to bare bedrock (<0.05 m); valley floors & alluvial sediment build deep soil!
+    precip_w = float(np.clip(spec.climate.annual_precip_mm / 1000.0, 0.18, 2.2))
+    sed = hyd["sediment_m"]
+    sed_n = sed / max(float(np.quantile(sed, 0.95)), 1e-4)
+    # Bare bedrock cliff exclusion + smooth diffusive soil-mantle thickening in concavities!
+    lap_h = (np.roll(H, 1, 0) + np.roll(H, -1, 0) + np.roll(H, 1, 1) + np.roll(H, -1, 1) - 4.0 * H) / (dx * dx)
+    concav = np.clip(lap_h * 4.0, -0.4, 0.8)
+    soil_raw = (0.65 * precip_w * np.exp(-((slope_deg / 24.5) ** 2.4)) + 0.45 * np.clip(sed_n, 0.0, 1.5) + 0.35 * concav)
+    if b == "urban_street_courtyard":
+        # Paved asphalt road has zero soil; tree-pit planters on sidewalks have fertile soil!
+        soil_raw = np.where((np.abs(u) > 0.38) & (np.abs(u) < 0.56), 0.75, 0.0)
+    elif b in ("red_rock_desert", "volcanic_basalt_field"):
+        soil_raw = soil_raw * 0.55
+    soil_depth_m = np.clip(soil_raw, 0.0, 2.2).astype(np.float32)
+
+    hyd["slope_deg"] = slope_deg
+    hyd["soil_depth_m"] = soil_depth_m
+    hyd["cell_dx"] = np.array(dx, dtype=np.float32)
+    return hyd
+
+
+# ---------------------------------------------------------------------------
+# 5. Topographic Solar Horizon Shadowing & Coupled Ecological Competition Loop
+# ---------------------------------------------------------------------------
+
+def _compute_topographic_insolation(H_t: torch.Tensor, dx: float, sun_dir_yup: tuple[float, float, float]) -> torch.Tensor:
+    """Compute physical solar irradiance [0..1] combining slope cosine incidence AND horizon ray-marching shadows!"""
+    sx, sy, sz = sun_dir_yup
+    sln = max(math.sqrt(sx * sx + sy * sy + sz * sz), 1e-5)
+    sx, sy, sz = sx / sln, max(0.18, sy / sln), sz / sln
+    ny, nx = H_t.shape
+    Hp = F.pad(H_t[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    dh_dx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * dx)
+    dh_dz = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * dx)
+    inv_n = torch.rsqrt(dh_dx * dh_dx + dh_dz * dh_dz + 1.0)
+    nx_t, ny_t, nz_t = -dh_dx * inv_n, inv_n, -dh_dz * inv_n
+    ndotl = (nx_t * sx + ny_t * sy + nz_t * sz).clamp(0.0, 1.0)
+
+    # March 18 steps toward the sun across terrain heightfield to capture real canyon/ridge topographic shading!
+    horiz_h = math.hypot(sx, sz)
+    shaded = torch.zeros_like(H_t)
+    if horiz_h > 0.05:
+        ux, uz = sx / horiz_h, sz / horiz_h
+        tan_el = sy / horiz_h
+        y_g = torch.arange(ny, device=H_t.device, dtype=torch.float32)[:, None]
+        x_g = torch.arange(nx, device=H_t.device, dtype=torch.float32)[None, :]
+        for step_k in (2, 4, 7, 11, 16, 22, 30, 40):
+            qx = (x_g + ux * step_k).clamp(0, nx - 1).long()
+            qz = (y_g + uz * step_k).clamp(0, ny - 1).long()
+            h_ray = H_t + (step_k * dx) * tan_el
+            blocked = (H_t[qz, qx] - h_ray) / max(dx * 2.0, 0.5)
+            shaded = torch.maximum(shaded, torch.sigmoid(blocked * 3.5) * (H_t[qz, qx] > h_ray).float())
+
+    # Direct sun + 24% diffuse sky hemisphere light (real forests & canyons still receive sky dome light in shadow!)
+    direct = ndotl * (1.0 - 0.82 * shaded)
+    return (0.24 + 0.76 * direct).clamp(0.18, 1.0)
+
+
+def simulate_biome_ecology(
+    biome_name: str,
+    *,
+    season: str = "summer",
+    seed: int = 2027,
+    sim_years_override: int | None = None,
+) -> BiomeSimState:
+    """Run Simulature's full coupled Geomorphology -> Microclimate -> Multi-Decade Ecological Competition loop."""
+    if biome_name not in BIOME_SPECS:
+        raise ValueError(f"Unknown biome {biome_name!r}; expected one of {list(BIOME_SPECS)}")
+    spec = BIOME_SPECS[biome_name]
+    rng = np.random.default_rng(seed)
+
+    # 1. Geomorphology & Regolith Soil-Depth PDE (1:1 m scale)
+    hyd = generate_biome_geomorphology(spec, seed=seed)
+    H = hyd["height_m"]
+    soil_depth = hyd["soil_depth_m"]
+    slope_deg = hyd["slope_deg"]
+    flow_accum = hyd["flow_accum"]
+    water_depth = hyd["water_depth_m"]
+    dx = float(hyd["cell_dx"])
+    ny, nx = H.shape
+    L = spec.extent_m
+    half = 0.5 * L
+
+    # 2. Coupled GPU Microclimate Fields (`wind_xy`, `soil_moisture`, `gust_exposure`, `insolation`, `snow`)
+    clim_cfg = ClimateConfig(
+        wind_dir_deg=spec.climate.wind_dir_deg,
+        wind_speed_ms=spec.climate.wind_speed_ms,
+        annual_precip_mm=spec.climate.annual_precip_mm,
+        coastal_salinity=spec.climate.coastal_salinity,
+        mean_temp_c=spec.climate.mean_temp_c + (-7.5 if season == "winter" else (2.5 if season == "summer" else 0.0)),
+        years=40.0,
+        cell_size_m=dx,
+    )
+    clim = solve_climate_fields(H, clim_cfg, runoff_steps=56)
+    wind_x = clim["wind_x"].detach().cpu().numpy().astype(np.float32)
+    wind_z = clim["wind_y"].detach().cpu().numpy().astype(np.float32)
+    gust = clim["gust_exposure"].detach().cpu().numpy().astype(np.float32)
+    moist_clim = clim["soil_moisture"].detach().cpu().numpy().astype(np.float32)
+
+    H_t = torch.as_tensor(H, device=DEVICE, dtype=torch.float32)
+    insol_t = _compute_topographic_insolation(H_t, dx, spec.sun_dir_env)
+    insolation = insol_t.detach().cpu().numpy().astype(np.float32)
+
+    # Identify open standing/flowing water bodies (creek thalweg + basin water table!)
+    h_min, h_max = float(H.min()), float(H.max())
+    h_norm = (H - h_min) / max(h_max - h_min, 1e-4)
+    water_mask = np.zeros((ny, nx), dtype=np.float32)
+    if spec.water_basin_frac is not None:
+        water_mask = np.maximum(water_mask, np.clip((spec.water_basin_frac - h_norm) / 0.025, 0.0, 1.0))
+    if spec.creek_mode:
+        fl_q = max(float(np.quantile(flow_accum, 0.94)), 1e-4)
+        wd_q = max(float(np.quantile(water_depth, 0.96)), 1e-4)
+        chan = ((flow_accum / fl_q > 0.62) | (water_depth / wd_q > 0.68)) & (h_norm < 0.66) & (slope_deg < 24.0)
+        water_mask = np.maximum(water_mask, chan.astype(np.float32))
+
+    # Couple groundwater capillary fringe from open water into `soil_moisture_base`!
+    wm_t = torch.as_tensor(water_mask, device=DEVICE, dtype=torch.float32)
+    # Capillary water-table diffusion ~6 m outward from creeks/shores!
+    k_r = max(3, int(round(6.0 / dx)))
+    ax_k = torch.arange(-k_r, k_r + 1, device=DEVICE, dtype=torch.float32)
+    gk = torch.exp(-0.5 * (ax_k / (k_r * 0.42)) ** 2); gk = gk / gk.sum()
+    wt_halo = F.conv2d(F.pad(wm_t[None, None], (k_r, k_r, 0, 0), mode="replicate"), gk.view(1, 1, 1, -1))
+    wt_halo = F.conv2d(F.pad(wt_halo, (0, 0, k_r, k_r), mode="replicate"), gk.view(1, 1, -1, 1))[0, 0]
+    wt_halo = (wt_halo / wt_halo.max().clamp_min(1e-4)).clamp(0.0, 1.0) if float(wm_t.max().item()) > 0.1 else torch.zeros_like(wm_t)
+
+    # First-principles Budyko (1974) ecohydrological wetness equilibrium W = P / sqrt(P^2 + PET^2)
+    # coupled to GPU topographic runoff/wetness pattern `moist_clim` & open-water capillary fringe `wt_halo`!
+    p_mm = max(float(spec.climate.annual_precip_mm), 40.0)
+    pet_mm = max(360.0, 58.9 * max(3.0, float(spec.climate.mean_temp_c) + 4.0))
+    w_budyko = p_mm / math.sqrt(p_mm * p_mm + pet_mm * pet_mm)  # ~0.10 desert, ~0.24 savanna, ~0.73 yosemite, ~0.85 tropical, ~0.94 PNW!
+    mc_t = torch.as_tensor(moist_clim, device=DEVICE, dtype=torch.float32)
+    mc_rel = (mc_t / mc_t.mean().clamp_min(1e-3)).clamp(0.35, 2.2)
+    # Evaporative topographic insolation dries south-facing cliffs while shaded hollows & water tables stay wet!
+    moist_base_t = (w_budyko * (0.45 + 0.55 * mc_rel) * (1.0 - 0.28 * (insol_t - 0.5)) + wt_halo * 0.52).clamp(0.02, 0.98)
+    soil_moisture_base = moist_base_t.detach().cpu().numpy().astype(np.float32)
+    precip_scale = w_budyko
+
+    # Optional coupled winter / arctic / alpine snowpack
+    snow_mask = None
+    if season == "winter" or biome_name in ("arctic_tundra_fjord", "alpine_cirque"):
+        snow_depth = 0.85 if biome_name == "arctic_tundra_fjord" else (0.72 if season == "winter" else 0.42)
+        sn_out = simulate_snowpack_accumulation(
+            H, wind_dir_deg=spec.climate.wind_dir_deg, wind_speed_ms=spec.climate.wind_speed_ms,
+            snowfall_m=snow_depth, cell_size_m=dx,
+        )
+        snow_mask = sn_out["snow_mask"].detach().cpu().numpy().astype(np.float32)
+
+    # Precompute GPU coordinate grid `(ny, nx)` in world meters for vectorized Beer-Lambert light & root moisture depletion!
+    gx_t = torch.linspace(-half, half, nx, device=DEVICE, dtype=torch.float32)[None, :].expand(ny, nx)
+    gz_t = torch.linspace(-half, half, ny, device=DEVICE, dtype=torch.float32)[:, None].expand(ny, nx)
+
+    # Helper to sample a 2D numpy field at world `(x, z)`
+    def _samp(arr: np.ndarray, x: float, z: float) -> float:
+        ix = int(np.clip((x / L + 0.5) * (nx - 1), 0, nx - 1))
+        iz = int(np.clip((z / L + 0.5) * (ny - 1), 0, ny - 1))
+        return float(arr[iz, ix])
+
+    def _niche_fitness(tr: SpeciesTrait, par_v: float, moist_v: float, soil_v: float, sl_v: float, wm_v: float, nlog_v: float) -> float:
+        if tr.aquatic_only:
+            return 1.0 if wm_v > 0.55 and sl_v < tr.max_slope_deg else 0.0
+        # Intertidal red_mangrove can root right in shallow standing water!
+        if wm_v > 0.48 and tr.name not in ("red_mangrove", "cattail_reeds"):
+            return 0.0
+        if soil_v < tr.soil_min_m or sl_v > tr.max_slope_deg:
+            return 0.0
+        # Light suitability curve (hard cutoff below light_min, smooth bell around light_opt, scorch above light_max)
+        if par_v < tr.light_min * 0.75:
+            return 0.0
+        if par_v <= tr.light_opt:
+            f_l = float(np.clip((par_v - tr.light_min * 0.75) / max(tr.light_opt - tr.light_min * 0.75, 0.05), 0.0, 1.0))
+        else:
+            f_l = float(np.clip(1.0 - max(0.0, par_v - tr.light_opt) / max(tr.light_max - tr.light_opt + 0.15, 0.15), 0.05, 1.0))
+        # Moisture suitability curve (hard drought/flood cutoffs!)
+        m_eff = min(1.0, moist_v + tr.nurse_log_affinity * 0.24 * nlog_v)
+        if m_eff < tr.moist_min * 0.72 or m_eff > tr.moist_max + 0.06:
+            return 0.0
+        if m_eff <= tr.moist_opt:
+            f_m = float(np.clip((m_eff - tr.moist_min * 0.72) / max(tr.moist_opt - tr.moist_min * 0.72, 0.04), 0.0, 1.0))
+        else:
+            f_m = float(np.clip(1.0 - (m_eff - tr.moist_opt) / max(tr.moist_max - tr.moist_opt + 0.10, 0.10), 0.10, 1.0))
+        return f_l * f_m * (1.0 + tr.nurse_log_affinity * nlog_v)
+
+    # 3. Multi-Decade GPU Coupled Ecological Competition Loop!
+    #    State rows for canopy plants: [x, z, sp_idx, h, dbh, age, alive, char_h, nurse_log, stress_acc, seed]
+    canopy_pool = [SPECIES_TRAITS[s] for s in spec.canopy_species]
+    plants: list[list[float]] = []
+    nurse_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    lai_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    uptake_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    par_grid_t = insol_t.clone()
+    moist_eff_t = moist_base_t.clone()
+    wildfire_scar: np.ndarray | None = None
+
+    def _recompute_competition_fields():
+        nonlocal lai_grid, uptake_grid, par_grid_t, moist_eff_t, nurse_grid
+        lai_grid.zero_()
+        uptake_grid.zero_()
+        nurse_grid.zero_()
+        if not plants:
+            par_grid_t = insol_t.clone()
+            moist_eff_t = moist_base_t.clone()
+            return
+        # Vectorized GPU projection of ALL living crowns (Beer-Lambert PAR!) & root zones (Water Depletion!)
+        # Plus solar shadow offset along sun_dir_env!
+        sx_o = -spec.sun_dir_env[0] / max(spec.sun_dir_env[1], 0.25)
+        sz_o = -spec.sun_dir_env[2] / max(spec.sun_dir_env[1], 0.25)
+        alive_rows = [p for p in plants if p[6] > 0.5]
+        dead_logs = [p for p in plants if p[6] < 0.5 and p[8] > 0.5]
+
+        if alive_rows:
+            arr = torch.tensor(alive_rows, device=DEVICE, dtype=torch.float32)
+            px = arr[:, 0]
+            pz = arr[:, 1]
+            ph = arr[:, 3]
+            cr = torch.tensor([canopy_pool[int(r[2])].crown_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.45
+            rr = torch.tensor([canopy_pool[int(r[2])].root_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.85
+            wu = torch.tensor([canopy_pool[int(r[2])].water_uptake for r in alive_rows], device=DEVICE) * (0.45 + 0.55 * (ph / 12.0).clamp(0.0, 1.4))
+            lp = torch.tensor([canopy_pool[int(r[2])].lai_peak for r in alive_rows], device=DEVICE) * (0.35 + 0.65 * (ph / 10.0).clamp(0.0, 1.2))
+
+            # Project crowns with subtle directional solar shadow shift -> real canopy shadow shafts!
+            sh_x = px + sx_o * (ph * 0.32)
+            sh_z = pz + sz_o * (ph * 0.32)
+            # Chunk over plants to keep VRAM ultra-light (<30 MB)
+            for c0 in range(0, len(alive_rows), 32):
+                c1 = min(len(alive_rows), c0 + 32)
+                d2_c = (gx_t[None] - sh_x[c0:c1, None, None]) ** 2 + (gz_t[None] - sh_z[c0:c1, None, None]) ** 2
+                lai_grid.add_((lp[c0:c1, None, None] * torch.exp(-d2_c / (cr[c0:c1, None, None] ** 2 * 1.15))).sum(dim=0))
+                d2_r = (gx_t[None] - px[c0:c1, None, None]) ** 2 + (gz_t[None] - pz[c0:c1, None, None]) ** 2
+                uptake_grid.add_((wu[c0:c1, None, None] * torch.exp(-d2_r / (rr[c0:c1, None, None] ** 2 * 1.05))).sum(dim=0))
+
+        if dead_logs:
+            darr = torch.tensor(dead_logs, device=DEVICE, dtype=torch.float32)
+            d2_n = (gx_t[None] - darr[:, 0, None, None]) ** 2 + (gz_t[None] - darr[:, 1, None, None]) ** 2
+            nurse_grid = torch.exp(-d2_n / (3.2 ** 2)).sum(dim=0).clamp(0.0, 1.5)
+
+        # Beer-Lambert canopy PAR attenuation & precipitation-buffered root-zone water depletion!
+        # In arid climates (low precip_scale), roots fiercely deplete scarce soil water; in wet rainforests, rainfall continuously recharges soil moisture!
+        recharge_damp = float(np.clip(0.85 / max(precip_scale ** 0.75, 0.22), 0.35, 1.35))
+        par_grid_t = (insol_t * torch.exp(-0.48 * lai_grid)).clamp(0.03, 1.0)
+        moist_eff_t = (moist_base_t - uptake_grid * recharge_damp).clamp(0.01, 1.0)
+
+    def _recruit_cohort(n_trials: int, use_parent_seeds: bool):
+        par_np = par_grid_t.detach().cpu().numpy()
+        moist_np = moist_eff_t.detach().cpu().numpy()
+        nlog_np = nurse_grid.detach().cpu().numpy()
+        alive_adults = [p for p in plants if p[6] > 0.5 and p[3] >= canopy_pool[int(p[2])].h_max_m * 0.28]
+
+        for _ in range(n_trials):
+            if sum(1 for p in plants if p[6] > 0.5) >= spec.target_canopy_cap:
+                break
+            if use_parent_seeds and alive_adults and rng.random() < 0.74:
+                # Wind-advected seed dispersal from a fertile mature parent!
+                par_p = alive_adults[int(rng.integers(0, len(alive_adults)))]
+                sp_i = int(par_p[2])
+                tr = canopy_pool[sp_i]
+                wx_p = _samp(wind_x, par_p[0], par_p[1])
+                wz_p = _samp(wind_z, par_p[0], par_p[1])
+                dist = float(rng.exponential(tr.seed_range_m * 0.55)) + 1.8
+                ang = float(rng.uniform(0.0, 2.0 * math.pi))
+                # Downwind dispersal drift!
+                x = float(par_p[0] + math.cos(ang) * dist + wx_p * 0.42)
+                z = float(par_p[1] + math.sin(ang) * dist + wz_p * 0.42)
+                if abs(x) > half * 0.90 or abs(z) > half * 0.90:
+                    continue
+                cand_species = [sp_i]
+            else:
+                x = float(rng.uniform(-half * 0.90, half * 0.90))
+                z = float(rng.uniform(-half * 0.90, half * 0.90))
+                cand_species = list(range(len(canopy_pool)))
+
+            # Check trunk physical collision clearance against existing living stems
+            too_close = False
+            for ex in plants:
+                if ex[6] < 0.5:
+                    continue
+                min_d = max(1.6, ex[4] * 3.0 + 0.9)
+                if (ex[0] - x) ** 2 + (ex[1] - z) ** 2 < min_d * min_d:
+                    too_close = True
+                    break
+            if too_close:
+                continue
+
+            pv = _samp(par_np, x, z)
+            mv = _samp(moist_np, x, z)
+            sv = _samp(soil_depth, x, z)
+            sl = _samp(slope_deg, x, z)
+            wv = _samp(water_mask, x, z)
+            nv = _samp(nlog_np, x, z)
+
+            fits = [(_niche_fitness(canopy_pool[si], pv, mv, sv, sl, wv, nv), si) for si in cand_species]
+            tot_f = sum(f for f, _ in fits)
+            if tot_f < 0.08:
+                continue
+            probs = np.array([f / tot_f for f, _ in fits], dtype=np.float64)
+            pick_idx = int(rng.choice(len(fits), p=probs))
+            fit_w, sp_i = fits[pick_idx]
+            if rng.random() > min(0.95, fit_w * 1.15):
+                continue
+            tr = canopy_pool[sp_i]
+            plants.append([x, z, float(sp_i), tr.h_init_m, max(0.05, tr.dbh_max_m * 0.14), 2.0, 1.0, 0.0, 0.0, 0.0, float(rng.integers(100, 99999))])
+
+    # Pioneer colonization + multi-decade competition loop!
+    _recompute_competition_fields()
+    _recruit_cohort(n_trials=max(160, spec.target_canopy_cap * 5), use_parent_seeds=False)
+    total_yrs = sim_years_override if sim_years_override is not None else spec.sim_years
+    dt_yr = 4
+    fire_done = False
+    death_light = 0
+    death_drought = 0
+    death_wind = 0
+    death_fire = 0
+
+    for yr in range(dt_yr, total_yrs + 1, dt_yr):
+        _recompute_competition_fields()
+        par_np = par_grid_t.detach().cpu().numpy()
+        moist_np = moist_eff_t.detach().cpu().numpy()
+
+        # Grow each living tree under REAL taller-neighbor Beer-Lambert light shading + root-water availability + wind exposure!
+        for p in plants:
+            if p[6] < 0.5:
+                continue
+            sp_i = int(p[2])
+            tr = canopy_pool[sp_i]
+            # Top-of-crown PAR: ONLY neighbors taller than `p` cast overhead shade on `p`!
+            shade_above = 0.0
+            for nb in plants:
+                if nb is p or nb[6] < 0.5 or nb[3] <= p[3] + 0.8:
+                    continue
+                d2 = (nb[0] - p[0]) ** 2 + (nb[1] - p[1]) ** 2
+                cr_n = canopy_pool[int(nb[2])].crown_r_ratio * nb[3] + 0.6
+                if d2 < (cr_n * 1.9) ** 2:
+                    shade_above += canopy_pool[int(nb[2])].lai_peak * 0.42 * math.exp(-d2 / max(cr_n * cr_n * 0.72, 0.5))
+            ins_here = _samp(insolation, p[0], p[1])
+            par_crown = max(0.04, ins_here * math.exp(-0.52 * shade_above))
+            moist_here = _samp(moist_np, p[0], p[1])
+            gust_here = _samp(gust, p[0], p[1])
+
+            # Compute physiological light & water stress
+            l_factor = float(np.clip((par_crown - tr.light_min * 0.5) / max(tr.light_opt - tr.light_min * 0.5, 0.08), 0.0, 1.0))
+            m_factor = float(np.clip((moist_here - tr.moist_min * 0.5) / max(tr.moist_opt - tr.moist_min * 0.5, 0.05), 0.0, 1.0))
+            # Extreme wind stunts vertical height on coastal headlands & alpine ridges!
+            wind_stunt = 1.0 / (1.0 + 0.35 * tr.wind_flex * max(0.0, gust_here * spec.climate.wind_speed_ms - 6.5) / 8.0)
+
+            vigor = (l_factor ** 0.80) * (m_factor ** 0.75) * wind_stunt
+            rem_h = max(0.04, 1.0 - p[3] / (tr.h_max_m * wind_stunt))
+            p[3] = min(tr.h_max_m * wind_stunt, p[3] + tr.growth_m_yr * dt_yr * vigor * rem_h)
+            p[4] = min(tr.dbh_max_m, p[4] + (tr.dbh_max_m / 95.0) * dt_yr * (0.28 + 0.72 * vigor))
+            p[5] += float(dt_yr)
+            p[9] = 1.0 - min(l_factor, m_factor)  # instantaneous stress
+
+            # Competitive suppression mortality (shade self-thinning & root drought starvation!)
+            if p[5] > 14.0 and par_crown < tr.light_min * 0.88 and rng.random() < 0.22:
+                p[6] = 0.0; p[8] = 1.0 if p[3] > 6.5 else 0.0; death_light += 1
+            elif p[5] > 14.0 and moist_here < tr.moist_min * 0.78 and rng.random() < 0.20:
+                p[6] = 0.0; death_drought += 1
+            elif p[3] > 10.0 and gust_here * spec.climate.wind_speed_ms > 12.5 and rng.random() < 0.035 * tr.wind_flex:
+                # Windthrow creates a mossy nurse log!
+                p[6] = 0.0; p[8] = 1.0; death_wind += 1
+
+        # Wind-advected seed recruitment every 8 years
+        if yr % 8 == 0:
+            _recruit_cohort(n_trials=max(36, spec.target_canopy_cap), use_parent_seeds=True)
+
+        # Terrain/wind-driven wildfire disturbance!
+        if spec.fire_year is not None and not fire_done and yr >= spec.fire_year:
+            fire_done = True
+            # Surface wildfire burns dry upslope zones while damp riparian valleys resist ignition!
+            fire_map = np.clip((1.0 - moist_np * 1.65) * (0.55 + 0.45 * insolation), 0.0, 1.0)
+            # Localize burn corridor slightly downwind across one flank so landscape shows realistic fire-mosaic contrast!
+            ux_g = np.linspace(-1.0, 1.0, nx, dtype=np.float32)[None, :]
+            vz_g = np.linspace(-1.0, 1.0, ny, dtype=np.float32)[:, None]
+            mosaic = np.clip(0.55 + 0.55 * np.tanh((ux_g * 0.7 + vz_g * 0.5 + 0.15) * 2.2), 0.0, 1.0)
+            wildfire_scar = (fire_map * mosaic * (1.0 - water_mask)).astype(np.float32)
+            for p in plants:
+                if p[6] < 0.5:
+                    continue
+                tr = canopy_pool[int(p[2])]
+                fi = _samp(wildfire_scar, p[0], p[1])
+                if fi < 0.22:
+                    continue
+                armor = (p[4] / max(tr.dbh_max_m, 0.2)) * 1.45 * tr.fire_bark_tol
+                p[7] = max(p[7], min(p[3] * 0.45, (1.0 + 3.0 * fi) * (1.2 - 0.5 * tr.fire_bark_tol)))
+                if armor < 0.55 * fi and rng.random() < (0.80 - armor):
+                    p[6] = 0.0; p[8] = 0.0; death_fire += 1
+
+    # Final competition field recomputation + PAR light-gap gradient for per-tree phototropic leaning!
+    _recompute_competition_fields()
+    par_np = par_grid_t.detach().cpu().numpy().astype(np.float32)
+    moist_eff_np = moist_eff_t.detach().cpu().numpy().astype(np.float32)
+    lai_np = lai_grid.detach().cpu().numpy().astype(np.float32)
+    nlog_np = nurse_grid.detach().cpu().numpy().astype(np.float32)
+    dpar_dz, dpar_dx = np.gradient(par_np, dx, dx)
+
+    # Assemble final biome-coupled Canopy `PlantIndividual` records (decomposed young dead saplings return to humus; mature dead trees stay as snags/nurse logs!)
+    individuals: list[PlantIndividual] = []
+    n_dead_kept = 0
+    for p in plants:
+        x, z, sp_f, h_m, dbh_m, age, alive_f, char_h, nlog_f, stress, sd_f = p
+        if alive_f < 0.5:
+            if h_m < 4.8 or n_dead_kept >= 14:
+                continue
+            n_dead_kept += 1
+        tr = canopy_pool[int(sp_f)]
+        yg = _samp(H, x, z)
+        wx_loc = _samp(wind_x, x, z) * tr.wind_flex / 10.0
+        wz_loc = _samp(wind_z, x, z) * tr.wind_flex / 10.0
+        # Phototropic gap vector points horizontally uphill along ∇PAR toward nearest sunlit canopy opening!
+        gx_l = float(np.clip(_samp(dpar_dx, x, z) * 4.5, -0.65, 0.65))
+        gz_l = float(np.clip(_samp(dpar_dz, x, z) * 4.5, -0.65, 0.65))
+        individuals.append(PlantIndividual(
+            species=tr.name, is_canopy=True, x=float(x), z=float(z), y_ground=yg,
+            height_m=float(h_m), dbh_m=float(dbh_m), age_yr=float(age),
+            alive=(alive_f > 0.5),
+            local_wind_xz=(float(np.clip(wx_loc, -1.2, 1.2)), float(np.clip(wz_loc, -1.2, 1.2))),
+            phototropic_gap_xz=(gx_l, gz_l),
+            moisture_stress=float(np.clip(stress, 0.0, 1.0)),
+            light_received=_samp(par_np, x, z),
+            char_h_m=float(char_h),
+            is_nurse_log=(nlog_f > 0.5),
+            seed=int(sd_f),
+        ))
+
+    # 4. Ecologically Coupled Understory Recruitment (strictly driven by final Beer-Lambert PAR, root-depleted moist_eff, water & nurse logs!)
+    under_pool = [SPECIES_TRAITS[s] for s in spec.understory_species]
+    under_xy: list[tuple[float, float]] = []
+    for _ in range(spec.target_understory_cap * 10):
+        if len(under_xy) >= spec.target_understory_cap:
+            break
+        x = float(rng.uniform(-half * 0.92, half * 0.92))
+        z = float(rng.uniform(-half * 0.92, half * 0.92))
+        pv = _samp(par_np, x, z)
+        mv = _samp(moist_eff_np, x, z)
+        sv = _samp(soil_depth, x, z)
+        sl = _samp(slope_deg, x, z)
+        wv = _samp(water_mask, x, z)
+        nv = _samp(nlog_np, x, z)
+
+        fits = [(_niche_fitness(utr, pv, mv, sv, sl, wv, nv), ui) for ui, utr in enumerate(under_pool)]
+        tot_f = sum(f for f, _ in fits)
+        if tot_f < 0.08:
+            continue
+        probs = np.array([f / tot_f for f, _ in fits], dtype=np.float64)
+        pick = int(rng.choice(len(fits), p=probs))
+        fit_w, ui = fits[pick]
+        utr = under_pool[ui]
+        if rng.random() > min(0.92, fit_w * 1.10):
+            continue
+        # Competitive micro-spacing against same-stratum understory neighbors (stronger in arid deserts!)
+        min_sp = 1.45 if utr.moist_opt < 0.25 else 0.72
+        if any((ux - x) ** 2 + (uz - z) ** 2 < min_sp * min_sp for ux, uz in under_xy[-60:]):
+            continue
+        under_xy.append((x, z))
+        yg = _samp(H, x, z)
+        h_u = utr.h_max_m * float(rng.uniform(0.65, 1.15)) * (0.75 + 0.30 * fit_w)
+        individuals.append(PlantIndividual(
+            species=utr.name, is_canopy=False, x=x, z=z, y_ground=yg,
+            height_m=h_u, dbh_m=utr.dbh_max_m, age_yr=float(rng.uniform(3.0, 22.0)),
+            alive=True,
+            local_wind_xz=(_samp(wind_x, x, z) * 0.05, _samp(wind_z, x, z) * 0.05),
+            phototropic_gap_xz=(0.0, 0.0),
+            moisture_stress=float(np.clip(1.0 - fit_w, 0.0, 1.0)),
+            light_received=pv,
+            seed=int(rng.integers(100, 99999)),
+        ))
+
+    # Quantitative Ecological Summary Metrics (directly verifiable in unit tests!)
+    alive_can = [ind for ind in individuals if ind.is_canopy and ind.alive]
+    dead_can = [ind for ind in individuals if ind.is_canopy and not ind.alive]
+    under_all = [ind for ind in individuals if not ind.is_canopy]
+    sp_counts: dict[str, int] = {}
+    for ind in individuals:
+        if ind.alive:
+            sp_counts[ind.species] = sp_counts.get(ind.species, 0) + 1
+
+    metrics = {
+        "n_canopy_alive": len(alive_can),
+        "n_dead_snags_logs": len(dead_can),
+        "n_understory": len(under_all),
+        "mortality_light": death_light,
+        "mortality_drought": death_drought,
+        "mortality_wind": death_wind,
+        "mortality_fire": death_fire,
+        "mean_par_ground": round(float(par_np.mean()), 4),
+        "mean_lai": round(float(lai_np.mean()), 4),
+        "mean_moist_base": round(float(soil_moisture_base.mean()), 4),
+        "mean_moist_eff": round(float(moist_eff_np.mean()), 4),
+        "species_counts": sp_counts,
+    }
+    return BiomeSimState(
+        spec=spec, season=season, extent_m=L,
+        height_m=H, soil_depth_m=soil_depth, slope_deg=slope_deg,
+        flow_accum=flow_accum, water_depth_m=water_depth, water_mask=water_mask,
+        wind_x=wind_x, wind_z=wind_z, gust_exposure=gust, insolation=insolation,
+        soil_moisture_base=soil_moisture_base, soil_moisture_eff=moist_eff_np,
+        par_ground=par_np, canopy_lai=lai_np, snow_mask=snow_mask,
+        wildfire_scar=wildfire_scar, individuals=individuals, metrics=metrics,
+    )

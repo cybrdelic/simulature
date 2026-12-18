@@ -27,6 +27,9 @@ SCRIPTS_3D_RT = [
     "14_inverse_real_photo_relighting.py",
     "15_sensing_robotics_av_suite.py",
     "16_biomes_and_seasons_3d.py",
+    "17_materials_physics_3d.py",
+    "18_biophysical_flora_3d.py",
+    "19_living_biomes_6views_3d.py",
 ]
 
 

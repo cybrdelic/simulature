@@ -8,6 +8,16 @@ from simulature.ecology.forest_ecology import (
     solve_mycelium_network_3d,
     synthesize_canopy_litter_map,
 )
+from simulature.ecology.biome_engine import (
+    BIOME_SPECS,
+    SPECIES_TRAITS,
+    BiomeSimState,
+    BiomeSpec,
+    PlantIndividual,
+    SpeciesTrait,
+    generate_biome_geomorphology,
+    simulate_biome_ecology,
+)
 
 __all__ = [
     "SP_PINE",
@@ -20,4 +30,12 @@ __all__ = [
     "simulate_forest_succession_timeline",
     "solve_mycelium_network_3d",
     "synthesize_canopy_litter_map",
+    "BIOME_SPECS",
+    "SPECIES_TRAITS",
+    "BiomeSimState",
+    "BiomeSpec",
+    "PlantIndividual",
+    "SpeciesTrait",
+    "generate_biome_geomorphology",
+    "simulate_biome_ecology",
 ]

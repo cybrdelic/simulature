@@ -864,6 +864,9 @@ def synthesize_terrain_splat_pbr(
     water_drive = ((wd_norm * 0.85 + 0.65 * fl_norm) * valley_gate + chan_flow * 0.95 + low_chan * 1.15) * water_boost
     water_mask = (_ss(0.52, 1.08, water_drive) * _ss(20.0, 7.0, macro_slope_deg)).clamp(0.0, 1.0)
     riparian = (_ss(0.16, 0.64, water_drive * 1.15 + 0.45 * low_chan) * (1.0 - 0.78 * water_mask) * _ss(28.0, 11.0, macro_slope_deg)).clamp(0.0, 1.0)
+    if biome == "red_rock_desert":
+        water_mask = torch.zeros_like(water_mask)
+        riparian = torch.zeros_like(riparian)
     # Require BOTH steep local face AND macro landform prominence (so root mounds stay forest duff!)
     eff_cliff_slope = 0.62 * macro_slope_deg + 0.38 * slope_deg
     cliff_rock = _ss(17.5, 30.0, eff_cliff_slope + 3.5 * n_mac) * _ss(0.14, 0.36, h_norm)
@@ -972,8 +975,8 @@ def synthesize_terrain_splat_pbr(
     tile_nrm_acc = _blend_n(tile_nrm_acc, r_nrm, w_rock)
     tile_nrm_acc = _blend_n(tile_nrm_acc, rip_nrm, w_rip)
 
-    # Riverbed cobbles/sand + capillary wet bank darkening
-    wet_bank = _ss(0.10, 0.52, water_drive + 0.45 * low_chan)
+    # Riverbed cobbles/sand + capillary wet bank darkening (skip wet darkening on arid dry desert washes!)
+    wet_bank = _ss(0.10, 0.52, water_drive + 0.45 * low_chan) * (0.0 if biome == "red_rock_desert" else 1.0)
     # In coastal_bluff, paint golden sandy beach cove beneath the cliff line!
     if biome == "coastal_bluff":
         beach_m = _ss(0.32, 0.14, h_norm) * (1.0 - w_rock)

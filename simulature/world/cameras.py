@@ -1,0 +1,326 @@
+"""Collision-Free 6-Perspective Camera Rig Planner for Real-Scale (1:1 m) Living Biomes.
+
+Computes 6 physically grounded cameras directly from the simulated geomorphology, hydrology,
+and living plant inventory so every biome is visually audited both at macro watershed scale
+AND standing right INSIDE the biome at human eye height (`1.65 m`) and ground macro (`0.42 m`):
+  1. `aerial_overview`   — Macro geomorphology, watershed drainage & ecological zonation
+  2. `midslope_vista`    — Elevated mid-slope landscape showing canopy strata & refractive water
+  3. `inside_eye_level_a`— Standing INSIDE the biome (`1.65 m`) looking along a clear interior corridor
+  4. `inside_eye_level_b`— Standing INSIDE the biome (`1.65 m`) beside the creek/shore/arroyo/feature
+  5. `canopy_upward`     — Looking upward (`+35 deg`) from inside the biome into backlit foliage/trunks
+  6. `ground_macro`      — Low `0.42 m` close-up auditing root grounding, litter, rock & understory
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class CameraShot:
+    key: str
+    label: str
+    pos_yup: tuple[float, float, float]
+    target_yup: tuple[float, float, float]
+    focal_mm: float = 34.0
+    spp: int = 16
+    weather_cmd: str | None = None
+
+
+def sample_height_yup(H_m: np.ndarray, extent_m: float, x: float, z: float) -> float:
+    """Bilinearly sample terrain elevation (Y-up meters) at world `(x, z)` in `[-extent/2, +extent/2]`."""
+    ny, nx = H_m.shape
+    u = float(np.clip((x / extent_m + 0.5) * (nx - 1), 0.0, nx - 1.001))
+    v = float(np.clip((z / extent_m + 0.5) * (ny - 1), 0.0, ny - 1.001))
+    x0, y0 = int(u), int(v)
+    x1, y1 = min(nx - 1, x0 + 1), min(ny - 1, y0 + 1)
+    fx, fy = u - x0, v - y0
+    return float(
+        (1.0 - fx) * (1.0 - fy) * H_m[y0, x0]
+        + fx * (1.0 - fy) * H_m[y0, x1]
+        + (1.0 - fx) * fy * H_m[y1, x0]
+        + fx * fy * H_m[y1, x1]
+    )
+
+
+def _ray_clear_of_terrain(
+    H_m: np.ndarray,
+    extent_m: float,
+    pos: np.ndarray,
+    tgt: np.ndarray,
+    min_margin: float = 0.28,
+    n_steps: int = 18,
+) -> bool:
+    for k in range(1, n_steps):
+        f = k / float(n_steps)
+        p = pos * (1.0 - f) + tgt * f
+        if abs(float(p[0])) < 0.48 * extent_m and abs(float(p[2])) < 0.48 * extent_m:
+            h_g = sample_height_yup(H_m, extent_m, float(p[0]), float(p[2]))
+            if float(p[1]) < h_g + min_margin:
+                return False
+    return True
+
+
+def _clear_of_trunks(
+    x: float,
+    z: float,
+    tree_xz: np.ndarray,
+    tree_r: np.ndarray,
+    min_clear_m: float = 2.2,
+) -> float:
+    if len(tree_xz) == 0:
+        return 99.0
+    d = np.hypot(tree_xz[:, 0] - x, tree_xz[:, 1] - z) - tree_r
+    return float(d.min())
+
+
+def compute_biome_six_views(
+    H_m: np.ndarray,
+    extent_m: float,
+    *,
+    water_mask: np.ndarray | None = None,
+    tree_xz: np.ndarray | None = None,
+    tree_h: np.ndarray | None = None,
+    tree_dbh: np.ndarray | None = None,
+    understory_xz: np.ndarray | None = None,
+    biome_title: str = "Biome",
+    spp_overview: int = 14,
+    spp_inside: int = 18,
+    weather_cmd: str | None = None,
+) -> list[CameraShot]:
+    """Automatically compute 6 collision-free, ecologically meaningful cameras on a real-scale 1:1 m biome."""
+    H = np.asarray(H_m, dtype=np.float32)
+    ny, nx = H.shape
+    half = 0.5 * extent_m
+    dx = extent_m / max(nx - 1, 1)
+    gy, gx = np.gradient(H, dx, dx)
+    slope_deg = np.degrees(np.arctan(np.hypot(gx, gy)))
+    h_med = float(np.median(H))
+    h_min, h_max = float(H.min()), float(H.max())
+    relief = max(1.0, h_max - h_min)
+
+    t_xz = np.zeros((0, 2), np.float32) if tree_xz is None or len(tree_xz) == 0 else np.asarray(tree_xz, np.float32).reshape(-1, 2)
+    t_h = np.zeros((0,), np.float32) if tree_h is None or len(tree_h) == 0 else np.asarray(tree_h, np.float32).reshape(-1)
+    t_r = (np.zeros((0,), np.float32) if tree_dbh is None or len(tree_dbh) == 0 else np.asarray(tree_dbh, np.float32).reshape(-1) * 0.6)
+    u_xz = np.zeros((0, 2), np.float32) if understory_xz is None or len(understory_xz) == 0 else np.asarray(understory_xz, np.float32).reshape(-1, 2)
+
+    if water_mask is not None:
+        wm = np.asarray(water_mask, dtype=np.float32)
+        if wm.shape != (ny, nx):
+            from PIL import Image
+            wm = np.asarray(Image.fromarray(wm).resize((nx, ny), Image.Resampling.BILINEAR), dtype=np.float32)
+    else:
+        wm = np.zeros((ny, nx), dtype=np.float32)
+
+    # 1. Aerial Watershed Overview (elevated oblique framing whole simulated basin)
+    aer_dist = extent_m * 0.92
+    aer_pos = (0.48 * aer_dist, h_max + extent_m * 0.44, 0.72 * aer_dist)
+    aer_tgt = (0.0, h_med + relief * 0.08, -0.04 * extent_m)
+
+    # 2. Mid-Slope Landscape Vista (human-scale valley vista across terrain & canopy strata)
+    v_x, v_z = -0.36 * extent_m, 0.36 * extent_m
+    v_y = sample_height_yup(H, extent_m, v_x, v_z) + max(5.5, relief * 0.32)
+    vis_pos = (v_x, v_y, v_z)
+    vis_tgt = (0.08 * extent_m, h_med + relief * 0.14, -0.14 * extent_m)
+
+    # Candidate interior grid for standing inside the biome (dry, gentle slope, well inside borders)
+    xs_g = np.linspace(-0.34 * extent_m, 0.34 * extent_m, 15)
+    zs_g = np.linspace(-0.34 * extent_m, 0.34 * extent_m, 15)
+
+    # 3. INSIDE THE BIOME — Eye-Level View A (1.65 m): lush interior corridor surrounded by trees & understory!
+    best_a_score = -1e9
+    best_a_pos = (0.0, sample_height_yup(H, extent_m, 0.0, 0.0) + 1.65, 0.0)
+    best_a_tgt = (0.0, best_a_pos[1] + 0.4, -14.0)
+    for cx in xs_g:
+        for cz in zs_g:
+            ix = int(np.clip((cx / extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            iz = int(np.clip((cz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
+            if wm[iz, ix] > 0.15 or slope_deg[iz, ix] > 20.0:
+                continue
+            clr = _clear_of_trunks(cx, cz, t_xz, t_r)
+            if clr < 2.2:
+                continue
+            cy = sample_height_yup(H, extent_m, cx, cz) + 1.65
+            # Evaluate 8 azimuth viewing corridors looking inward toward rich ecological stand!
+            for az_i in range(8):
+                az = az_i * (math.pi / 4.0) + 0.22
+                dx_v, dz_v = math.cos(az), math.sin(az)
+                tx, tz = cx + dx_v * 16.0, cz + dz_v * 16.0
+                if abs(tx) > 0.42 * extent_m or abs(tz) > 0.42 * extent_m:
+                    continue
+                ty = sample_height_yup(H, extent_m, tx, tz) + 2.4
+                p0 = np.array([cx, cy, cz], np.float32)
+                p1 = np.array([tx, ty, tz], np.float32)
+                if not _ray_clear_of_terrain(H, extent_m, p0, p1, min_margin=0.55):
+                    continue
+                # Score: reward trees & understory visible inside a 30-deg cone [4m..26m] ahead, penalize blockage <3.2m!
+                score = 0.0
+                blocked = False
+                if len(t_xz) > 0:
+                    rel = t_xz - np.array([cx, cz], np.float32)
+                    fwd = rel[:, 0] * dx_v + rel[:, 1] * dz_v
+                    lat = np.abs(-rel[:, 0] * dz_v + rel[:, 1] * dx_v)
+                    if np.any((fwd > 0.2) & (fwd < 3.4) & (lat < 1.35 + t_r)):
+                        blocked = True
+                    in_view = (fwd > 4.0) & (fwd < 28.0) & (lat < fwd * 0.58)
+                    score += float(np.sum(in_view)) * 2.4 + float(np.sum(t_h[in_view])) * 0.12
+                if blocked:
+                    continue
+                if len(u_xz) > 0:
+                    rel_u = u_xz - np.array([cx, cz], np.float32)
+                    fwd_u = rel_u[:, 0] * dx_v + rel_u[:, 1] * dz_v
+                    lat_u = np.abs(-rel_u[:, 0] * dz_v + rel_u[:, 1] * dx_v)
+                    score += float(np.sum((fwd_u > 2.2) & (fwd_u < 16.0) & (lat_u < fwd_u * 0.55))) * 0.9
+                # Mild preference for looking slightly toward center (more depth inside simulated terrain!)
+                score -= 0.04 * math.hypot(tx, tz)
+                if score > best_a_score:
+                    best_a_score = score
+                    best_a_pos = (float(cx), float(cy), float(cz))
+                    best_a_tgt = (float(tx), float(ty), float(tz))
+
+    # 4. INSIDE THE BIOME — Eye-Level Feature View B (1.65 m): standing right beside water / creek / dry arroyo / canyon!
+    best_b_score = -1e9
+    best_b_pos = (-0.18 * extent_m, sample_height_yup(H, extent_m, -0.18 * extent_m, 0.18 * extent_m) + 1.65, 0.18 * extent_m)
+    best_b_tgt = (0.12 * extent_m, h_min + 1.2, -0.12 * extent_m)
+    wet_pts_rc = np.argwhere(wm > 0.45)
+    has_water = len(wet_pts_rc) >= 12
+    if has_water:
+        # Subsample water points in world XZ
+        stride = max(1, len(wet_pts_rc) // 90)
+        w_rc = wet_pts_rc[::stride]
+        w_xz = np.stack([(w_rc[:, 1] / max(nx - 1, 1) - 0.5) * extent_m, (w_rc[:, 0] / max(ny - 1, 1) - 0.5) * extent_m], axis=-1)
+    else:
+        # Lowest valley/arroyo drainage points as dry feature target
+        low_thr = float(np.quantile(H, 0.18))
+        low_rc = np.argwhere(H <= low_thr)
+        stride = max(1, len(low_rc) // 90)
+        w_rc = low_rc[::stride]
+        w_xz = np.stack([(w_rc[:, 1] / max(nx - 1, 1) - 0.5) * extent_m, (w_rc[:, 0] / max(ny - 1, 1) - 0.5) * extent_m], axis=-1)
+
+    for cx in xs_g:
+        for cz in zs_g:
+            ix = int(np.clip((cx / extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            iz = int(np.clip((cz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
+            if wm[iz, ix] > 0.10 or slope_deg[iz, ix] > 22.0:
+                continue
+            if _clear_of_trunks(cx, cz, t_xz, t_r) < 1.9:
+                continue
+            # Prefer distinct location from View A (>= 10 m away)
+            if math.hypot(cx - best_a_pos[0], cz - best_a_pos[2]) < extent_m * 0.14:
+                continue
+            d_w = np.hypot(w_xz[:, 0] - cx, w_xz[:, 1] - cz)
+            near_w = float(d_w.min()) if len(d_w) > 0 else 99.0
+            if near_w > 12.0 or near_w < 1.2:
+                continue
+            # Aim along the stream/feature toward a farther point (8..22m away) on the water/arroyo!
+            far_cands = np.nonzero((d_w > 7.5) & (d_w < 24.0))[0]
+            if len(far_cands) == 0:
+                continue
+            tgt_i = far_cands[len(far_cands) // 2]
+            tx, tz = float(w_xz[tgt_i, 0]), float(w_xz[tgt_i, 1])
+            cy = sample_height_yup(H, extent_m, cx, cz) + 1.65
+            ty = sample_height_yup(H, extent_m, tx, tz) + 0.85
+            p0 = np.array([cx, cy, cz], np.float32)
+            p1 = np.array([tx, ty, tz], np.float32)
+            if not _ray_clear_of_terrain(H, extent_m, p0, p1, min_margin=0.35):
+                continue
+            dx_v, dz_v = tx - cx, tz - cz
+            vl = max(math.hypot(dx_v, dz_v), 1e-4)
+            dx_v /= vl; dz_v /= vl
+            if len(t_xz) > 0:
+                rel = t_xz - np.array([cx, cz], np.float32)
+                fwd = rel[:, 0] * dx_v + rel[:, 1] * dz_v
+                lat = np.abs(-rel[:, 0] * dz_v + rel[:, 1] * dx_v)
+                if np.any((fwd > 0.2) & (fwd < 3.0) & (lat < 1.25 + t_r)):
+                    continue
+            # Reward standing close to shoreline/bank (2..6 m) with long open sightline along water + flanking trees
+            score = 10.0 - abs(near_w - 3.6) * 1.4 + min(18.0, vl) * 0.35
+            if len(t_xz) > 0:
+                rel = t_xz - np.array([cx, cz], np.float32)
+                fwd = rel[:, 0] * dx_v + rel[:, 1] * dz_v
+                lat = np.abs(-rel[:, 0] * dz_v + rel[:, 1] * dx_v)
+                score += float(np.sum((fwd > 4.0) & (fwd < 28.0) & (lat > 1.5) & (lat < fwd * 0.65))) * 1.1
+            if score > best_b_score:
+                best_b_score = score
+                best_b_pos = (float(cx), float(cy), float(cz))
+                best_b_tgt = (float(tx), float(ty), float(tz))
+
+    # 5. INSIDE THE BIOME — Canopy / Skyline Upward View (1.45 m looking +32..42 deg up into crowns/cliffs!)
+    if len(t_xz) > 0:
+        tall_order = np.argsort(-t_h)
+        hero_i = int(tall_order[min(len(tall_order) - 1, 1 if len(tall_order) > 2 else 0)])
+        hx, hz = float(t_xz[hero_i, 0]), float(t_xz[hero_i, 1])
+        hh = float(t_h[hero_i])
+        hy_base = sample_height_yup(H, extent_m, hx, hz)
+        # Stand ~5.5..8.5 m off from hero tree on an open dry spot looking up at 62% of its crown height!
+        rad_stand = max(4.2, min(9.5, hh * 0.42))
+        up_pos = (hx + rad_stand * 0.7, hy_base + 1.45, hz + rad_stand * 0.7)
+        for k_az in range(12):
+            ang = k_az * (2.0 * math.pi / 12.0) + 0.5
+            sx, sz = hx + rad_stand * math.cos(ang), hz + rad_stand * math.sin(ang)
+            if abs(sx) > 0.42 * extent_m or abs(sz) > 0.42 * extent_m:
+                continue
+            ix = int(np.clip((sx / extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            iz = int(np.clip((sz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
+            if wm[iz, ix] > 0.20:
+                continue
+            if _clear_of_trunks(sx, sz, t_xz, t_r) >= 1.8:
+                sy = sample_height_yup(H, extent_m, sx, sz) + 1.45
+                up_pos = (float(sx), float(sy), float(sz))
+                break
+        up_tgt = (hx, hy_base + max(4.2, hh * 0.62), hz)
+    else:
+        up_pos = (best_a_pos[0], best_a_pos[1] - 0.15, best_a_pos[2])
+        up_tgt = (0.0, h_max + 2.5, -0.15 * extent_m)
+
+    # 6. Ground-Level Macro Close-Up (0.45 m above ground inspecting understory/roots/soil/rock contact!)
+    mx, mz = 0.0, 0.0
+    if len(u_xz) > 0:
+        # Filter to dry terrestrial understory plants well inside borders so macro camera never lands in deep water!
+        dry_u = []
+        for ux, uz in u_xz:
+            if abs(ux) > 0.38 * extent_m or abs(uz) > 0.38 * extent_m:
+                continue
+            ix = int(np.clip((ux / extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            iz = int(np.clip((uz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
+            if wm[iz, ix] < 0.15 and slope_deg[iz, ix] < 24.0:
+                dry_u.append((float(ux), float(uz)))
+        if dry_u:
+            du_arr = np.asarray(dry_u, np.float32)
+            dists_u = np.hypot(du_arr[:, 0] - best_a_pos[0], du_arr[:, 1] - best_a_pos[2])
+            pick = int(np.argmin(np.abs(dists_u - 5.5)))
+            mx, mz = float(du_arr[pick, 0]), float(du_arr[pick, 1])
+        else:
+            mx, mz = float(u_xz[0, 0]), float(u_xz[0, 1])
+    elif len(t_xz) > 0:
+        mx, mz = float(t_xz[0, 0]), float(t_xz[0, 1])
+    my = sample_height_yup(H, extent_m, mx, mz)
+    # Place macro camera 2.15 m away on dry open side at height 0.55 m looking slightly down at ground contact!
+    mac_pos = (mx + 1.85, my + 0.55, mz + 1.25)
+    for k_az in range(12):
+        ang = k_az * (2.0 * math.pi / 12.0) + 0.4
+        sx, sz = mx + 2.25 * math.cos(ang), mz + 2.25 * math.sin(ang)
+        if abs(sx) > 0.44 * extent_m or abs(sz) > 0.44 * extent_m:
+            continue
+        ix = int(np.clip((sx / extent_m + 0.5) * (nx - 1), 0, nx - 1))
+        iz = int(np.clip((sz / extent_m + 0.5) * (ny - 1), 0, ny - 1))
+        if wm[iz, ix] > 0.15:
+            continue
+        if _clear_of_trunks(sx, sz, t_xz, t_r) >= 1.35:
+            sy = sample_height_yup(H, extent_m, sx, sz) + 0.58
+            if sy >= my + 0.25:
+                mac_pos = (float(sx), float(sy), float(sz))
+                break
+    mac_tgt = (mx, my + 0.36, mz)
+
+    feat_lbl = "Inside Shoreline/Creek (1.65m)" if has_water else "Inside Arroyo/Wash (1.65m)"
+    return [
+        CameraShot("aerial_overview",    f"1. {biome_title} - Aerial Watershed Overview", aer_pos, aer_tgt, focal_mm=34.0, spp=spp_overview, weather_cmd=weather_cmd),
+        CameraShot("midslope_vista",     f"2. {biome_title} - Mid-Slope Vista",           vis_pos, vis_tgt, focal_mm=36.0, spp=spp_overview, weather_cmd=weather_cmd),
+        CameraShot("inside_eye_level_a", f"3. INSIDE BIOME - Interior Eye-Level (1.65m)", best_a_pos, best_a_tgt, focal_mm=28.0, spp=spp_inside, weather_cmd=weather_cmd),
+        CameraShot("inside_eye_level_b", f"4. INSIDE BIOME - {feat_lbl}",                 best_b_pos, best_b_tgt, focal_mm=28.0, spp=spp_inside, weather_cmd=weather_cmd),
+        CameraShot("canopy_upward",      f"5. INSIDE BIOME - Canopy Upward Backlit",      up_pos, up_tgt, focal_mm=26.0, spp=spp_inside, weather_cmd=weather_cmd),
+        CameraShot("ground_macro",       f"6. Ground Macro Close-Up (0.5m)",              mac_pos, mac_tgt, focal_mm=48.0, spp=spp_inside, weather_cmd=weather_cmd),
+    ]

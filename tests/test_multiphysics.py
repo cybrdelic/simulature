@@ -468,6 +468,91 @@ def test_optical_pbr_extensions_usd_mtlx():
     print("      OK optical PBR extensions verified in OpenUSD & MaterialX 1.38")
 
 
+def test_stage1_physics_material_library():
+    print("[19/21] Testing 18 Stage-1 Physics-Simulated Materials (PDE/DEM/Pyrolysis/ODLA, Zero Procedural Art)...")
+    from simulature.matter import generate_arch_physics_suite, generate_geology_physics_suite
+    t0 = time.perf_counter()
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        g_stems = generate_geology_physics_suite(tmp / "geo", res=256)
+        a_stems = generate_arch_physics_suite(tmp / "arch", res=256)
+        assert len(g_stems) == 7 and len(a_stems) == 11
+        for d, stems in ((tmp / "geo", g_stems), (tmp / "arch", a_stems)):
+            for st in stems:
+                for suf in ("_albedo.png", "_normal.png", "_mr.png"):
+                    assert (d / f"{st}{suf}").is_file(), f"Missing {st}{suf}"
+        for st in ("columnar_basalt_2k", "pahoehoe_lava_2k", "red_slickrock_2k", "broadleaf_litter_2k", "velvet_moss_carpet_2k"):
+            rep = audit_surface_realism(st, tmp / "geo" / f"{st}_albedo.png", tmp / "geo" / f"{st}_normal.png", eval_res=256)
+            assert rep.seam_ratio < 1.45, f"Seam violation on {st}: {rep.seam_ratio:.2f}"
+    print(f"      OK all 18 first-principles Stage 1 physics materials verified in {time.perf_counter() - t0:.2f}s")
+
+
+def test_stage2_unified_biophysical_flora():
+    print("[20/21] Testing 14 Unified Biophysical Trees (Phototropism + Wind) & 12 Biophysical Cacti/Plants...")
+    from simulature.flora import (
+        SUPPORTED_BOTANICAL_PLANTS,
+        SUPPORTED_TREE_SPECIES,
+        build_botanical_plant,
+        build_species_tree,
+        make_cactus_and_plant_pbr_maps,
+    )
+    t0 = time.perf_counter()
+    assert len(SUPPORTED_TREE_SPECIES) == 14 and len(SUPPORTED_BOTANICAL_PLANTS) == 12
+    for sp in SUPPORTED_TREE_SPECIES:
+        tr = build_species_tree(sp, height_m=8.0, dbh_m=0.40, seed=101)
+        assert len(tr.wood_idx) >= 300, f"Empty woody mesh on {sp}"
+        if sp != "dead_standing_snag":
+            has_fol = len(tr.boughs) > 0 or (tr.fol_idx is not None and len(tr.fol_idx) >= 200)
+            assert has_fol, f"Missing botanical foliage on {sp}"
+    # Verify phototropic gap leaning shifts crown toward sunlight gap (+Z)!
+    tr_base = build_species_tree("black_oak", height_m=8.0, seed=77, phototropic_gap_yup=(0.0, 0.0, 0.0))
+    tr_gap = build_species_tree("black_oak", height_m=8.0, seed=77, phototropic_gap_yup=(0.0, 0.0, 1.0))
+    assert float(tr_gap.wood_pos[:, 2].mean()) > float(tr_base.wood_pos[:, 2].mean()) + 0.30
+    # Verify all 12 biophysical non-woody plants + cuticle/leaf PBR maps
+    for psp in SUPPORTED_BOTANICAL_PLANTS:
+        pm = build_botanical_plant(psp, scale=1.0, seed=505)
+        tot_idx = sum(len(part[5]) for part in pm.parts)
+        assert tot_idx >= 120, f"Degenerate biophysical plant {psp}: idx={tot_idx}"
+    pbr_m = make_cactus_and_plant_pbr_maps(res=128)
+    assert {"saguaro_cuticle", "prickly_pear_cuticle", "agave_cuticle", "banana_leaf", "monstera_leaf"} <= set(pbr_m.keys())
+    print(f"      OK 14 unified trees (wind+phototropism) + 12 biophysical plants verified in {time.perf_counter() - t0:.2f}s")
+
+
+def test_stage3_coupled_ecological_competition():
+    print("[21/21] Testing Stage-3 Coupled Ecological Biome Simulator (Light, Wind, Root Water & Soil Proofs)...")
+    import math
+    from simulature.ecology import SPECIES_TRAITS, simulate_biome_ecology
+    t0 = time.perf_counter()
+    # 1. Temperate Rainforest: intense Beer-Lambert PAR light shading + root water depletion + bare-cliff exclusion!
+    st_pnw = simulate_biome_ecology("pnw_temperate_rainforest", seed=303, sim_years_override=100)
+    assert st_pnw.metrics["n_canopy_alive"] >= 25
+    assert float(st_pnw.par_ground.mean()) < float(st_pnw.insolation.mean()) - 0.10, "Expected Beer-Lambert canopy PAR attenuation!"
+    assert float(st_pnw.soil_moisture_eff.mean()) < float(st_pnw.soil_moisture_base.mean()) - 0.02, "Expected active root water uptake!"
+    # Zero living canopy trees may root on bare bedrock cliffs (soil_depth < soil_min_m)!
+    nx = st_pnw.height_m.shape[1]
+    for ind in st_pnw.individuals:
+        if ind.is_canopy and ind.alive:
+            ix = int(np.clip((ind.x / st_pnw.extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            iz = int(np.clip((ind.z / st_pnw.extent_m + 0.5) * (nx - 1), 0, nx - 1))
+            tr = SPECIES_TRAITS[ind.species]
+            assert float(st_pnw.soil_depth_m[iz, ix]) >= tr.soil_min_m - 1e-4, f"{ind.species} rooted on bare rock!"
+    # 2. Coastal Bluff vs Valley: strong wind-flagging coupling!
+    st_bluff = simulate_biome_ecology("coastal_bluff", seed=304, sim_years_override=80)
+    bluff_w = np.mean([math.hypot(*ind.local_wind_xz) for ind in st_bluff.individuals if ind.is_canopy and ind.alive])
+    pnw_w = np.mean([math.hypot(*ind.local_wind_xz) for ind in st_pnw.individuals if ind.is_canopy and ind.alive])
+    assert bluff_w > pnw_w * 1.4, f"Expected stronger coastal wind flagging: bluff={bluff_w:.3f} vs pnw={pnw_w:.3f}"
+    # 3. Red Rock Desert vs Tropical Rainforest: root-water competition yields wider spacing in arid desert!
+    st_des = simulate_biome_ecology("red_rock_desert", seed=305, sim_years_override=100)
+    st_trp = simulate_biome_ecology("tropical_rainforest", seed=306, sim_years_override=80)
+    assert st_des.metrics["mean_moist_eff"] < 0.25 and st_trp.metrics["mean_moist_eff"] > 0.45
+    assert st_des.metrics["n_canopy_alive"] < st_trp.metrics["n_canopy_alive"], "Expected arid desert lower canopy carrying capacity than rainforest!"
+    print(
+        f"      OK ecological competition proofs passed in {time.perf_counter()-t0:.2f}s "
+        f"(PAR={st_pnw.metrics['mean_par_ground']:.2f}, bluff_wind={bluff_w:.2f} vs pnw={pnw_w:.2f}, "
+        f"desert_canopy={st_des.metrics['n_canopy_alive']} vs rainforest={st_trp.metrics['n_canopy_alive']})"
+    )
+
+
 if __name__ == "__main__":
     print(f"Simulature v{simulature.__version__} on {torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'}")
     test_matter_five_species_wood_spalting_and_mechanics()
@@ -488,4 +573,7 @@ if __name__ == "__main__":
     test_wind_krummholz_sloped_water_and_tiled_splat()
     test_urban_av_biome_sensing_groundtruth()
     test_optical_pbr_extensions_usd_mtlx()
-    print("ALL 18 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_stage1_physics_material_library()
+    test_stage2_unified_biophysical_flora()
+    test_stage3_coupled_ecological_competition()
+    print("ALL 21 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
