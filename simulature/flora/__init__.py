@@ -8,6 +8,11 @@ from simulature.flora.crown_density import (
     SPECIES_CROWN_SPECS,
     compute_crown_lai,
 )
+from simulature.flora.tree_builder import (
+    SUPPORTED_TREE_SPECIES,
+    SpeciesTreeMesh,
+    build_species_tree,
+)
 
 __all__ = [
     "build_botanical_bough_prototypes",
@@ -15,4 +20,7 @@ __all__ = [
     "CrownDensitySpec",
     "SPECIES_CROWN_SPECS",
     "compute_crown_lai",
+    "SUPPORTED_TREE_SPECIES",
+    "SpeciesTreeMesh",
+    "build_species_tree",
 ]

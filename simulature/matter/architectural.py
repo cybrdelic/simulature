@@ -199,13 +199,14 @@ def gen_asphalt_weathered(out_dir: Path, res: int = 2048, seed: int = 101):
 def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
     """Coastal California broom-finished sidewalk concrete with expansion joint, sand pitting & organic weathering."""
     t0 = time.perf_counter()
-    # Directional broom brush streaks across slab (high freq along Y, low freq along X)
-    broom = _periodic_fbm(res, [(8, 280, 0.45), (18, 512, 0.35), (40, 192, 0.20)], seed + 1)
-    sand = _periodic_fbm(res, [(96, 96, 0.45), (256, 256, 0.35), (512, 512, 0.20)], seed + 2)
-    blotch = _periodic_fbm(res, [(3, 3, 0.42), (7, 7, 0.33), (17, 17, 0.25)], seed + 3)
-    # Fine air-void micro-pits
+    # Directional broom brush streaks across slab (crisp bristle grooves + fine mineral grit)
+    broom = _periodic_fbm(res, [(8, 280, 0.42), (18, 512, 0.36), (40, 220, 0.22)], seed + 1)
+    sand = _periodic_fbm(res, [(96, 96, 0.42), (256, 256, 0.36), (512, 512, 0.22)], seed + 2)
+    blotch = _periodic_fbm(res, [(3, 3, 0.40), (7, 7, 0.34), (17, 17, 0.26)], seed + 3)
+    # Fine air-void micro-pits & dark basalt aggregate speckles
     pf1, _, pid = _periodic_voronoi(res, 140, 140, 0.95, seed + 4)
-    pits = ((0.18 - pf1) / 0.18).clamp(0.0, 1.0) * (pid > 0.72).float()
+    pits = ((0.20 - pf1) / 0.20).clamp(0.0, 1.0) * (pid > 0.70).float()
+    speck_dark = ((0.18 - pf1) / 0.18).clamp(0.0, 1.0) * (pid < 0.18).float()
 
     # Control-joint groove + beveled trowel border along 1 horizontal & 1 vertical edge (2.0m x 2.0m slabs)
     u = torch.arange(res, device=DEVICE, dtype=torch.float32) / float(res)
@@ -214,25 +215,27 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
     dy_e = torch.minimum(gy, 1.0 - gy)
     e_dist = torch.minimum(dx_e, dy_e)
     # Slight chip jitter along joint lip
-    chip = (_periodic_fbm(res, [(48, 48, 0.6), (128, 128, 0.4)], seed + 5) - 0.5) * 0.0022
-    joint = ((0.0045 - (e_dist + chip)) / 0.0045).clamp(0.0, 1.0)
-    trowel_band = (1.0 - ((e_dist - 0.005) / 0.028).clamp(0.0, 1.0)) * (1.0 - joint)
+    chip = (_periodic_fbm(res, [(48, 48, 0.6), (128, 128, 0.4)], seed + 5) - 0.5) * 0.0028
+    joint = ((0.0062 - (e_dist + chip)) / 0.0062).clamp(0.0, 1.0)
+    trowel_band = (1.0 - ((e_dist - 0.006) / 0.036).clamp(0.0, 1.0)) * (1.0 - joint)
 
-    h_mm = (broom * (1.0 - 0.78 * trowel_band) * 0.72 + sand * 0.48 + (blotch - 0.5) * 1.1
-            - pits * 1.35 - joint * 5.2)
-    normal, ao = _height_to_normal_ao(h_mm, tile_mm=2000.0, ao_radius_px=9, ao_gain=0.60)
+    h_mm = (broom * (1.0 - 0.78 * trowel_band) * 1.25 + sand * 0.72 + (blotch - 0.5) * 1.45
+            - pits * 1.85 - joint * 7.8)
+    normal, ao = _height_to_normal_ao(h_mm, tile_mm=2000.0, ao_radius_px=9, ao_gain=0.72)
 
-    # Realistic sun-aged warm coastal concrete (NEVER uniform neutral CGI grey!)
-    base_col = torch.tensor([0.38, 0.365, 0.335], device=DEVICE)
-    warm_stain = torch.tensor([0.27, 0.245, 0.205], device=DEVICE)
-    tannin = ((blotch - 0.52) * 2.5).clamp(0.0, 1.0)
-    albedo = torch.lerp(base_col, warm_stain, (tannin * 0.52)[..., None])
-    albedo = albedo * (0.90 + 0.18 * sand[..., None] - 0.10 * pits[..., None])
-    # Slightly darker dusty joint crevice
-    albedo = torch.lerp(albedo, torch.tensor([0.11, 0.105, 0.095], device=DEVICE), (joint * 0.85)[..., None])
-    albedo = albedo * (0.76 + 0.24 * ao[..., None])
+    # Realistic sun-aged warm coastal concrete with clear broom bristle & aggregate contrast
+    base_col = torch.tensor([0.39, 0.37, 0.335], device=DEVICE)
+    warm_stain = torch.tensor([0.23, 0.205, 0.165], device=DEVICE)
+    tannin = ((blotch - 0.48) * 2.6).clamp(0.0, 1.0)
+    albedo = torch.lerp(base_col, warm_stain, (tannin * 0.58)[..., None])
+    albedo = albedo * (0.86 + 0.22 * broom[..., None] * (1.0 - 0.7 * trowel_band[..., None])
+                       + 0.16 * (sand - 0.5)[..., None] - 0.16 * pits[..., None] - 0.22 * speck_dark[..., None])
+    # Slightly darker dusty joint crevice + pale troweled shoulder lip
+    albedo = albedo * (1.0 + 0.08 * trowel_band[..., None])
+    albedo = torch.lerp(albedo, torch.tensor([0.085, 0.080, 0.072], device=DEVICE), (joint * 0.90)[..., None])
+    albedo = albedo * (0.66 + 0.34 * ao[..., None])
 
-    rough = (0.86 - 0.12 * trowel_band - 0.08 * sand + 0.07 * tannin + 0.09 * joint).clamp(0.58, 0.96)
+    rough = (0.86 - 0.14 * trowel_band - 0.08 * sand + 0.08 * tannin + 0.10 * joint).clamp(0.56, 0.96)
     metal = torch.zeros_like(rough)
     _save_triplet(out_dir, "concrete_broom_2k", albedo, normal, ao, rough, metal)
     torch.cuda.synchronize()
@@ -240,33 +243,49 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202):
 
 
 def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
-    """Authentic Southern California sand-float stucco: sweeping trowel arcs, dense quartz grit & subtle salt wash."""
+    """Authentic Southern California sand-float stucco: sweeping steel-trowel lap arcs, dense quartz grit & micro-pores."""
     t0 = time.perf_counter()
-    # Sweeping steel-trowel arcs via anisotropic warped Voronoi + directional fBm
-    wx = (_periodic_fbm(res, [(4, 4, 0.6), (9, 9, 0.4)], seed + 1) - 0.5) * 0.18
-    wy = (_periodic_fbm(res, [(4, 4, 0.6), (9, 9, 0.4)], seed + 2) - 0.5) * 0.18
+    # Sweeping steel-trowel crescent lap-ridges via warped anisotropic waves + Voronoi trowel passes
+    wx = (_periodic_fbm(res, [(4, 4, 0.6), (9, 9, 0.4)], seed + 1) - 0.5) * 0.24
+    wy = (_periodic_fbm(res, [(4, 4, 0.6), (9, 9, 0.4)], seed + 2) - 0.5) * 0.24
     u = torch.arange(res, device=DEVICE, dtype=torch.float32) / float(res) * (2.0 * math.pi)
     gy, gx = torch.meshgrid(u, u, indexing="ij")
-    swirl = torch.sin(3.0 * (gx + wx * 4.0) + 2.0 * torch.cos(2.0 * (gy + wy * 4.0))) * 0.5 + 0.5
-    trowel_ridge = _periodic_fbm(res, [(6, 6, 0.5), (14, 14, 0.35), (32, 32, 0.15)], seed + 3)
-    # Dense sharp quartz-sand aggregate micro-bumps (1.5-3 mm)
-    sand_f1, _, sand_id = _periodic_voronoi(res, 220, 220, 0.94, seed + 4)
-    grit = (1.0 - sand_f1 * 1.45).clamp(0.0, 1.0)
-    fine_grit = _periodic_fbm(res, [(128, 128, 0.5), (384, 384, 0.5)], seed + 5)
-    # Gravity coastal rain-streaking
-    streaks = _periodic_fbm(res, [(18, 3, 0.55), (42, 6, 0.45)], seed + 6)
-    # Hairline thermal stucco micro-crack
-    cf1, cf2, _ = _periodic_voronoi(res, 4, 4, 0.85, seed + 7)
-    hairline = ((0.008 - (cf2 - cf1)).clamp(0.0, 0.008) / 0.008) * (trowel_ridge > 0.64).float()
+    arc_phase = 3.0 * (gx + wx * 4.5) + 2.0 * torch.cos(2.0 * (gy + wy * 4.5))
+    swirl = torch.sin(arc_phase) * 0.5 + 0.5
+    # Crisp asymmetric steel-trowel lift-off lap edge
+    lap_edge = (1.0 - torch.abs(torch.cos(arc_phase * 0.5))).pow(4.0)
+    trowel_ridge = _periodic_fbm(res, [(5, 5, 0.48), (13, 13, 0.34), (29, 29, 0.18)], seed + 3)
 
-    h_mm = swirl * 0.85 + trowel_ridge * 1.15 + grit * 0.95 + fine_grit * 0.42 - hairline * 2.2
-    normal, ao = _height_to_normal_ao(h_mm, tile_mm=1800.0, ao_radius_px=7, ao_gain=0.52)
+    # Dense sharp quartz-sand float aggregate micro-bumps (1.5-3.5 mm) + tiny air pinholes
+    sand_f1, _, sand_id = _periodic_voronoi(res, 196, 196, 0.94, seed + 4)
+    grit = (1.0 - sand_f1 * 1.48).clamp(0.0, 1.0)
+    pinholes = ((0.16 - sand_f1) / 0.16).clamp(0.0, 1.0) * (sand_id > 0.84).float()
+    fine_grit = _periodic_fbm(res, [(96, 96, 0.45), (256, 256, 0.55)], seed + 5)
 
-    # Neutral light sand-float base (engine tints per building via material baseColor!)
-    albedo = torch.full((res, res, 3), 0.78, device=DEVICE)
-    albedo = albedo * (0.92 + 0.10 * grit[..., None] - 0.08 * streaks[..., None] - 0.18 * hairline[..., None])
-    albedo = albedo * (0.80 + 0.20 * ao[..., None])
-    rough = (0.86 - 0.08 * swirl + 0.07 * grit + 0.05 * streaks).clamp(0.68, 0.96)
+    # Gravity coastal rain-streaking & warm mineral mottling
+    streaks = _periodic_fbm(res, [(16, 3, 0.55), (38, 6, 0.45)], seed + 6)
+    mineral_mottle = _periodic_fbm(res, [(4, 4, 0.55), (11, 11, 0.45)], seed + 8)
+
+    # Domain-warped meandering thermal hairline stucco micro-crack (never straight Voronoi polygons!)
+    cf1, cf2, _ = _periodic_voronoi(res, 4, 4, 0.92, seed + 7)
+    cwarp = (_periodic_fbm(res, [(8, 8, 0.55), (24, 24, 0.45)], seed + 9) - 0.5) * 0.16
+    crack_d = (cf2 - cf1 + cwarp).abs()
+    hairline = ((0.0085 - crack_d).clamp(0.0, 0.0085) / 0.0085) * ((trowel_ridge - 0.56) * 4.0).clamp(0.0, 1.0)
+
+    h_mm = (swirl * 1.45 + lap_edge * 1.15 + trowel_ridge * 1.65 + grit * 1.55
+            + fine_grit * 0.70 - pinholes * 1.40 - hairline * 3.2)
+    normal, ao = _height_to_normal_ao(h_mm, tile_mm=1650.0, ao_radius_px=8, ao_gain=0.72)
+
+    # Neutral-warm sand-float stucco base (preserves per-building engine tinting while reading as rich tactile plaster!)
+    warm_base = torch.tensor([0.76, 0.74, 0.70], device=DEVICE)
+    mineral_cool = torch.tensor([0.65, 0.64, 0.62], device=DEVICE)
+    albedo = torch.lerp(mineral_cool, warm_base, mineral_mottle[..., None])
+    albedo = albedo * (
+        0.88 + 0.14 * grit[..., None] + 0.07 * lap_edge[..., None]
+        - 0.11 * streaks[..., None] - 0.16 * pinholes[..., None] - 0.28 * hairline[..., None]
+    )
+    albedo = albedo * (0.64 + 0.36 * ao[..., None])
+    rough = (0.87 - 0.10 * swirl + 0.08 * grit + 0.06 * streaks).clamp(0.66, 0.97)
     metal = torch.zeros_like(rough)
     _save_triplet(out_dir, "stucco_2k", albedo, normal, ao, rough, metal)
     torch.cuda.synchronize()

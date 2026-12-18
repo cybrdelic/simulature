@@ -89,36 +89,53 @@ def solve_climate_fields(
     wind_mag = torch.sqrt(wx * wx + wy * wy + 1e-8)
     gust_exposure = (wind_mag / max(cfg.wind_speed_ms, 0.1)).clamp(0.0, 1.8)
 
-    # 2) Iterative steepest-descent hydraulic runoff & topographic pooling (D4 flux routing on GPU)
+    # 2) Iterative steepest-descent hydraulic runoff & topographic pooling (D8 isotropic flux routing on GPU)
     precip_rate = cfg.annual_precip_mm / 1000.0
     water = torch.full_like(H, precip_rate * 0.04)
     flux_acc = torch.zeros_like(H)
+    inv_sqrt2 = 0.70710678
     for _ in range(runoff_steps):
-        wp = F.pad(water[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-        # Positive drop to each 4-neighbor
-        dL = (H - Hp[1:-1, :-2]).clamp_min(0.0)
-        dR = (H - Hp[1:-1, 2:]).clamp_min(0.0)
-        dU = (H - Hp[:-2, 1:-1]).clamp_min(0.0)
-        dD = (H - Hp[2:, 1:-1]).clamp_min(0.0)
-        d_sum = dL + dR + dU + dD
+        # Positive slope-weighted drop to all 8 neighbors (cardinals + 1/sqrt(2)-weighted diagonals -> zero diamond creases!)
+        dL  = (H - Hp[1:-1, :-2]).clamp_min(0.0)
+        dR  = (H - Hp[1:-1, 2:]).clamp_min(0.0)
+        dU  = (H - Hp[:-2, 1:-1]).clamp_min(0.0)
+        dD  = (H - Hp[2:, 1:-1]).clamp_min(0.0)
+        dUL = (H - Hp[:-2, :-2]).clamp_min(0.0) * inv_sqrt2
+        dUR = (H - Hp[:-2, 2:]).clamp_min(0.0) * inv_sqrt2
+        dDL = (H - Hp[2:, :-2]).clamp_min(0.0) * inv_sqrt2
+        dDR = (H - Hp[2:, 2:]).clamp_min(0.0) * inv_sqrt2
+
+        d_sum = dL + dR + dU + dD + dUL + dUR + dDL + dDR
         can_flow = d_sum > 1e-5
         denom = torch.where(can_flow, d_sum, torch.ones_like(d_sum))
         outflow = torch.where(can_flow, water * 0.72, torch.zeros_like(water))
-        # Send proportional flux to downhill neighbors
-        fL = outflow * (dL / denom)
-        fR = outflow * (dR / denom)
-        fU = outflow * (dU / denom)
-        fD = outflow * (dD / denom)
+
+        fL  = outflow * (dL / denom)
+        fR  = outflow * (dR / denom)
+        fU  = outflow * (dU / denom)
+        fD  = outflow * (dD / denom)
+        fUL = outflow * (dUL / denom)
+        fUR = outflow * (dUR / denom)
+        fDL = outflow * (dDL / denom)
+        fDR = outflow * (dDR / denom)
+
         inflow = (
             F.pad(fR[:, :-1], (1, 0, 0, 0))
             + F.pad(fL[:, 1:], (0, 1, 0, 0))
             + F.pad(fD[:-1, :], (0, 0, 1, 0))
             + F.pad(fU[1:, :], (0, 0, 0, 1))
+            + F.pad(fDR[:-1, :-1], (1, 0, 1, 0))
+            + F.pad(fDL[:-1, 1:], (0, 1, 1, 0))
+            + F.pad(fUR[1:, :-1], (1, 0, 0, 1))
+            + F.pad(fUL[1:, 1:], (0, 1, 0, 1))
         )
         water = (water - outflow + inflow + precip_rate * 0.008).clamp(0.0, 8.0)
         flux_acc = flux_acc + outflow
 
-    runoff_flux = (flux_acc / max(runoff_steps * precip_rate * 0.04, 1e-5)).clamp(0.0, 5.0)
+    runoff_flux = _gauss_blur(
+        (flux_acc / max(runoff_steps * precip_rate * 0.04, 1e-5)).clamp(0.0, 5.0),
+        sigma=0.75,
+    )
     # Standing water pools in low-slope depressions with high accumulated water
     depression = (h_macro - H).clamp_min(0.0)
     standing_water = (torch.tanh(water * 0.65) * torch.exp(-slope * 5.5) * (0.35 + 0.65 * torch.tanh(depression * 2.5))).clamp(0.0, 1.0)
@@ -168,6 +185,26 @@ def save_climate_npz(fields: dict[str, torch.Tensor], out_path: Path, cfg: Clima
     return out_path
 
 
+def _periodic_weather_fbm(
+    H: int, W: int, octaves: list[tuple[int, float]], seed: int, device: torch.device
+) -> torch.Tensor:
+    """Strictly periodic multi-scale GPU noise in [0, 1] for organic micro-tuft moss & salt breakup."""
+    ys = (torch.arange(H, device=device, dtype=torch.float32) + 0.5) / float(H)
+    xs = (torch.arange(W, device=device, dtype=torch.float32) + 0.5) / float(W)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    acc = torch.zeros((H, W), device=device, dtype=torch.float32)
+    wsum = 0.0
+    for idx, (freq, wt) in enumerate(octaves):
+        g = torch.Generator(device=device).manual_seed(seed + idx * 131)
+        grid = torch.rand((1, 1, freq, freq), generator=g, device=device, dtype=torch.float32)
+        gp = F.pad(grid, (2, 2, 2, 2), mode="circular")
+        uv = torch.stack(((gx * freq + 2.0) / (freq + 4.0), (gy * freq + 2.0) / (freq + 4.0)), dim=-1)
+        layer = F.grid_sample(gp, 2.0 * uv[None] - 1.0, mode="bicubic", align_corners=False)[0, 0]
+        acc = acc + wt * layer.clamp(0.0, 1.0)
+        wsum += wt
+    return (acc / max(wsum, 1e-6)).clamp(0.0, 1.0)
+
+
 def apply_climate_weathering(
     albedo_lin: np.ndarray | torch.Tensor,
     roughness: np.ndarray | torch.Tensor,
@@ -199,6 +236,10 @@ def apply_climate_weathering(
     salt = resample("salt_corrosion").clamp(0.0, 1.0) * s
     bleach = resample("sun_bleaching").clamp(0.0, 1.0) * s
 
+    # Strictly periodic multi-scale organic breakup so weathered 2K packs stay 100% tileable with tactile tufts & salt crystals
+    moss_tuft = _periodic_weather_fbm(H, W, [(10, 0.35), (28, 0.40), (72, 0.25)], seed=4101, device=device)
+    salt_crust = _periodic_weather_fbm(H, W, [(8, 0.30), (24, 0.38), (64, 0.32)], seed=4207, device=device)
+
     # 1. Solar UV photo-oxidation bleaching on exposed dry faces
     luma = (0.2126 * alb[..., 0] + 0.7152 * alb[..., 1] + 0.0722 * alb[..., 2]).unsqueeze(-1)
     silver_warm = torch.tensor([0.52, 0.49, 0.45], device=device).view(1, 1, 3) ** 2.2
@@ -208,22 +249,26 @@ def apply_climate_weathering(
     wet_darken = torch.pow(bleached.clamp_min(1e-4), 1.0 + 0.68 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1))
     wet_albedo = torch.lerp(bleached, wet_darken * (1.0 - 0.28 * porosity * moist.clamp(0.0, 1.0).unsqueeze(-1)), moist.clamp(0.0, 1.0).unsqueeze(-1))
 
-    # 3. Biological moss colonization (chlorophyll-olive micro-tufts preferring shaded damp crevices)
-    crevice_bias = (1.15 - 0.55 * ao_t).clamp(0.4, 1.15)
-    moss_w = (moss * crevice_bias * 0.78).clamp(0.0, 0.85)
-    moss_col = torch.tensor([0.16, 0.25, 0.085], device=device).view(1, 1, 3) ** 2.2
+    # 3. Biological moss colonization (clustered chlorophyll-olive micro-tufts preferring shaded damp crevices)
+    crevice_bias = (1.18 - 0.58 * ao_t).clamp(0.4, 1.18)
+    tuft_mod = torch.sigmoid((moss_tuft - 0.42) * 5.2) * 1.35 + 0.22
+    moss_w = (moss * crevice_bias * tuft_mod * 0.78).clamp(0.0, 0.90)
+    moss_deep = torch.tensor([0.11, 0.20, 0.055], device=device).view(1, 1, 3) ** 2.2
+    moss_warm = torch.tensor([0.24, 0.31, 0.105], device=device).view(1, 1, 3) ** 2.2
+    moss_col = torch.lerp(moss_deep, moss_warm, moss_tuft.unsqueeze(-1))
     weathered = torch.lerp(wet_albedo, moss_col, moss_w.unsqueeze(-1))
 
-    # 4. Coastal marine salt-spray efflorescence & mineral crust on exposed windward faces
-    salt_w = (salt * (0.45 + 0.55 * ao_t) * 0.58).clamp(0.0, 0.72)
-    salt_col = torch.tensor([0.84, 0.83, 0.79], device=device).view(1, 1, 3) ** 2.2
+    # 4. Coastal marine salt-spray efflorescence & crystalline mineral crust on exposed windward faces
+    crust_mod = (0.55 + 0.95 * salt_crust.pow(1.25))
+    salt_w = (salt * (0.45 + 0.55 * ao_t) * crust_mod * 0.58).clamp(0.0, 0.78)
+    salt_col = torch.tensor([0.85, 0.84, 0.80], device=device).view(1, 1, 3) ** 2.2
     out_alb = torch.lerp(weathered, salt_col, salt_w.unsqueeze(-1)).clamp(0.0, 1.0)
 
     # Roughness: wet film smooths microfacets; moss & salt efflorescence increase matte roughness
     wet_rgh = torch.lerp(rgh, (rgh * 0.32).clamp(0.04, 0.35), (0.65 * moist + 0.75 * water_film).clamp(0.0, 1.0))
-    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.91), moss_w * 0.75)
-    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.86), salt_w * 0.60).clamp(0.03, 0.99)
-    out_ao = (ao_t * (1.0 - 0.14 * moss_w)).clamp(0.05, 1.0)
+    out_rgh = torch.lerp(wet_rgh, torch.full_like(rgh, 0.92), moss_w * 0.78)
+    out_rgh = torch.lerp(out_rgh, torch.full_like(rgh, 0.88), salt_w * 0.64).clamp(0.03, 0.99)
+    out_ao = (ao_t * (1.0 - 0.16 * moss_w)).clamp(0.05, 1.0)
 
     return {
         "albedo_lin": out_alb,

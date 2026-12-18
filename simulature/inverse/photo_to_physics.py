@@ -70,8 +70,48 @@ def _periodic_basis(res: int, freq_x: int, freq_y: int, seed: int, device: torch
     return (out - out.mean()) / (out.std() + 1e-6)
 
 
+def _periodic_voronoi_ridge(res: int, cells_x: int, cells_y: int, jitter: float, seed: int, device: torch.device) -> torch.Tensor:
+    """Strictly periodic Voronoi cell-edge distance (F2 - F1): 0 along sharp polygonal plate fissures, >0 on plates."""
+    g = torch.Generator(device=device).manual_seed(seed)
+    px = torch.rand((cells_y, cells_x), generator=g, device=device) * jitter + 0.5 * (1.0 - jitter)
+    py = torch.rand((cells_y, cells_x), generator=g, device=device) * jitter + 0.5 * (1.0 - jitter)
+    ys = (torch.arange(res, device=device, dtype=torch.float32) + 0.5) / float(res) * cells_y
+    xs = (torch.arange(res, device=device, dtype=torch.float32) + 0.5) / float(res) * cells_x
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    iy = torch.floor(gy).long()
+    ix = torch.floor(gx).long()
+    fy = gy - iy.float()
+    fx = gx - ix.float()
+    f1 = torch.full((res, res), 1e9, device=device, dtype=torch.float32)
+    f2 = torch.full((res, res), 1e9, device=device, dtype=torch.float32)
+    for dy in (-1, 0, 1):
+        ny = (iy + dy) % cells_y
+        for dx in (-1, 0, 1):
+            nx = (ix + dx) % cells_x
+            rx = dx + px[ny, nx] - fx
+            ry = dy + py[ny, nx] - fy
+            d = torch.sqrt(rx * rx + ry * ry + 1e-8)
+            better1 = d < f1
+            f2 = torch.where(better1, f1, torch.minimum(f2, d))
+            f1 = torch.where(better1, d, f1)
+    return (f2 - f1).clamp(0.0, 1.5)
+
+
+def _sample_periodic_warped(field: torch.Tensor, dx: torch.Tensor, dy: torch.Tensor) -> torch.Tensor:
+    """Differentiably domain-warp a strictly periodic 2D field with zero seam artifacts."""
+    H, W = field.shape
+    ys = (torch.arange(H, device=field.device, dtype=torch.float32) + 0.5) / float(H)
+    xs = (torch.arange(W, device=field.device, dtype=torch.float32) + 0.5) / float(W)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    wx = torch.remainder(gx + dx, 1.0)
+    wy = torch.remainder(gy + dy, 1.0)
+    fp = F.pad(field[None, None], (1, 1, 1, 1), mode="circular")
+    uv = torch.stack(((wx * W + 1.0) / (W + 2.0), (wy * H + 1.0) / (H + 2.0)), dim=-1)
+    return F.grid_sample(fp, 2.0 * uv[None] - 1.0, mode="bilinear", align_corners=False)[0, 0]
+
+
 class DifferentiableContinuumSurface(torch.nn.Module):
-    """Differentiable periodic multi-scale fracture & micro-relief surface synthesizer."""
+    """Differentiable periodic domain-warped fracture-plate, directional grain & micro-relief surface synthesizer."""
 
     def __init__(self, device: torch.device, seed: int = 108):
         super().__init__()
@@ -81,13 +121,18 @@ class DifferentiableContinuumSurface(torch.nn.Module):
         self.outer_raw = torch.nn.Parameter(torch.tensor([0.0, -0.3, -0.6], device=device))
         self.inner_raw = torch.nn.Parameter(torch.tensor([-0.3, -0.6, -1.0], device=device))
         self.fissure_raw = torch.nn.Parameter(torch.tensor([-2.0, -2.3, -2.6], device=device))
-        self.fissure_thr_raw = torch.nn.Parameter(torch.tensor(-0.3, device=device))
-        self.fissure_sharp_raw = torch.nn.Parameter(torch.tensor(0.8, device=device))
-        self.aniso_mix_raw = torch.nn.Parameter(torch.tensor(0.4, device=device))
-        self.scale_weights_raw = torch.nn.Parameter(torch.tensor([0.3, 0.2, -0.2], device=device))
-        self.ridge_pow_raw = torch.nn.Parameter(torch.tensor(0.2, device=device))
-        self.flaking_raw = torch.nn.Parameter(torch.tensor(0.0, device=device))
+        self.fissure_thr_raw = torch.nn.Parameter(torch.tensor(-0.4, device=device))
+        self.fissure_sharp_raw = torch.nn.Parameter(torch.tensor(1.1, device=device))
+        self.aniso_mix_raw = torch.nn.Parameter(torch.tensor(0.5, device=device))
+        self.scale_weights_raw = torch.nn.Parameter(torch.tensor([0.4, 0.25, -0.1], device=device))
+        self.ridge_pow_raw = torch.nn.Parameter(torch.tensor(0.3, device=device))
+        self.flaking_raw = torch.nn.Parameter(torch.tensor(0.1, device=device))
         self.relief_raw = torch.nn.Parameter(torch.tensor(0.3, device=device))
+        # Expressive continuum controls: Voronoi plate fracture mix, domain warp, longitudinal fiber grain & sub-cracks
+        self.plate_mix_raw = torch.nn.Parameter(torch.tensor(0.6, device=device))
+        self.warp_amp_raw = torch.nn.Parameter(torch.tensor(-0.2, device=device))
+        self.grain_amp_raw = torch.nn.Parameter(torch.tensor(0.2, device=device))
+        self.subcrack_raw = torch.nn.Parameter(torch.tensor(-0.3, device=device))
 
     def _build_bank(self, res: int) -> dict[str, torch.Tensor]:
         s = self.seed
@@ -96,14 +141,21 @@ class DifferentiableContinuumSurface(torch.nn.Module):
             "iso_lo": _periodic_basis(res, 6, 6, s + 1, d),
             "iso_mid": _periodic_basis(res, 18, 18, s + 2, d),
             "iso_hi": _periodic_basis(res, 56, 56, s + 3, d),
-            "v_lo": _periodic_basis(res, 16, 4, s + 11, d),
-            "v_mid": _periodic_basis(res, 44, 10, s + 12, d),
-            "v_hi": _periodic_basis(res, 112, 26, s + 13, d),
-            "h_lo": _periodic_basis(res, 4, 16, s + 21, d),
-            "h_mid": _periodic_basis(res, 10, 44, s + 22, d),
-            "h_hi": _periodic_basis(res, 26, 112, s + 23, d),
-            "flake": _periodic_basis(res, 10, 10, s + 31, d),
+            "v_lo": _periodic_basis(res, 18, 4, s + 11, d),
+            "v_mid": _periodic_basis(res, 48, 9, s + 12, d),
+            "v_hi": _periodic_basis(res, 128, 22, s + 13, d),
+            "h_lo": _periodic_basis(res, 4, 18, s + 21, d),
+            "h_mid": _periodic_basis(res, 9, 48, s + 22, d),
+            "h_hi": _periodic_basis(res, 22, 128, s + 23, d),
+            "flake": _periodic_basis(res, 10, 6, s + 31, d),
             "micro": _periodic_basis(res, 160, 160, s + 41, d),
+            "warp_x": _periodic_basis(res, 8, 5, s + 51, d),
+            "warp_y": _periodic_basis(res, 5, 8, s + 52, d),
+            # Sharp polygonal plate-fracture distance fields (vertical, horizontal & isotropic Voronoi tessellations)
+            "vor_v": _periodic_voronoi_ridge(res, 12, 4, 0.88, s + 61, d),
+            "vor_v_sub": _periodic_voronoi_ridge(res, 28, 8, 0.85, s + 62, d),
+            "vor_h": _periodic_voronoi_ridge(res, 4, 12, 0.88, s + 63, d),
+            "vor_i": _periodic_voronoi_ridge(res, 8, 8, 0.88, s + 64, d),
         }
 
     def synthesize(
@@ -123,7 +175,6 @@ class DifferentiableContinuumSurface(torch.nn.Module):
             grey = outer.mean() * 0.92 + 0.08
             outer = torch.lerp(outer, grey.expand_as(outer), min(max(aging, 0.0), 1.0) * 0.48)
         if wetness > 0.0:
-            # Porous darkening (internal reflection absorption in wet micro-pores)
             wet_k = 1.0 - 0.42 * min(wetness, 1.0)
             outer, inner, fissure = outer * wet_k, inner * wet_k, fissure * (wet_k * 0.9)
         if char_intensity > 0.0:
@@ -138,36 +189,53 @@ class DifferentiableContinuumSurface(torch.nn.Module):
         w_h = F.relu(-aniso)
         w_i = 1.0 - aniso.abs()
 
+        # Differentiable periodic domain warp -> organic meandering fissures & curved bark plates
+        warp_amp = 0.022 * torch.sigmoid(self.warp_amp_raw)
+        dx_w = bank["warp_x"] * warp_amp
+        dy_w = bank["warp_y"] * warp_amp * 0.55
+
+        vor_main = w_i * bank["vor_i"] + w_v * bank["vor_v"] + w_h * bank["vor_h"]
+        vor_warped = _sample_periodic_warped(vor_main, dx_w, dy_w)
+        vor_sub = _sample_periodic_warped(bank["vor_v_sub"], dx_w * 0.7, dy_w * 0.7)
+
         f_lo = w_i * bank["iso_lo"] + w_v * bank["v_lo"] + w_h * bank["h_lo"]
         f_mid = w_i * bank["iso_mid"] + w_v * bank["v_mid"] + w_h * bank["h_mid"]
         f_hi = w_i * bank["iso_hi"] + w_v * bank["v_hi"] + w_h * bank["h_hi"]
 
-        # Ridged continuum fracture front (|f| near 0 = crack trough, |f| large = intact plate)
-        r_pow = 0.75 + 1.5 * torch.sigmoid(self.ridge_pow_raw)
-        plate_field = (
-            w_scales[0] * (1.0 - torch.abs(f_lo).clamp(0.0, 2.5) / 2.5).pow(r_pow)
-            + w_scales[1] * (1.0 - torch.abs(f_mid).clamp(0.0, 2.5) / 2.5).pow(r_pow)
+        # Blend Voronoi fracture plates with continuous ridged multi-scale basis
+        r_pow = 0.60 + 1.4 * torch.sigmoid(self.ridge_pow_raw)
+        cont_field = (
+            w_scales[0] * (torch.abs(f_lo).clamp(0.0, 2.5) / 2.5).pow(r_pow)
+            + w_scales[1] * (torch.abs(f_mid).clamp(0.0, 2.5) / 2.5).pow(r_pow)
             + w_scales[2] * (0.5 + 0.5 * torch.tanh(f_hi))
         )
-        # Normalize to [0, 1]
+        plate_mix = torch.sigmoid(self.plate_mix_raw)
+        vor_plate = torch.tanh(vor_warped * 3.2).pow(0.75)
+        sub_crack = torch.sigmoid(self.subcrack_raw) * 0.28 * (1.0 - torch.tanh(vor_sub * 4.5))
+        plate_field = ((1.0 - plate_mix) * cont_field + plate_mix * vor_plate - sub_crack).clamp(0.0, 1.5)
+
         p_min, p_max = plate_field.min().detach(), plate_field.max().detach()
         h_norm = (plate_field - p_min) / (p_max - p_min + 1e-5)
 
-        thr = 0.15 + 0.55 * torch.sigmoid(self.fissure_thr_raw)
-        sharp = 3.0 + 18.0 * torch.sigmoid(self.fissure_sharp_raw)
-        fissure_mask = torch.sigmoid((thr - h_norm) * sharp)  # 1 inside fissures, 0 on plates
-        flake_mix = torch.sigmoid(self.flaking_raw) * torch.sigmoid(bank["flake"] * 1.6)
+        thr = 0.08 + 0.48 * torch.sigmoid(self.fissure_thr_raw)
+        sharp = 8.0 + 36.0 * torch.sigmoid(self.fissure_sharp_raw)
+        fissure_mask = torch.sigmoid((thr - h_norm) * sharp)  # crisp 1 inside fissures, 0 on intact plates
+        flake_mix = torch.sigmoid(self.flaking_raw) * torch.sigmoid(_sample_periodic_warped(bank["flake"], dx_w * 0.5, dy_w * 0.5) * 1.8)
 
+        # Directional fine fiber grain across intact plates + high-frequency mineral micro-roughness
+        grain_amp = 0.24 * torch.sigmoid(self.grain_amp_raw)
+        grain_mod = 1.0 + grain_amp * torch.tanh(f_hi * 0.9) + 0.14 * torch.tanh(bank["micro"] * 0.9)
         plate_col = outer[None, None, :] * (1.0 - flake_mix[..., None]) + inner[None, None, :] * flake_mix[..., None]
-        micro_mod = 1.0 + 0.12 * torch.tanh(bank["micro"] * 0.8)
-        albedo = (plate_col * (1.0 - fissure_mask[..., None]) + fissure[None, None, :] * fissure_mask[..., None]) * micro_mod[..., None]
+        albedo = (plate_col * (1.0 - fissure_mask[..., None]) + fissure[None, None, :] * fissure_mask[..., None]) * grain_mod[..., None]
         albedo = albedo.clamp(0.004, 0.96)
 
         relief_mm = 4.0 + 24.0 * torch.sigmoid(self.relief_raw)
-        height_mm = (h_norm * (1.0 - 0.55 * fissure_mask) + 0.06 * torch.tanh(bank["micro"])).clamp(0.0, 1.0) * relief_mm
+        height_mm = (
+            h_norm * (1.0 - 0.65 * fissure_mask) + 0.07 * torch.tanh(f_hi) + 0.04 * torch.tanh(bank["micro"])
+        ).clamp(0.0, 1.0) * relief_mm
 
         rough_base = (0.78 - 0.44 * min(wetness, 1.0) + 0.08 * (1.0 - h_norm)).clamp(0.14, 0.96)
-        rough = torch.lerp(rough_base, torch.full_like(rough_base, max(0.28, 0.91 - 0.35 * wetness)), fissure_mask)
+        rough = torch.lerp(rough_base, torch.full_like(rough_base, max(0.28, 0.92 - 0.35 * wetness)), fissure_mask)
         return {
             "albedo_lin": albedo,
             "height_mm": height_mm,
@@ -185,36 +253,47 @@ class DifferentiableContinuumSurface(torch.nn.Module):
         }
 
 
-def _spectral_grad_summary(rgb_lin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Differentiable perceptual summary: color mean/std, quantiles, 2D FFT radial+angular log-PSD, and directional gradients."""
+def _spectral_grad_summary(rgb_lin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiable perceptual summary: color moments, fine quantiles, 24x24 2D FFT PSD, directional gradients & multi-scale structure-tensor Gram."""
     flat = rgb_lin.reshape(-1, 3)
     c_mean = flat.mean(dim=0)
     c_std = flat.std(dim=0)
-    qs = torch.tensor([0.1, 0.25, 0.5, 0.75, 0.9], device=rgb_lin.device)
+    qs = torch.tensor([0.04, 0.12, 0.25, 0.45, 0.65, 0.82, 0.94], device=rgb_lin.device)
     c_quant = torch.quantile(flat, qs, dim=0)
 
     luma = rgb_lin[..., 0] * 0.2126 + rgb_lin[..., 1] * 0.7152 + rgb_lin[..., 2] * 0.0722
     luma_z = luma - luma.mean()
 
-    # Windowed 2D FFT log-magnitude (captures spatial frequency bands + vertical vs horizontal anisotropy!)
     h, w = luma.shape
     win = torch.hann_window(h, device=luma.device)[:, None] * torch.hann_window(w, device=luma.device)[None, :]
     spec = torch.fft.fftshift(torch.fft.fft2(luma_z * win)).abs()
-    log_psd = torch.log1p(spec / (h * w) * 120.0)
-    # Pool 2D log-PSD into 16x16 directional frequency grid (translation-invariant & smooth!)
-    psd_grid = F.adaptive_avg_pool2d(log_psd[None, None], (16, 16))[0, 0]
+    log_psd = torch.log1p(spec / (h * w) * 140.0)
+    psd_grid = F.adaptive_avg_pool2d(log_psd[None, None], (24, 24))[0, 0]
 
-    # Multi-scale directional gradient RMS
+    # Multi-scale directional gradient RMS + structure-tensor anisotropy & fissure sharpness moments
     grads = []
+    gram_feats = []
     cur = luma[None, None]
-    for _ in range(3):
+    for _ in range(4):
         gx = cur[:, :, :, 1:] - cur[:, :, :, :-1]
         gy = cur[:, :, 1:, :] - cur[:, :, :-1, :]
-        grads.append(torch.sqrt((gx * gx).mean() + 1e-8))
-        grads.append(torch.sqrt((gy * gy).mean() + 1e-8))
+        gxc = gx[:, :, :-1, :]
+        gyc = gy[:, :, :, :-1]
+        ex = torch.sqrt((gxc * gxc).mean() + 1e-8)
+        ey = torch.sqrt((gyc * gyc).mean() + 1e-8)
+        grads.append(ex)
+        grads.append(ey)
+        gram_feats.extend([
+            (gxc * gxc).mean(),
+            (gyc * gyc).mean(),
+            (gxc * gyc).mean(),
+            (gxc.abs().mean() / (ex + 1e-5)),
+            (gyc.abs().mean() / (ey + 1e-5)),
+        ])
         cur = F.avg_pool2d(cur, 2)
     grad_vec = torch.stack(grads)
-    return c_mean, c_std, c_quant, psd_grid, grad_vec
+    gram_vec = torch.stack(gram_feats)
+    return c_mean, c_std, c_quant, psd_grid, grad_vec, gram_vec
 
 
 def fit_photo_to_physics(
@@ -249,14 +328,14 @@ def fit_photo_to_physics(
         arr = np.asarray(img, dtype=np.float32) / 255.0
 
     tgt_lin = _srgb_to_linear(torch.from_numpy(arr).to(device))
-    t_mean, t_std, t_quant, t_psd, t_grad = _spectral_grad_summary(tgt_lin)
+    t_mean, t_std, t_quant, t_psd, t_grad, t_gram = _spectral_grad_summary(tgt_lin)
 
     model = DifferentiableContinuumSurface(device=device, seed=seed)
     # Initialize color parameters near target quantiles for rapid convergence
     with torch.no_grad():
         q_lo = t_quant[0].clamp(0.01, 0.40)
-        q_mid = t_quant[2].clamp(0.03, 0.80)
-        q_hi = t_quant[4].clamp(0.04, 0.82)
+        q_mid = t_quant[3].clamp(0.03, 0.80)
+        q_hi = t_quant[6].clamp(0.04, 0.82)
         model.fissure_raw.copy_(torch.logit(((q_lo - 0.005) / 0.45).clamp(0.02, 0.98)))
         model.inner_raw.copy_(torch.logit(((q_mid - 0.015) / 0.85).clamp(0.02, 0.98)))
         model.outer_raw.copy_(torch.logit(((q_hi - 0.015) / 0.85).clamp(0.02, 0.98)))
@@ -269,13 +348,14 @@ def fit_photo_to_physics(
     for step in range(steps):
         opt.zero_grad(set_to_none=True)
         out = model.synthesize(bank_fit)
-        p_mean, p_std, p_quant, p_psd, p_grad = _spectral_grad_summary(out["albedo_lin"])
+        p_mean, p_std, p_quant, p_psd, p_grad, p_gram = _spectral_grad_summary(out["albedo_lin"])
         loss = (
             18.0 * F.mse_loss(p_mean, t_mean)
             + 14.0 * F.mse_loss(p_std, t_std)
             + 16.0 * F.mse_loss(p_quant, t_quant)
-            + 2.4 * F.mse_loss(p_psd, t_psd)
-            + 24.0 * F.mse_loss(p_grad, t_grad)
+            + 3.0 * F.mse_loss(p_psd, t_psd)
+            + 26.0 * F.mse_loss(p_grad, t_grad)
+            + 18.0 * F.mse_loss(p_gram, t_gram)
         )
         loss.backward()
         opt.step()
