@@ -356,8 +356,14 @@ def _spectral_grad_summary(rgb_lin: torch.Tensor) -> tuple[torch.Tensor, torch.T
     return c_mean, c_std, c_quant, psd_grid, grad_vec, gram_vec
 
 
+_GABOR_CACHE: dict[str, torch.Tensor] = {}
+
+
 def _build_steerable_gabor_bank(device: torch.device) -> torch.Tensor:
-    """Pure mathematical multi-orientation steerable Gabor + LoG filterbank (zero pretrained weights!)."""
+    """Pure mathematical multi-orientation steerable Gabor + LoG filterbank (cached per device, zero pretrained weights!)."""
+    key = str(device)
+    if key in _GABOR_CACHE:
+        return _GABOR_CACHE[key]
     kernels = []
     r = 4
     yy, xx = torch.meshgrid(torch.arange(-r, r + 1, device=device), torch.arange(-r, r + 1, device=device), indexing="ij")
@@ -383,7 +389,9 @@ def _build_steerable_gabor_bank(device: torch.device) -> torch.Tensor:
     lap[r, r] = 1.0
     lap[r - 1, r] = lap[r + 1, r] = lap[r, r - 1] = lap[r, r + 1] = -0.25
     kernels.append(lap)
-    return torch.stack(kernels, dim=0)[:, None, :, :]  # (14, 1, 9, 9)
+    bank = torch.stack(kernels, dim=0)[:, None, :, :]  # (14, 1, 9, 9)
+    _GABOR_CACHE[key] = bank
+    return bank
 
 
 def _steerable_wavelet_features(rgb_lin: torch.Tensor, bank: torch.Tensor) -> list[torch.Tensor]:
@@ -437,18 +445,43 @@ def _delight_input_photo(rgb_lin: torch.Tensor, strength: float = 0.75) -> tuple
     return delighted, (round(lx, 4), round(ly, 4))
 
 
+def _estimate_ggx_roughness_base(rgb_raw_lin: torch.Tensor) -> float:
+    """Estimate physical GGX base roughness from raw photograph specular highlight-tail kurtosis & neutral glints."""
+    luma = (0.2126 * rgb_raw_lin[..., 0] + 0.7152 * rgb_raw_lin[..., 1] + 0.0722 * rgb_raw_lin[..., 2]).reshape(-1)
+    qs = torch.quantile(luma, torch.tensor([0.50, 0.90, 0.992], device=rgb_raw_lin.device))
+    q50, q90, q99 = float(qs[0].item()), float(qs[1].item()), float(qs[2].item())
+    # Sharp specular glints create a long right-skewed luminance tail (q99 - q90) >> (q90 - q50)
+    tail_ratio = (q99 - q90) / max(q90 - q50, 0.015)
+    # Neutral white specular highlights have lower chroma saturation than the diffuse body
+    c_max = rgb_raw_lin.max(dim=-1).values
+    c_min = rgb_raw_lin.min(dim=-1).values
+    sat = (c_max - c_min) / c_max.clamp_min(1e-4)
+    hi_mask = (0.2126 * rgb_raw_lin[..., 0] + 0.7152 * rgb_raw_lin[..., 1] + 0.0722 * rgb_raw_lin[..., 2]) >= q90
+    sat_drop = max(0.0, float(sat.mean().item()) - float(sat[hi_mask].mean().item())) if bool(hi_mask.any()) else 0.0
+    gloss_score = max(0.0, min(1.0, (tail_ratio - 0.55) * 0.42 + sat_drop * 1.4))
+    return float(max(0.24, min(0.92, 0.86 - 0.52 * gloss_score)))
+
+
 def _sliced_wasserstein_wavelet_loss(
     feats_pred: list[torch.Tensor],
     feats_tgt: list[torch.Tensor],
     dirs_list: list[torch.Tensor],
+    *,
+    max_samples: int = 4096,
+    gen: torch.Generator | None = None,
 ) -> torch.Tensor:
-    """Exact differentiable multi-scale Sliced-Wasserstein loss over steerable Gabor wavelet distributions."""
+    """Fast unbiased Monte-Carlo multi-scale Sliced-Wasserstein loss over steerable Gabor wavelet distributions."""
     total = torch.zeros((), device=feats_pred[0].device)
     weights = (1.35, 1.25, 1.10, 0.90)
     for fp, ft, dirs, wt in zip(feats_pred, feats_tgt, dirs_list, weights):
         c = fp.shape[1]
         a = fp[0].reshape(c, -1)
         b = ft[0].reshape(c, -1)
+        n_pix = a.shape[1]
+        if n_pix > max_samples:
+            idx = torch.randint(0, n_pix, (max_samples,), generator=gen, device=a.device)
+            a = a[:, idx]
+            b = b[:, idx]
         pa = torch.sort(dirs @ a, dim=1).values
         pb = torch.sort(dirs @ b, dim=1).values
         total = total + wt * F.l1_loss(pa, pb)
@@ -519,6 +552,7 @@ def fit_photo_to_physics(
         arr = np.asarray(img, dtype=np.float32) / 255.0
 
     tgt_raw = _srgb_to_linear(torch.from_numpy(arr).to(device))
+    est_rgh_base = _estimate_ggx_roughness_base(tgt_raw)
     tgt_lin, _est_light = _delight_input_photo(tgt_raw, strength=0.65 if delight else 0.0)
     t_mean, t_std, t_quant, t_psd, t_grad, t_gram = _spectral_grad_summary(tgt_lin)
 
@@ -612,10 +646,18 @@ def fit_photo_to_physics(
             pyr_params[-1].copy_(n_fine.expand(1, 3, fit_res, fit_res))
             pyr_params[-2].copy_(n_mid.expand(1, 3, fit_res // 2, fit_res // 2))
 
-        stage2_steps = max(55, steps - stage1_steps + 30)
-        opt2 = torch.optim.Adam(pyr_params, lr=0.050 if is_masonry else 0.068)
-        n_proj = 72
+        stage2_steps = max(55, steps - stage1_steps + 25)
+        opt2 = torch.optim.Adam(pyr_params, lr=0.052 if is_masonry else 0.072)
+        n_proj = 48
         mas_anchor = init_alb.detach()
+
+        # Precompute strictly periodic bicubic upsampling coordinate grids once outside loop!
+        ys_u = (torch.arange(fit_res, device=device, dtype=torch.float32) + 0.5) / float(fit_res)
+        gy_u, gx_u = torch.meshgrid(ys_u, ys_u, indexing="ij")
+        pyr_grids = [
+            2.0 * torch.stack(((gx_u * sz0 + 2.0) / (sz0 + 4.0), (gy_u * sz0 + 2.0) / (sz0 + 4.0)), dim=-1)[None] - 1.0
+            for sz0 in pyr_sizes
+        ]
 
         def _eval_pyr() -> torch.Tensor:
             acc = torch.zeros((1, 3, fit_res, fit_res), device=device, dtype=torch.float32)
@@ -628,13 +670,8 @@ def fit_photo_to_physics(
                 if p_eff.shape[-1] == fit_res:
                     acc = acc + p_eff
                 else:
-                    # Strictly periodic bicubic upsampling -> zero bilinear Mach-band grid creases!
                     pp = F.pad(p_eff, (2, 2, 2, 2), mode="circular")
-                    sz0 = p_eff.shape[-1]
-                    ys_u = (torch.arange(fit_res, device=device, dtype=torch.float32) + 0.5) / float(fit_res)
-                    gy_u, gx_u = torch.meshgrid(ys_u, ys_u, indexing="ij")
-                    uv_u = torch.stack(((gx_u * sz0 + 2.0) / (sz0 + 4.0), (gy_u * sz0 + 2.0) / (sz0 + 4.0)), dim=-1)
-                    acc = acc + F.grid_sample(pp, 2.0 * uv_u[None] - 1.0, mode="bicubic", align_corners=False)
+                    acc = acc + F.grid_sample(pp, pyr_grids[idx_p], mode="bicubic", align_corners=False)
             return torch.sigmoid(base_logit + acc[0].permute(1, 2, 0))
 
         for s2 in range(stage2_steps):
@@ -648,7 +685,7 @@ def fit_photo_to_physics(
                 dirs_list.append(F.normalize(d_r, dim=1))
 
             pred_feats = _steerable_wavelet_features(alb_pred, gabor_bank)
-            swd = _sliced_wasserstein_wavelet_loss(pred_feats, tgt_feats, dirs_list)
+            swd = _sliced_wasserstein_wavelet_loss(pred_feats, tgt_feats, dirs_list, max_samples=4096, gen=g_seed)
             p_m, p_s, p_q, p_p, p_g, p_gr = _spectral_grad_summary(alb_pred)
             # Exact 3x3 RGB color-covariance + out-of-gamut chromaticity penalty (eliminates magenta/cyan dots!)
             pf_c = alb_pred.reshape(-1, 3) - p_m[None, :]
@@ -721,10 +758,11 @@ def fit_photo_to_physics(
                 # Neutral cool-grey bare metal vs high-chroma iron-oxide rust / verdigris
                 bare_met = torch.sigmoid((0.28 - sat) * 14.0) * torch.sigmoid((luma_n - 0.32) * 8.0) * (1.0 - 0.65 * min(char_intensity, 1.0))
                 metallic_hi = (bare_met * 0.92).clamp(0.0, 0.95)
-                rough_hi = (0.91 - 0.66 * bare_met + 0.05 * (1.0 - luma_n)).clamp(0.20, 0.97)
+                r_bare = max(0.18, min(0.36, est_rgh_base * 0.42))
+                rough_hi = (0.91 - (0.91 - r_bare) * bare_met + 0.05 * (1.0 - luma_n)).clamp(0.16, 0.97)
             else:
                 metallic_hi = torch.zeros_like(luma_n)
-                rough_hi = (0.86 - 0.14 * luma_n + 0.10 * (1.0 - luma_n).pow(1.6)).clamp(0.45, 0.97)
+                rough_hi = (est_rgh_base - 0.14 * (luma_n - 0.5) + 0.10 * (1.0 - luma_n).pow(1.6)).clamp(0.22, 0.97)
 
             alb_hi, rough_hi = _apply_counterfactuals_to_maps(
                 alb_hi, h_mm, rough_hi, wetness=wetness, aging=aging, char_intensity=char_intensity
@@ -758,7 +796,7 @@ def fit_photo_to_physics(
             ridge_power=round(float(final_fit["r_pow"].item()), 4),
             flaking_mix=round(float(torch.sigmoid(model.flaking_raw).item()), 4),
             relief_mm=round(float(final_fit["relief_mm"].item()), 3),
-            roughness_base=round(float(final_fit["roughness"].mean().item()), 4),
+            roughness_base=round(float(est_rgh_base), 4),
             roughness_fissure=0.91,
             loss_initial=round(loss_initial, 6),
             loss_final=round(loss_final, 6),

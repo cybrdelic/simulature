@@ -15,6 +15,7 @@ from simulature.matter.bark import BarkRecipe, generate_bark_pbr, generate_bark_
 from simulature.matter.architectural import generate_surface_suite
 from simulature.matter.geology_soils import generate_geology_soil_suite
 from simulature.matter.masonry_metals import generate_masonry_metal_suite
+from simulature.matter.export_interop import export_pbr_interop
 from simulature.climate.weather_fields import ClimateConfig, solve_climate_fields, apply_climate_weathering_to_pack
 from simulature.inverse.photo_to_physics import fit_photo_to_physics
 from simulature.validate.verify import audit
@@ -164,6 +165,14 @@ def main(argv: list[str] | None = None) -> None:
     pi.add_argument("--aging", type=float, default=0.0)
     pi.add_argument("--char", type=float, default=0.0)
 
+    pe = sub.add_parser("export", help="Export any Simulature PBR pack to OpenUSD (.usda) & MaterialX 1.38 (.mtlx)")
+    pe.add_argument("--pack", type=Path, required=True, help="Directory containing PBR textures")
+    pe.add_argument("--out", type=Path, default=None, help="Output directory (defaults to --pack)")
+    pe.add_argument("--format", choices=["all", "usd", "mtlx"], default="all")
+    pe.add_argument("--stem", default=None, help="Optional triplet stem (e.g. sierra_granite_2k)")
+    pe.add_argument("--name", default=None, help="Material prim/node name")
+    pe.add_argument("--uv-scale", type=float, default=1.0)
+
     sub.add_parser("validate", help="Run quantitative PBR seam/cut/scan validation gates")
 
     args = p.parse_args(argv)
@@ -197,6 +206,11 @@ def main(argv: list[str] | None = None) -> None:
             char_intensity=args.char,
         )
         print(json.dumps(res.__dict__, indent=2))
+    elif args.cmd == "export":
+        written = export_pbr_interop(
+            args.pack, args.out, fmt=args.format, material_name=args.name, stem=args.stem, uv_scale=args.uv_scale,
+        )
+        print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
     elif args.cmd == "validate":
         audit()
 

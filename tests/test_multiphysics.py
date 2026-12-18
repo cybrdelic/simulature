@@ -34,6 +34,7 @@ from simulature.matter import (
     BARK_PRESETS,
     BarkRecipe,
     WoodRecipe,
+    export_pbr_interop,
     generate_bark_pbr,
     generate_bark_suite,
     generate_geology_soil_suite,
@@ -67,7 +68,7 @@ class _DummyMeshCollector:
 
 
 def test_matter_five_species_wood_spalting_and_mechanics():
-    print("[1/13] Testing 5 multi-species barks + macro_disp16 + fracture mechanics + 3D Spalted Maple...")
+    print("[1/15] Testing 5 multi-species barks + macro_disp16 + fracture mechanics + 3D Spalted Maple...")
     species = ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder", "california_fan_palm")
     with tempfile.TemporaryDirectory() as td:
         summary = generate_bark_suite(
@@ -101,7 +102,7 @@ def test_matter_five_species_wood_spalting_and_mechanics():
 
 
 def test_expanded_geology_and_masonry_suites():
-    print("[2/13] Testing 12 new first-principles CUDA materials (6 geology/soils + 6 masonry/metals)...")
+    print("[2/15] Testing 12 new first-principles CUDA materials (6 geology/soils + 6 masonry/metals)...")
     t0 = time.perf_counter()
     geo_names = ("sierra_granite_2k", "coastal_sandstone_2k", "river_cobbles_2k", "forest_duff_2k", "mudflat_clay_2k", "alpine_snow_crust_2k")
     mas_names = ("weathered_brick_2k", "terracotta_tiles_2k", "peeling_painted_wood_2k", "copper_verdigris_2k", "galvanized_steel_2k", "woven_canvas_2k")
@@ -119,7 +120,7 @@ def test_expanded_geology_and_masonry_suites():
 
 
 def test_climate_solver():
-    print("[3/13] Testing GPU coupled climate/wind/runoff/freeze-thaw solver...")
+    print("[3/15] Testing GPU coupled climate/wind/runoff/freeze-thaw solver...")
     t0 = time.perf_counter()
     y, x = np.meshgrid(np.linspace(-20, 20, 256), np.linspace(-20, 20, 256), indexing="ij")
     H = (0.14 * y + 2.4 * np.exp(-((x - 4.0) / 8.0) ** 2) - 1.2 * np.exp(-((x + 3.0) / 3.5) ** 2)).astype(np.float32)
@@ -146,7 +147,7 @@ def test_climate_solver():
 
 
 def test_climate_coupled_surface_weathering():
-    print("[4/13] Testing GPU climate-coupled surface weathering (coastal salt + ODLA moss + concave puddles)...")
+    print("[4/15] Testing GPU climate-coupled surface weathering (coastal salt + ODLA moss + concave puddles)...")
     y, x = np.meshgrid(np.linspace(-20, 20, 128), np.linspace(-20, 20, 128), indexing="ij")
     H = (0.10 * y - 0.8 * np.exp(-((x) / 5.0) ** 2)).astype(np.float32)
     coastal = solve_climate_fields(H, ClimateConfig(wind_speed_ms=9.5, annual_precip_mm=650.0, coastal_salinity=0.95, years=50.0))
@@ -173,7 +174,7 @@ def test_climate_coupled_surface_weathering():
 
 
 def test_mechanics_fracture_and_wear_suite():
-    print("[5/13] Testing continuum fracture (4 modes), progressive wear (4 modes) & tire-rut mechanics...")
+    print("[5/15] Testing continuum fracture (4 modes), progressive wear (4 modes) & tire-rut mechanics...")
     y, x = np.meshgrid(np.linspace(0, 1, 256), np.linspace(0, 1, 256), indexing="ij")
     h_mm = (8.0 * np.sin(x * 16.0 * np.pi) ** 2 + 2.0 * np.cos(y * 6.0 * np.pi)).astype(np.float32)
     decay = np.clip(x * 0.85, 0.0, 1.0).astype(np.float32)
@@ -201,7 +202,7 @@ def test_mechanics_fracture_and_wear_suite():
 
 
 def test_biome_terrain_and_splat_pbr():
-    print("[6/13] Testing 8-dir isotropic erosion, 4 biome generators & multi-lithology terrain splat PBR...")
+    print("[6/15] Testing 8-dir isotropic erosion, 4 biome generators & multi-lithology terrain splat PBR...")
     t0 = time.perf_counter()
     for biome in ("yosemite_valley", "coastal_bluff", "alpine_cirque", "alluvial_meander"):
         ter = generate_biome_terrain(biome, nx=128, ny=128, extent_m=60.0, erode_steps=35, seed=99)
@@ -217,7 +218,7 @@ def test_biome_terrain_and_splat_pbr():
 
 
 def test_decoupled_forest_ecology():
-    print("[7/13] Testing decoupled ecology (succession timeline, 3D Physarum mycelium, wildfire char & litter)...")
+    print("[7/15] Testing decoupled ecology (succession timeline, 3D Physarum mycelium, wildfire char & litter)...")
     t0 = time.perf_counter()
     snaps = simulate_forest_succession_timeline(extent_m=52.0, snapshot_years=(15, 120, 200), fire_year=122, seed=1890)
     assert set(snaps.keys()) == {15, 120, 200}
@@ -241,7 +242,7 @@ def test_decoupled_forest_ecology():
 
 
 def test_inverse_photo_to_physics():
-    print("[8/13] Testing Differentiable PyTorch CUDA Photo-to-Physics inverse solver (delight + HF transfer)...")
+    print("[8/15] Testing Differentiable PyTorch CUDA Photo-to-Physics inverse solver (delight + HF transfer)...")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         ref_dir = tmp / "ref_bark"
@@ -257,7 +258,7 @@ def test_inverse_photo_to_physics():
 
 
 def test_multimodal_sensing():
-    print("[9/13] Testing 18-class Multi-Modal Sensing (905/1550nm LiDAR, 77GHz Radar, Day/Night LWIR, .wav)...")
+    print("[9/15] Testing 18-class Multi-Modal Sensing (905/1550nm LiDAR, 77GHz Radar, Day/Night LWIR, .wav)...")
     assert len(SENSOR_PRIORS) >= 18
     rgb = np.full((128, 128, 3), [0.16, 0.16, 0.17], dtype=np.float32)
     rgh = np.full((128, 128), 0.78, dtype=np.float32)
@@ -281,7 +282,7 @@ def test_multimodal_sensing():
 
 
 def test_flora_crown_and_understory():
-    print("[10/13] Testing Flora Crown Density (Ponderosa v16 + Lacy Cedar + 3D Understory Prototypes)...")
+    print("[10/15] Testing Flora Crown Density (Ponderosa v16 + Lacy Cedar + 3D Understory Prototypes)...")
     assert set(SPECIES_CROWN_SPECS.keys()) >= {"ponderosa_pine", "incense_cedar", "black_oak", "white_alder", "california_fan_palm"}
     lai_info = compute_crown_lai("ponderosa_pine", bough_count=165, crown_radius_m=4.8)
     assert 1.5 < lai_info["lai"] < 8.0 and 0.01 < lai_info["beer_lambert_transmittance"] < 0.6
@@ -311,7 +312,7 @@ def test_flora_crown_and_understory():
 
 
 def test_validation_gates_and_scorecard():
-    print("[11/13] Testing Validation Realism Gates, Linear PBR Bounds, 3D LookDev Audit & Scorecard PNG...")
+    print("[11/15] Testing Validation Realism Gates, Linear PBR Bounds, 3D LookDev Audit & Scorecard PNG...")
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         generate_bark_pbr(BarkRecipe(species="white_alder", res=512, seed=55), tmp / "alder")
@@ -331,7 +332,7 @@ def test_validation_gates_and_scorecard():
 
 
 def test_snowpack_and_optical_water():
-    print("[12/13] Testing GPU Wind-Drifted Snowpack Accumulation & Beer-Lambert Optical Water PBR...")
+    print("[12/15] Testing GPU Wind-Drifted Snowpack Accumulation & Beer-Lambert Optical Water PBR...")
     t0 = time.perf_counter()
     ter = generate_biome_terrain("alpine_cirque", nx=128, ny=128, extent_m=80.0, erode_steps=30, seed=1603)
     H = ter["height_m"]
@@ -346,7 +347,7 @@ def test_snowpack_and_optical_water():
 
 
 def test_inverse_masonry_lattice_and_metallic():
-    print("[13/13] Testing Inverse 2D FFT Masonry Lattice Locking & Corroded Metal Metallic Recovery...")
+    print("[13/15] Testing Fast Monte-Carlo Inverse (2D FFT Masonry + Corroded Metallic + GGX Roughness)...")
     from PIL import Image
     from simulature.matter import gen_cast_iron, gen_weathered_brick
     with tempfile.TemporaryDirectory() as td:
@@ -358,9 +359,53 @@ def test_inverse_masonry_lattice_and_metallic():
         rb = fit_photo_to_physics(tmp / "weathered_brick_2k_albedo.png", out_b, fit_res=160, export_res=256, steps=70, archetype="masonry")
         rm = fit_photo_to_physics(tmp / "cast_iron_2k_albedo.png", out_m, fit_res=160, export_res=256, steps=70, archetype="corroded")
         assert (out_b / "basecolor.png").is_file() and (out_m / "metallic.png").is_file()
+        assert 0.20 <= rb.roughness_base <= 0.95 and 0.20 <= rm.roughness_base <= 0.95
         met = np.asarray(Image.open(out_m / "metallic.png"), np.float32) / 255.0
         assert float(met.max()) > 0.45, f"Expected metallic steel recovery on corroded iron, max={met.max():.3f}"
-        print(f"      OK inverse brick (loss {rb.loss_initial:.3f}->{rb.loss_final:.4f}) & corroded iron metallic max={met.max():.2f}")
+        print(f"      OK fast inverse ({rb.elapsed_s:.2f}s / {rm.elapsed_s:.2f}s): brick loss {rb.loss_initial:.3f}->{rb.loss_final:.4f}, iron metallic max={met.max():.2f}")
+
+
+def test_openusd_and_materialx_interop_export():
+    print("[14/15] Testing Zero-Dependency OpenUSD (.usda) & MaterialX 1.38 (.mtlx) PBR Exporters...")
+    import xml.etree.ElementTree as ET
+    from simulature.matter import gen_copper_verdigris
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # 1) Standard standalone wood/bark layout
+        bark_dir = tmp / "alder"
+        generate_bark_pbr(BarkRecipe(species="white_alder", res=256, seed=9), bark_dir)
+        w1 = export_pbr_interop(bark_dir, fmt="all", material_name="WhiteAlderBark")
+        assert w1["mtlx"].is_file() and w1["usda"].is_file()
+        root1 = ET.fromstring(w1["mtlx"].read_text(encoding="utf-8"))
+        assert root1.tag == "materialx" and root1.attrib["version"] == "1.38"
+        usda1 = w1["usda"].read_text(encoding="utf-8")
+        assert "#usda 1.0" in usda1 and "UsdPreviewSurface" in usda1 and "basecolor.png" in usda1
+
+        # 2) Packed ORM surface triplet layout (metallic copper verdigris)
+        surf_dir = tmp / "surfs"
+        gen_copper_verdigris(surf_dir, res=256)
+        w2 = export_pbr_interop(surf_dir, fmt="all", stem="copper_verdigris_2k", uv_scale=2.0)
+        root2 = ET.fromstring(w2["mtlx"].read_text(encoding="utf-8"))
+        assert any(el.tag == "extract" for el in root2.iter())
+        assert "copper_verdigris_2k_mr.png" in w2["usda"].read_text(encoding="utf-8")
+        print(f"      OK interop export verified: {w1['usda'].name}, {w1['mtlx'].name}, {w2['usda'].name}, {w2['mtlx'].name}")
+
+
+def test_real_photo_ggx_roughness_calibration():
+    print("[15/15] Testing Inverse GGX Specular-Tail Roughness Disentanglement (Matte vs Glossy Highlight)...")
+    from simulature.inverse.photo_to_physics import _estimate_ggx_roughness_base
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=device).manual_seed(15)
+    # Matte uniform clay vs glossy surface with sharp white specular glints
+    matte = (0.35 + 0.04 * torch.randn((128, 128, 1), generator=gen, device=device)).expand(128, 128, 3).clamp(0.05, 0.90)
+    matte_rgb = matte * torch.tensor([1.0, 0.72, 0.50], device=device).view(1, 1, 3)
+    glossy_rgb = matte_rgb.clone()
+    glints = (torch.rand((128, 128), generator=gen, device=device) > 0.95)
+    glossy_rgb[glints] = torch.tensor([0.92, 0.91, 0.90], device=device)
+    r_mat = _estimate_ggx_roughness_base(matte_rgb)
+    r_glo = _estimate_ggx_roughness_base(glossy_rgb)
+    assert r_glo < r_mat - 0.15, f"Expected glossy highlight tail to yield lower GGX roughness: glossy={r_glo:.3f} vs matte={r_mat:.3f}"
+    print(f"      OK GGX roughness estimator: matte={r_mat:.3f} vs specular-glint={r_glo:.3f}")
 
 
 if __name__ == "__main__":
@@ -378,4 +423,6 @@ if __name__ == "__main__":
     test_validation_gates_and_scorecard()
     test_snowpack_and_optical_water()
     test_inverse_masonry_lattice_and_metallic()
-    print("ALL 13 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_openusd_and_materialx_interop_export()
+    test_real_photo_ggx_roughness_calibration()
+    print("ALL 15 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

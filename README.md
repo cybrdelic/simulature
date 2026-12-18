@@ -8,13 +8,13 @@ Simulature synthesizes engine-agnostic 2K/4K PBR materials, botanical flora, geo
 
 | Module | Domain | Key Capabilities |
 |---|---|---|
-| `simulature.matter` | Bulk & Surface Material Physics | 3D volumetric wood (`scots_pine`, `white_oak`, `black_walnut`, `sugar_maple` + 3D fungal `spalt_field_3d`), 5 multi-species fracture barks (`ponderosa_pine`, `incense_cedar`, `black_oak`, `white_alder`, `california_fan_palm`), 9 architectural/terrain surfaces, 6 geology & soil simulators (`geology_soils`), and 6 masonry/coating/metal/fabric simulators (`masonry_metals`) |
+| `simulature.matter` | Bulk & Surface Material Physics | 3D volumetric wood (`scots_pine`, `white_oak`, `black_walnut`, `sugar_maple` + 3D fungal `spalt_field_3d`), 5 multi-species fracture barks (`ponderosa_pine`, `incense_cedar`, `black_oak`, `white_alder`, `california_fan_palm`), 9 architectural/terrain surfaces, 6 geology & soil simulators (`geology_soils`), 6 masonry/coating/metal/fabric simulators (`masonry_metals`), and zero-dependency OpenUSD (`.usda`) & MaterialX 1.38 (`.mtlx`) export (`export_interop`) |
 | `simulature.flora` | Botanical Morphogenesis | Palubicki-Runions space-colonization + Borchert-Honda pipe-model trees with 3D buttress root flares (`tree_builder`), procedural 4-species botanical foliage atlases & 3D needle/bough prototypes + 3D understory ferns, bunchgrass & shelf-fungi (`foliage`) |
 | `simulature.terrain` | Geomorphology & Hydrology | 8-direction isotropic shallow-water hydraulic & thermal talus GPU erosion, pit-and-mound root uplift, biome-agnostic terrain generators (`yosemite_valley`, `coastal_bluff`, `alpine_cirque`, `alluvial_meander`) & seasonal/snow/wildfire multi-lithology splat PBR (`uplift_hydrology`) |
 | `simulature.ecology` | Coupled Multi-Species Ecology | Decoupled 200-yr 4-species succession + surface wildfire & snag dynamics, 3D GPU multi-hub source-sink Physarum mycelium transport, height-graded bark wildfire pyrolysis & canopy-coupled ground litter (`forest_ecology`, `mycelium`) |
 | `simulature.climate` | Coupled Climate & Weathering | GPU terrain-deflected wind, hydraulic runoff & concave puddle pooling, freeze-thaw/frost rime, wind-drifted snowpack & solar-aspect ablation (`simulate_snowpack_accumulation`), Beer-Lambert optical water PBR (`synthesize_water_pbr`), ODLA 3D moss cushions & coastal salt-spray subflorescence (`weather_fields`) |
 | `simulature.mechanics` | Continuum Fracture & Progressive Wear | Orthotropic Hankinson toughness (`solve_fracture_mechanics`), Bekker-Wong tire ruts with 45% mass-conserving mud berms (`simulate_tire_rut_wear`), 4 continuum fracture modes (`wood_split`, `concrete_spall`, `mud_desiccation`, `rock_exfoliation`), and 4 progressive wear modes (`paint_peel`, `traffic_polish`, `metal_scratch`, `fungal_rot`) |
-| `simulature.inverse` | Differentiable Photo-to-Physics | PyTorch CUDA inverse continuum + bicubic periodic steerable Gabor/patch SWD optimizer with Retinex delighting, 2D FFT masonry lattice locking, corroded-metal metallic recovery, phase-coherent upsampling & causal wetness/aging/char counterfactuals (`photo_to_physics`) |
+| `simulature.inverse` | Differentiable Photo-to-Physics | PyTorch CUDA inverse continuum + fast Monte-Carlo bicubic steerable Gabor/patch SWD optimizer with Retinex delighting, 2D FFT masonry lattice locking, GGX specular-tail roughness & metallic recovery, phase-coherent upsampling & causal wetness/aging/char counterfactuals (`photo_to_physics`) |
 | `simulature.sensing` | Multi-Modal Robotics/AV Sim-to-Real | 18-class physical sensor synthesizer: static/kinetic friction & hydroplaning, 905 nm & 1550 nm LiDAR (Fresnel puddle dropouts), 77 GHz automotive radar RCS, diurnal day/night LWIR thermal-inertia inversion & 16-bit PCM contact audio `.wav` (`multimodal`) |
 | `simulature.validate` | Quantitative Photorealism Gate | Zero-seam toroidal shift-equivariance, 0.0 3D cut-plane continuity, 2D autocorrelation anti-tiling, 1/f^beta PSD scaling, linear PBR albedo conservation, gradient kurtosis, 3D LookDev audit & diagnostic scorecard PNGs (`realism_gate`, `verify`) |
 
@@ -24,11 +24,11 @@ Simulature synthesizes engine-agnostic 2K/4K PBR materials, botanical flora, geo
 
 | Benchmark | Resolution / Size | Time | Quantitative Gate |
 |---|---|---:|---|
-| 13-Suite Multi-Physics GPU Test Suite | 256²–512² across all 9 modules | **54 s** | **13/13 PASS** (incl. snowpack, water & FFT masonry) |
+| 15-Suite Multi-Physics GPU Test Suite | 256²–512² across all 9 modules | **~65 s** | **15/15 PASS** (incl. snowpack, water, FFT masonry, USD/MTLX & GGX) |
 | 12 Expanded Geology, Soil, Masonry & Metal Packs | 256² (test) / 1024² (3D LookDev) | **2.1 s / 18 s** | Toroidal `seam=0.67..1.21`, PSD `beta=1.03..2.09` |
 | `matter` 5-Species Native Bark + Mechanics Suite | 512²–1536² | **0.6–2.7 s / species** | `0` circular shift errors, `par > 2x perp` |
 | `climate` Wind + Runoff + Snowpack + Weathering | 256×256 | **0.2–0.4 s** | Concave puddles, wind-drifted snow & coastal salt |
-| `inverse` Photo-to-Physics (Delight + FFT Lattice + SWD) | 192²–224² fit → 512²–1024² bake | **13–35 s** | **99.9%+ loss reduction** + metallic & causal relighting |
+| `inverse` Photo-to-Physics (Fast Monte-Carlo SWD + FFT) | 160²–224² fit → 512²–1024² bake | **9–28 s** | **99.9%+ loss reduction** + GGX roughness, metallic & causal relighting |
 | Coupled 8-Modality Robotics/AV Digital Twin + RT RGB | 512² sensors + 1280×720 RT + 3 `.wav` | **21–28 s** | Day/night LWIR inversion + LiDAR puddle dropouts |
 
 ## Quick Start
@@ -47,7 +47,10 @@ python -m simulature surfaces --suite all --res 1024 --out out/surface_suites
 # Differentiable Photo-to-Physics inverse fit with archetype prior & counterfactuals
 python -m simulature inverse --photo path/to/surface.png --archetype masonry --out out/fitted --wetness 0.25
 
-# Run the 13-suite GPU multi-physics test suite
+# Export any PBR pack to OpenUSD (.usda) & MaterialX 1.38 (.mtlx) for Unreal/Blender/Houdini/Isaac Sim
+python -m simulature export --pack out/surface_suites --stem copper_verdigris_2k --format all
+
+# Run the 15-suite GPU multi-physics test suite
 python tests/test_multiphysics.py
 ```
 
@@ -72,7 +75,7 @@ Every Simulature sub-package has self-contained, self-verifying example scripts 
 | 13 | `examples/13_matter_geology_soils_and_masonry.py` | `simulature.matter` Expanded (3D RT) | 13 new materials in 3D RT: 6 geology/soils + 6 masonry/metals/fabric + 3D Spalted Maple |
 | 14 | `examples/14_inverse_real_photo_relighting.py` | `simulature.inverse` (3D RT) | 4-archetype lit-photo delighting, FFT masonry & metallic recovery + 3D RT wet/char relighting |
 | 15 | `examples/15_sensing_robotics_av_suite.py` | `simulature.sensing` + `terrain` + `climate` | Synchronized 8-modality Robotics/AV Digital Twin (Vulkan RT RGB + LiDAR + Radar + LWIR + 3 `.wav`) |
-| 16 | `examples/16_biomes_and_seasons_3d.py` | `simulature.terrain` + `climate` (3D RT) | 4 geomorphological biomes + 4 coupled physical seasons (wind-drifted snow, optical water & fire scar) |
+| 16 | `examples/16_biomes_and_seasons_3d.py` | Full Ecosystem Coupling (3D RT) | 4 living 3D biome dioramas + 4 coupled physical seasons (25M effective RT tris: 641 trees/boulders, water & snow) |
 
 ```powershell
 # Run core standalone examples (01..09) and print a PASS/FAIL summary table

@@ -37,6 +37,7 @@ from simulature.matter.masonry_metals import (
     gen_woven_canvas,
     generate_masonry_metal_suite,
 )
+from simulature.matter.export_interop import export_materialx, export_openusd, export_pbr_interop
 
 __all__ = [
     "save_maps",
@@ -72,4 +73,7 @@ __all__ = [
     "gen_galvanized_steel",
     "gen_woven_canvas",
     "generate_masonry_metal_suite",
+    "export_materialx",
+    "export_openusd",
+    "export_pbr_interop",
 ]
