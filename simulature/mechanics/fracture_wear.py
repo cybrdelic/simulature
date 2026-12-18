@@ -375,55 +375,51 @@ def simulate_anisotropic_fracture(
         H_out = H - opening_mm
 
     elif mode == "mud_desiccation":
-        # Shrinkage-stress polygonal Voronoi fracture with physically CURLED saucer-plate upturned edges!
-        cells = max(5, int(round(6 + 5 * load)))
-        ys = (torch.arange(ny, device=device, dtype=torch.float32) + 0.5) / float(ny)
-        xs = (torch.arange(nx, device=device, dtype=torch.float32) + 0.5) / float(nx)
-        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-        # Domain-warp Voronoi cells slightly for organic clay shrinkage plates
-        wx = 0.032 * _periodic_fbm(ny, nx, [(6, 0.6), (18, 0.4)], seed + 61, device)
-        wy = 0.032 * _periodic_fbm(ny, nx, [(6, 0.6), (18, 0.4)], seed + 67, device)
-        px_s = torch.rand((cells, cells), generator=gen, device=device) * 0.76 + 0.12
-        py_s = torch.rand((cells, cells), generator=gen, device=device) * 0.76 + 0.12
-        u = ((gx + wx).remainder(1.0)) * cells
-        v = ((gy + wy).remainder(1.0)) * cells
-        iu, iv = u.floor().long(), v.floor().long()
-        fu, fv = u - iu.float(), v - iv.float()
-        f1 = torch.full((ny, nx), 1e9, device=device)
-        f2 = torch.full((ny, nx), 1e9, device=device)
-        for dy in (-1, 0, 1):
-            nv = (iv + dy) % cells
-            for dx in (-1, 0, 1):
-                nu = (iu + dx) % cells
-                rx = dx + px_s[nv, nu] - fu
-                ry = dy + py_s[nv, nu] - fv
-                d = torch.sqrt(rx * rx + ry * ry + 1e-8)
-                b1 = d < f1
-                f2 = torch.where(b1, f1, torch.minimum(f2, d))
-                f1 = torch.where(b1, d, f1)
-        edge_dist = (f2 - f1).clamp(0.0, 1.5)
-        # Secondary finer desiccation sub-cracks at higher drying load
+        # True biaxial shrinkage Miehe-AT1 phase-field fracture + Kirchhoff moisture-gradient edge curl!
+        from simulature.matter._viscoplastic import solve_phase_field_fracture
+
+        silt_het = _periodic_fbm(ny, nx, [(6, 0.45), (18, 0.35), (46, 0.20)], seed + 61, device)
         sub_n = _periodic_fbm(ny, nx, [(18, 0.5), (46, 0.5)], seed + 73, device)
-        gap_w = 0.035 + 0.115 * (load ** 1.15)
-        crack = (1.0 - _smoothstep(gap_w * 0.35, gap_w * 1.15, edge_dist)).clamp(0.0, 1.0)
-        # Physically curled mud-plate bowl: center sinks slightly while desiccated free edges curl UPWARD!
-        plate_mask = 1.0 - crack
-        edge_prox = torch.exp(-edge_dist / (0.14 + 0.10 * load)) * plate_mask
-        curl_lift_mm = edge_prox * (1.8 + 6.8 * (load ** 1.25)) * (0.85 + 0.25 * sub_n.clamp(-0.6, 0.8))
+        E_mud = (0.78 + 0.55 * silt_het.clamp(-1.2, 1.2)).clamp(0.42, 2.0)
+        Gc_mud = (1.05 - 0.28 * sub_n.clamp(-1.0, 1.0)).clamp(0.40, 2.0)
+        sim_r = min(192, max(ny, nx))
+        n_fl = max(8, int(round(8 + 8 * load)))
+        cr_pf, _ = solve_phase_field_fracture(
+            E_mud, Gc_mud, sim_res=sim_r,
+            load_steps=max(24, int(round(24 + 8 * load))),
+            strain_max=(0.55 + 0.45 * load, 0.55 + 0.45 * load, 0.04),
+            l0_px=1.35, eq_iters=6, n_flaws=n_fl, gen=gen, out_res=sim_r,
+        )
+        crack = F.interpolate(cr_pf[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0].clamp(0.0, 1.0)
+        # Kirchhoff thin-plate moisture-gradient bending: free edges immediately adjacent to cracks curl upward!
+        plate_mask = (1.0 - crack).clamp(0.0, 1.0)
+        edge_prox = (_gauss_blur(crack, max(3.0, nx / 48.0)) - 0.45 * crack).clamp(0.0, 1.0) * plate_mask
+        curl_lift_mm = edge_prox * (2.5 + 8.0 * (load ** 1.25)) * (0.85 + 0.25 * sub_n.clamp(-0.6, 0.8))
         opening_mm = crack * (4.0 + 13.5 * load)
         exposed_interior = crack
         H_out = H + curl_lift_mm - opening_mm
 
-    else:  # rock_exfoliation (freeze-thaw sheeting & angular conchoidal cleavage)
+    else:  # rock_exfoliation (anisotropic freeze-thaw / shear phase-field spalling!)
+        from simulature.matter._viscoplastic import solve_phase_field_fracture
+
         f_sheet = _periodic_fbm(ny, nx, [(4, 0.45), (12, 0.35), (34, 0.20)], seed + 83, device)
         f_micro = _periodic_fbm(ny, nx, [(48, 0.5), (140, 0.5)], seed + 89, device)
-        # Stepped terrace spalling where freeze-thaw exfoliation sheets detach from bedrock
-        terr_phase = (f_sheet * (1.8 + 1.4 * load)).remainder(1.0)
-        spall_mask = _smoothstep(0.45 - 0.22 * load, 0.52 - 0.22 * load, terr_phase)
-        crack = torch.exp(-((terr_phase - (0.48 - 0.22 * load)) / 0.045) ** 2) * (0.45 + 0.55 * load)
-        opening_mm = spall_mask * (5.5 + 8.0 * load) + crack * (3.5 + 4.5 * load)
+        E_rk = (0.85 + 0.52 * f_sheet.clamp(-1.2, 1.2)).clamp(0.45, 2.2)
+        Gc_rk = (0.95 + 0.40 * f_sheet.clamp(-1.0, 1.0) - 0.18 * f_micro.clamp(-1.0, 1.0)).clamp(0.38, 2.2)
+        sim_r = min(192, max(ny, nx))
+        cr_pf, _ = solve_phase_field_fracture(
+            E_rk, Gc_rk, sim_res=sim_r, load_steps=26,
+            strain_max=(0.76 + 0.22 * load, 0.30 + 0.20 * load, 0.18),
+            l0_px=1.25, eq_iters=6, n_flaws=max(5, int(round(4 + 6 * load))),
+            gen=gen, out_res=sim_r,
+        )
+        crack = F.interpolate(cr_pf[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0].clamp(0.0, 1.0)
+        # Bounded exfoliation islands adjacent to solved fracture rims detach as stepped sheets
+        spall_drive = _gauss_blur(crack, max(4.0, nx / 36.0)) * (1.1 + 0.8 * load) + 0.28 * f_sheet
+        spall_mask = torch.sigmoid((spall_drive - (0.58 - 0.18 * load)) * 10.0) * (1.0 - crack * 0.25)
+        opening_mm = spall_mask * (5.2 + 7.5 * load) + crack * (3.5 + 4.5 * load)
         curl_lift_mm = (1.0 - spall_mask) * crack * 2.2
-        exposed_interior = spall_mask * (0.75 + 0.25 * f_micro.clamp(-0.5, 1.0))
+        exposed_interior = torch.maximum(spall_mask * (0.75 + 0.25 * f_micro.clamp(-0.5, 1.0)), crack * 0.65).clamp(0.0, 1.0)
         H_out = H - opening_mm + curl_lift_mm + 0.65 * f_micro * spall_mask
 
     nrm, ao = _height_to_normal_ao(H_out, tile_mm=tile_mm)

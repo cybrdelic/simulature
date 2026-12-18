@@ -672,6 +672,74 @@ def test_phase_a_physics_and_geometry_fixes():
     print(f"      OK Phase-A physics & geometry invariants verified in {time.perf_counter() - t0:.2f}s")
 
 
+def test_phase_b_material_physics_kernels():
+    print("[23/23] Testing Phase-B Material Kernels (Miehe-AT1 Fracture, 3-pt DEM Abrasion, ODLA Moss, PBD Litter)...")
+    from pathlib import Path
+    from simulature.matter._dem_clasts import deposit_dem_polyhedral_clasts, pack_z_id, unpack_z_id
+    from simulature.matter._physics_kernels import deposit_botanical_litter_3d, simulate_odla_moss_carpet
+    from simulature.matter._viscoplastic import solve_phase_field_fracture
+    from simulature.validate import audit_surface_realism
+    t0 = time.perf_counter()
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # 1. Miehe-AT1 fracture monotonicity, l0 bandwidth scaling, localization & zero ones/ones in arch_physics.py
+    g0 = torch.Generator(device=dev).manual_seed(3)
+    m_het = torch.nn.functional.interpolate(
+        torch.randn((1, 1, 24, 24), generator=g0, device=dev), size=(224, 224), mode="bicubic", align_corners=False
+    )[0, 0]
+    E_f = (1.0 + 0.35 * m_het.clamp(-1.5, 1.5)).clamp(0.4, 2.2)
+    Gc_f = (1.0 + 0.15 * m_het.clamp(-1.5, 1.5)).clamp(0.4, 2.2)
+    # Warm-up
+    _ = solve_phase_field_fracture(E_f, Gc_f, sim_res=224, strain_max=(0.40, 0.12, 0.04), l0_px=1.25, n_flaws=5, gen=torch.Generator(device=dev).manual_seed(7))
+    t_pf = time.perf_counter()
+    d_lo, _ = solve_phase_field_fracture(E_f, Gc_f, sim_res=224, strain_max=(0.40, 0.12, 0.04), l0_px=1.25, n_flaws=5, gen=torch.Generator(device=dev).manual_seed(7))
+    d_hi, _ = solve_phase_field_fracture(E_f, Gc_f, sim_res=224, strain_max=(0.85, 0.28, 0.08), l0_px=1.25, n_flaws=5, gen=torch.Generator(device=dev).manual_seed(7))
+    d_wd, _ = solve_phase_field_fracture(E_f, Gc_f, sim_res=224, strain_max=(0.85, 0.28, 0.08), l0_px=3.00, n_flaws=5, gen=torch.Generator(device=dev).manual_seed(7))
+    dt_pf = (time.perf_counter() - t_pf) / 3.0
+    assert torch.isfinite(d_hi).all() and dt_pf < 1.5, f"Phase-field runtime/finiteness issue: {dt_pf:.3f}s"
+    assert float(d_hi.mean()) > float(d_lo.mean()) + 0.02, f"Non-monotonic strain: {d_lo.mean():.4f} vs {d_hi.mean():.4f}"
+    assert float(d_wd.mean()) > float(d_hi.mean()), f"Expected l0 bandwidth growth: {d_hi.mean():.4f} vs {d_wd.mean():.4f}"
+    assert float((d_hi < 0.02).float().mean()) > 0.65, f"Bulk fog detected: intact={(d_hi < 0.02).float().mean():.3f}"
+    assert float((d_hi > 0.50).float().mean()) > 0.02, f"Cracks failed to propagate: >0.5={(d_hi > 0.50).float().mean():.4f}"
+    arch_src = (Path(__file__).resolve().parents[1] / "simulature" / "matter" / "arch_physics.py").read_text(encoding="utf-8")
+    assert "torch.ones((res, res)" not in arch_src and "torch.ones_like(E_l)" not in arch_src, "Degenerate ones/ones remains in arch_physics.py!"
+
+    # 2. DEM explicit mean-curvature flow Bloore-Domokos abrasion & rigid-body roller compaction
+    base_buf = pack_z_id(torch.zeros((256, 256), device=dev), torch.zeros((256, 256), device=dev, dtype=torch.int64))
+    p_ang, _ = deposit_dem_polyhedral_clasts(
+        base_buf.clone(), tile_mm=400.0, n_clasts=40, r_mm_min=22.0, r_mm_max=34.0,
+        height_ratio=0.75, n_planes=7, abrasion=0.05, id_offset=1, gen=torch.Generator(device=dev).manual_seed(91),
+    )
+    p_rnd, _ = deposit_dem_polyhedral_clasts(
+        base_buf.clone(), tile_mm=400.0, n_clasts=40, r_mm_min=22.0, r_mm_max=34.0,
+        height_ratio=0.75, n_planes=7, abrasion=0.85, id_offset=1, gen=torch.Generator(device=dev).manual_seed(91),
+    )
+    h_ang, _ = unpack_z_id(p_ang)
+    h_rnd, _ = unpack_z_id(p_rnd)
+    def _lap_peak(z):
+        lp = (torch.roll(z, 1, 0) + torch.roll(z, -1, 0) + torch.roll(z, 1, 1) + torch.roll(z, -1, 1)) * 0.25 - z
+        return float((-lp).clamp_min(0.0).quantile(0.995).item())
+    assert _lap_peak(h_rnd) < _lap_peak(h_ang) * 0.92, f"Expected Bloore-Domokos curvature smoothing: ang={_lap_peak(h_ang):.3f} rnd={_lap_peak(h_rnd):.3f}"
+    # Rigid-body roller compaction must NOT slice flat plateaus at z == roller_mm
+    p_rol, _ = deposit_dem_polyhedral_clasts(
+        base_buf.clone(), tile_mm=400.0, n_clasts=45, r_mm_min=22.0, r_mm_max=34.0,
+        height_ratio=0.80, n_planes=7, abrasion=0.20, id_offset=1, gen=torch.Generator(device=dev).manual_seed(92),
+        roller_compaction_mm=12.0,
+    )
+    h_rol, c_rol = unpack_z_id(p_rol)
+    assert torch.isfinite(h_rol).all()
+    assert float(((h_rol[c_rol > 0] - 12.0).abs() < 0.05).float().mean()) < 0.05, "Roller sliced flat crowns!"
+
+    # 3. Vectorized ODLA moss & batched 3D thin-shell PBD leaf litter realism gates
+    moss = simulate_odla_moss_carpet(res=512, gen=torch.Generator(device=dev).manual_seed(9006))
+    lit = deposit_botanical_litter_3d(res=512, n_leaves=180, gen=torch.Generator(device=dev).manual_seed(9005))
+    r_moss = audit_surface_realism("odla_moss", moss["albedo_lin"].clamp(0, 1).pow(1 / 2.2), eval_res=256)
+    r_lit = audit_surface_realism("pbd_litter", lit["albedo_lin"].clamp(0, 1).pow(1 / 2.2), eval_res=256)
+    assert r_moss.seam_ratio < 1.45 and r_moss.autocorr_offpeak < 0.30 and r_moss.grad_kurtosis > 2.2, f"ODLA moss failed: {r_moss}"
+    assert r_lit.seam_ratio < 1.45 and r_lit.autocorr_offpeak < 0.30 and r_lit.grad_kurtosis > 2.2, f"PBD litter failed: {r_lit}"
+    print(f"      OK Phase-B kernels in {time.perf_counter() - t0:.2f}s (PF avg={dt_pf:.3f}s, d_hi>0.5={(d_hi>0.5).float().mean()*100:.1f}%, moss/litter Gate 4 OK)")
+
+
 if __name__ == "__main__":
     print(f"Simulature v{simulature.__version__} on {torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'}")
     test_matter_five_species_wood_spalting_and_mechanics()
@@ -696,4 +764,5 @@ if __name__ == "__main__":
     test_stage2_unified_biophysical_flora()
     test_stage3_coupled_ecological_competition()
     test_phase_a_physics_and_geometry_fixes()
-    print("ALL 22 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_phase_b_material_physics_kernels()
+    print("ALL 23 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

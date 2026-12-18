@@ -1048,7 +1048,7 @@ def _synthesize_terrain_splat_pbr_impl(
     # Layer 5: riverbed cobbles/sand + capillary wet bank darkening (skip wet darkening on arid dry desert washes!)
     wet_bank = _ss(0.10, 0.52, water_drive + 0.45 * low_chan) * (0.0 if biome == "red_rock_desert" else 1.0)
     del water_drive, low_chan
-    need_bed = (biome == "coastal_bluff") or bool((water_mask > 1e-4).any())
+    need_bed = (biome == "coastal_bluff") or (not submerged_bed_only) or bool((water_mask > 1e-4).any())
     bed_alb = bed_nrm = bed_rgh = bed_ao = None
     if need_bed:
         bed_alb, bed_nrm, bed_rgh, bed_ao, _ = _get_tiled(

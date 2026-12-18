@@ -382,85 +382,95 @@ def generate_bark_pbr(recipe: BarkRecipe, out_dir: Path, *, shift_px=(0,0)) -> d
         deep_fissure = crevice_mix
         exposed_inner = (1.0 - bleach).clamp(0.0, 1.0)
     else:
-        # 2. Iterative Radial-Expansion Brittle Fracture with Anisotropic Elastic Stress Shadowing
-        # Outer rhytidome stretches circumferentially (X) as trunk radius grows -> axial primary fissures (along Y)
-        # plus secondary transverse cross-cracks (along X) breaking ridges into authentic interlocking plates!
-        damage = torch.zeros((sim_r, sim_r), device=device, dtype=torch.float32)
-        fissure_age = torch.zeros((sim_r, sim_r), device=device, dtype=torch.float32)
+        # 2. Anisotropic Circumferential Hoop-Stress Phase-Field Fracture (Miehe-AT1, ZERO Voronoi primary plates!)
+        from simulature.matter._viscoplastic import solve_phase_field_fracture
 
-        for step in range(recipe.expansion_steps):
-            frac = (step + 1) / float(recipe.expansion_steps)
-            shadow = _periodic_blur(damage, sigma_y=3.5, sigma_x=13.5)
-            tip_boost = _periodic_blur(damage, sigma_y=9.0, sigma_x=1.4) - _periodic_blur(damage, sigma_y=2.0, sigma_x=1.4)
-            hoop_stress = (0.72 + 1.05 * frac) * torch.clamp(1.0 - 0.92 * shadow, 0.05, 1.0) + 0.55 * torch.clamp(tip_boost, 0.0, 1.0)
-            excess = torch.clamp(hoop_stress - toughness, min=0.0)
-            new_crack = torch.clamp(excess * 2.8, 0.0, 1.0)
-            damage = torch.clamp(damage + new_crack * (1.0 - damage * 0.75), 0.0, 1.0)
-            fissure_age = fissure_age + (damage > 0.25).float() / float(recipe.expansion_steps)
+        y, x = axes(R)
+        x, y = x.roll(shift_px[0], 1), y.roll(shift_px[1], 0)
+        width, height = recipe.trunk_circumference_mm, recipe.trunk_height_mm
+        def strands(fx, fy):
+            return heterogeneity(x, y, fx, fy)
 
-        y,x = axes(R)
-        x,y = x.roll(shift_px[0],1),y.roll(shift_px[1],0)
-        width,height = recipe.trunk_circumference_mm,recipe.trunk_height_mm
-        def strands(fx,fy):
-            return heterogeneity(x,y,fx,fy)
+        aniso = float(spec["aniso_ratio"])
+        exp_f = min(1.35, max(0.65, float(recipe.expansion_steps) / 38.0))
+        weather = strands(17, 9)
+        fib = strands(835, 127)
+        splinter = strands(1337, 469)
+        cork_fine = strands(887, 1220)
+        chips = strands(136, 243)
+        dust = strands(1603, 1151)
 
-        age = _sample(fissure_age,x,y).clamp(0,1)
-        weather = strands(17,9)
-        fib = strands(835,127)
-        splinter = strands(1337,469)
-        cork_fine = strands(887,1220)
-        chips = strands(136,243)
-        dust = strands(1603,1151)
-        warp = 7*strands(19,9)+3.5*strands(49,24)+1.6*strands(96,68)+.72*chips+.32*cork_fine
-        shear = 12*strands(16,10)+5*strands(48,34)+2*strands(110,95)+.9*chips+.43*splinter
-        X,Y = x+warp/width,y+shear/height
-        nx = round(spec["plate_scale"]*1.35)
-        ny = max(3,round(nx/spec["aniso_ratio"]))
-        gap,patina,radius = _plates(X,Y,nx,ny,gen)
-        dist = gap*width/nx
-        aperture = (1.25+5.95*age+.67*weather).clamp(1,9)
-        deep_fissure = (1-dist/aperture).clamp(0,1)
-        shoulder = torch.exp(-dist/(aperture*1.78))
-        plate_mask = 1-deep_fissure
-        gap2,oxidation,_ = _plates(X+.34*warp/width,Y,39,17,gen)
-        arrest = _smoothstep(-.8,.84,weather*.58+strands(38,21)*.46+age)
-        split = (1-gap2*width/39/1.85).clamp(0,1)*arrest
+        # Build orthotropic cork stiffness & toughness fields aligned with trunk axial fibers (Y)
+        sim_pf = min(192, R)
+        ys_pf, xs_pf = axes(sim_pf)
+        fib_lo = F.interpolate((0.55 * strands(max(10, int(spec["plate_scale"] * 1.4)), 4) + 0.45 * weather)[None, None], size=(sim_pf, sim_pf), mode="area")[0, 0]
+        tough_lo = F.interpolate(toughness[None, None], size=(sim_pf, sim_pf), mode="area")[0, 0]
+        E_bark = (1.0 + 0.42 * fib_lo.clamp(-1.2, 1.2)).clamp(0.45, 2.2)
+        Gc_bark = (0.78 + 0.45 * tough_lo.clamp(0.0, 1.6)).clamp(0.38, 2.2)
+        n_fl_p = max(6, min(14, int(round(spec["plate_scale"] * 0.75))))
+        # Circumferential (X) hoop tension dominates -> tall vertical axial fissures (parallel to Y)!
+        e_y_sub = 0.22 / max(0.55, min(3.2, aniso / 2.2))
+        gen_pf = torch.Generator(device=device).manual_seed(int(recipe.seed) + 17)
+        d_prim, age_prim = solve_phase_field_fracture(
+            E_bark, Gc_bark, sim_res=sim_pf,
+            load_steps=max(24, min(32, int(recipe.expansion_steps * 0.7))),
+            strain_max=(0.88 * exp_f, e_y_sub * exp_f, 0.06),
+            l0_px=1.30 if aniso > 3.0 else 1.15, eq_iters=6, n_flaws=n_fl_p,
+            gen=gen_pf, out_res=R,
+        )
+        # Secondary transverse/diagonal bark checking under drying & radial growth
+        d_sec, _ = solve_phase_field_fracture(
+            E_bark, Gc_bark, sim_res=min(160, sim_pf),
+            load_steps=20,
+            strain_max=(0.24 * exp_f, min(0.82, 0.52 + 0.28 / max(1.0, aniso * 0.4)) * exp_f, 0.14),
+            l0_px=1.05, eq_iters=5, n_flaws=max(6, n_fl_p // 2 + 2),
+            gen=torch.Generator(device=device).manual_seed(int(recipe.seed) + 91), out_res=R,
+        )
+        # Stretch primary vertical fissure alignment softly along trunk height per species anisotropy
+        deep_fissure = (d_prim * (0.85 + 0.15 * weather.clamp(-0.5, 1.0))).clamp(0.0, 1.0)
+        age = age_prim.clamp(0.0, 1.0)
+        shoulder = (_periodic_blur(deep_fissure, 3.0, 5.5) * (1.0 - 0.65 * deep_fissure)).clamp(0.0, 1.0)
+        plate_mask = (1.0 - deep_fissure).clamp(0.0, 1.0)
+        arrest = _smoothstep(-0.7, 0.85, weather * 0.55 + strands(38, 21) * 0.45 + age)
+        split = (d_sec * 0.82 * arrest * (1.0 - 0.5 * deep_fissure)).clamp(0.0, 1.0)
+
+        # Fine cork surface delamination scales driven by organic fiber heterogeneity (NO primary Voronoi grid!)
         flakes = recipe.flaking
-        gap3,scale,tip = _plates(x+(.28*warp+.25*chips)/width,
-                                y+(.44*shear+.48*chips+.24*dust)/height,38,91,gen)
-        gap4,chip,_ = _plates(x+(.19*warp+.35*splinter)/width,
-                               y+(.23*shear+.38*dust)/height,102,177,gen)
-        strata = (y*128 + .53*scale + .09*shear + .052*chips + .025*dust).remainder(1)
-        detach = _smoothstep(.22,.84,scale+.21*weather)*plate_mask*flakes
-        terrace = (strata-.5)*detach
-        peel = torch.exp(-((strata-.925)/.069)**2)*detach
-        curl = torch.exp(-gap3*12)*_smoothstep(.18,.73,scale)*tip
-        lip = torch.exp(-gap4*14)*chip
-        loss = (.32*patina+.24*oxidation+.31*scale+.13*chip+.06*weather+.12*shoulder)
-        layer1 = _smoothstep(.26,.30,1-loss+.26*(.55-flakes))
-        layer2 = _smoothstep(.49,.54,1-loss+.31*(.55-flakes))
-        exposed_inner = (1-.52*layer1-.48*layer2+.2*shoulder).clamp(0,1)
-        pits = (-dust-.42*splinter-1.27).clamp(0,1)
+        patina = _smoothstep(-1.4, 1.4, strands(24, 11) * 0.6 + weather * 0.4)
+        oxidation = _smoothstep(-1.4, 1.4, strands(42, 18) * 0.55 + chips * 0.45)
+        scale = _smoothstep(-1.2, 1.4, strands(36, 16) * 0.5 + chips * 0.5)
+        chip = _smoothstep(-1.1, 1.5, strands(96, 52) * 0.5 + splinter * 0.5)
+        strata = (y * 112.0 + 0.55 * scale + 0.18 * weather + 0.08 * chips + 0.03 * dust).remainder(1.0)
+        detach = _smoothstep(0.26, 0.86, scale + 0.20 * weather) * plate_mask * flakes
+        terrace = (strata - 0.5) * detach
+        peel = torch.exp(-((strata - 0.925) / 0.069) ** 2) * detach
+        curl = shoulder * _smoothstep(0.25, 0.82, scale) * 0.85
+        lip = torch.exp(-((strata - 0.08) / 0.055) ** 2) * chip * plate_mask
+        loss = (0.30 * patina + 0.24 * oxidation + 0.28 * scale + 0.12 * chip + 0.08 * weather + 0.16 * shoulder)
+        layer1 = _smoothstep(0.26, 0.30, 1.0 - loss + 0.26 * (0.55 - flakes))
+        layer2 = _smoothstep(0.49, 0.54, 1.0 - loss + 0.31 * (0.55 - flakes))
+        exposed_inner = (1.0 - 0.52 * layer1 - 0.48 * layer2 + 0.25 * shoulder).clamp(0.0, 1.0)
+        pits = (-dust - 0.42 * splinter - 1.27).clamp(0.0, 1.0)
         fiss_fibers = 0.45 * fib + 0.30 * splinter + 0.25 * cork_fine
-        relief = 1.45*patina+1.05*oxidation+flakes*(2.35*scale+1.45*chip+1.35*curl+.68*lip)
-        relief += 1.45*terrace+.72*peel+.88*layer1+.68*layer2+.38*weather-.35*radius
-        fiss_prof = _smoothstep(0.05, 0.92, deep_fissure)
-        h_mm = (relief*plate_mask
-                - spec["fissure_mm"]*(.46*fiss_prof+.15*shoulder)*(.68+.55*age)
-                + 0.42*fiss_fibers*fiss_prof
-                - 2.4*split+.18*chips+.14*cork_fine+.15*fib+.11*splinter-.24*pits)
-        h_mm = _periodic_blur(h_mm,.28,.28)
+        relief = 1.45 * patina + 1.05 * oxidation + flakes * (2.35 * scale + 1.45 * chip + 1.35 * curl + 0.68 * lip)
+        relief += 1.45 * terrace + 0.72 * peel + 0.88 * layer1 + 0.68 * layer2 + 0.38 * weather
+        fiss_prof = _smoothstep(0.06, 0.88, deep_fissure)
+        h_mm = (relief * plate_mask
+                - spec["fissure_mm"] * (0.48 * fiss_prof + 0.16 * shoulder) * (0.68 + 0.55 * age)
+                + 0.42 * fiss_fibers * fiss_prof
+                - 2.8 * split + 0.18 * chips + 0.14 * cork_fine + 0.15 * fib + 0.11 * splinter - 0.24 * pits)
+        h_mm = _periodic_blur(h_mm, 0.28, 0.28)
         def pigment(key):
-            return torch.tensor(spec[key],device=device)**2.2
-        plate_col = torch.lerp(pigment("outer_rgb"),pigment("inner_rgb"),exposed_inner[...,None])
+            return torch.tensor(spec[key], device=device) ** 2.2
+        plate_col = torch.lerp(pigment("outer_rgb"), pigment("inner_rgb"), exposed_inner[..., None])
         dry_edge = torch.tensor([0.62, 0.56, 0.49], device=device) ** 2.2
         plate_col = torch.lerp(plate_col, dry_edge, (curl * 0.42 + lip * 0.28).clamp(0, 0.55)[..., None])
-        value = (.24*(oxidation-.5)+.30*(scale-.5)+.20*(chip-.5)+.14*weather+.16*chips+
-                 .16*cork_fine+.22*fib+.18*splinter+.14*dust-.48*pits+.38*curl+.30*lip+.32*terrace+.36*peel)
-        plate_col = plate_col*torch.exp(value.clamp(-1.2,0.9)[...,None])
+        value = (0.24 * (oxidation - 0.5) + 0.30 * (scale - 0.5) + 0.20 * (chip - 0.5) + 0.14 * weather + 0.16 * chips +
+                 0.16 * cork_fine + 0.22 * fib + 0.18 * splinter + 0.14 * dust - 0.48 * pits + 0.38 * curl + 0.30 * lip + 0.32 * terrace + 0.36 * peel)
+        plate_col = plate_col * torch.exp(value.clamp(-1.2, 0.9)[..., None])
         fiss_col = pigment("fissure_rgb") * torch.exp((0.28 * fiss_fibers).clamp(-0.6, 0.6)[..., None])
-        fiss_mix = (fiss_prof*0.95+.14*shoulder+.48*split).clamp(0,1)
-        albedo_lin = torch.lerp(plate_col, fiss_col, fiss_mix[...,None])
+        fiss_mix = (fiss_prof * 0.95 + 0.14 * shoulder + 0.48 * split).clamp(0, 1)
+        albedo_lin = torch.lerp(plate_col, fiss_col, fiss_mix[..., None])
 
         h_blur_s = _periodic_blur(h_mm, 3.0, 3.0)
         h_blur_l = _periodic_blur(h_mm, 16.0, 16.0)

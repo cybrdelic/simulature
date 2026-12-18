@@ -266,10 +266,45 @@ def deposit_dem_polyhedral_clasts(
             z_ym = cur_z[(iy0 - off) % res, ix0]
 
             if support_mode == "stack":
-                # Stable 3-point gravity resting plane + physical tilt toward lower cavities!
-                z_support = 0.34 * z_c + 0.165 * (z_xp + z_xm + z_yp + z_ym) - embed_mm
-                bed_tx = ((z_xp - z_xm) / (2.0 * off.float() / px_per_mm + 1e-4)).clamp(-0.42, 0.42)
-                bed_ty = ((z_yp - z_ym) / (2.0 * off.float() / px_per_mm + 1e-4)).clamp(-0.42, 0.42)
+                # 8-point perimeter + center contact search -> exact 3-point support plane fit (bridging cavities!)
+                ang_8 = torch.linspace(0.0, 2.0 * math.pi, 9, device=DEVICE, dtype=torch.float32)[:-1]
+                r_samp = (rb_px * 0.62).clamp_min(1.0)
+                sx_mm = torch.cat([torch.zeros((B, 1), device=DEVICE), (r_samp[:, None] * torch.cos(ang_8)[None, :]) / px_per_mm], dim=1)
+                sy_mm = torch.cat([torch.zeros((B, 1), device=DEVICE), (r_samp[:, None] * torch.sin(ang_8)[None, :]) / px_per_mm], dim=1)
+                sxi = (cx[:, None] + sx_mm * px_per_mm).round().long() % res
+                syi = (cy[:, None] + sy_mm * px_per_mm).round().long() % res
+                sz = cur_z[syi, sxi]  # (B, 9)
+
+                # Pick top-3 highest contacts per clast; solve exact 3-point plane z = z0 + tx*x + ty*y
+                top_vals, top_idx = torch.topk(sz, k=3, dim=1)
+                px3 = torch.gather(sx_mm, 1, top_idx)
+                py3 = torch.gather(sy_mm, 1, top_idx)
+                x0, x1, x2 = px3[:, 0], px3[:, 1], px3[:, 2]
+                y0, y1, y2 = py3[:, 0], py3[:, 1], py3[:, 2]
+                z0, z1, z2 = top_vals[:, 0], top_vals[:, 1], top_vals[:, 2]
+                det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+                # Weighted least-squares fallback over all 9 contacts when top-3 are collinear
+                top4_vals, top4_idx = torch.topk(sz, k=4, dim=1)
+                px4 = torch.gather(sx_mm, 1, top4_idx)
+                py4 = torch.gather(sy_mm, 1, top4_idx)
+                mx4, my4, mz4 = px4.mean(dim=1, keepdim=True), py4.mean(dim=1, keepdim=True), top4_vals.mean(dim=1, keepdim=True)
+                dx4, dy4, dz4 = px4 - mx4, py4 - my4, top4_vals - mz4
+                sxx = (dx4 * dx4).sum(dim=1); syy = (dy4 * dy4).sum(dim=1); sxy = (dx4 * dy4).sum(dim=1)
+                sxz = (dx4 * dz4).sum(dim=1); syz = (dy4 * dz4).sum(dim=1)
+                dl = (sxx * syy - sxy * sxy).clamp_min(1e-6)
+                tx_ls = (syy * sxz - sxy * syz) / dl
+                ty_ls = (sxx * syz - sxy * sxz) / dl
+                z0_ls = mz4[:, 0] - tx_ls * mx4[:, 0] - ty_ls * my4[:, 0]
+
+                safe_det = torch.where(det.abs() < 1e-4, torch.ones_like(det), det)
+                tx_3 = ((z1 - z0) * (y2 - y0) - (z2 - z0) * (y1 - y0)) / safe_det
+                ty_3 = ((x1 - x0) * (z2 - z0) - (x2 - x0) * (z1 - z0)) / safe_det
+                z0_3 = z0 - tx_3 * x0 - ty_3 * y0
+
+                ok_3 = det.abs() >= 1e-4
+                bed_tx = torch.where(ok_3, tx_3, tx_ls).clamp(-0.45, 0.45)
+                bed_ty = torch.where(ok_3, ty_3, ty_ls).clamp(-0.45, 0.45)
+                z_support = torch.where(ok_3, z0_3, z0_ls) - embed_mm
             else:
                 z_support = z_c - embed_mm
                 bed_tx = torch.zeros_like(z_c)
@@ -293,27 +328,31 @@ def deposit_dem_polyhedral_clasts(
             z_top = (top_d[b0:b1, None, None] + top_tx[b0:b1, None, None] * u + top_ty[b0:b1, None, None] * v)[..., None]
             z_all = torch.cat([z_planes, z_top], dim=-1)
 
-            # Bloore-Domokos Phase I curvature-driven edge/corner rounding:
-            # High abrasion smoothly rounds sharp dihedral corners while preserving flat rock facets!
-            if abrasion < 0.12:
-                z_poly = z_all.min(dim=-1).values
-            else:
-                beta = 16.0 - 11.2 * min(max(abrasion, 0.0), 1.0)
-                z_poly = -torch.logsumexp(-beta * z_all, dim=-1) / beta
+            # Exact convex cleaved polyhedron -> explicit mean-curvature flow Bloore-Domokos abrasion!
+            # Positive convex curvature (-lap > 0) selectively rounds dihedral ridges while preserving flat facets!
+            z_poly = z_all.min(dim=-1).values.clamp_min(0.0)
+            if abrasion > 0.05:
+                n_ab = max(1, int(round(min(max(abrasion, 0.0), 1.0) * 8.0)))
+                for _ in range(n_ab):
+                    zp = torch.nn.functional.pad(z_poly[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+                    lap = 0.25 * (zp[:, 1:-1, :-2] + zp[:, 1:-1, 2:] + zp[:, :-2, 1:-1] + zp[:, 2:, 1:-1]) - z_poly
+                    kappa = (-lap).clamp_min(0.0)
+                    z_poly = (z_poly - 0.24 * kappa).clamp_min(0.0)
 
             r2 = u * u + v * v
             z_ell = torch.sqrt((1.12 - r2).clamp_min(0.0))
-            z_loc = torch.minimum(z_poly, z_ell)
+            z_loc = torch.minimum(z_poly, z_ell) if abrasion > 0.55 else z_poly
 
             valid = (z_loc > 0.0) & (r2 < 1.12)
-            # Apply physical support-plane resting tilt to world elevation!
+            # Apply physical 3-point support-plane resting tilt to world elevation!
             tilt_mm = (dx / px_per_mm) * bed_tx[:, None, None] + (dy / px_per_mm) * bed_ty[:, None, None]
             z_world = z_support[:, None, None] + tilt_mm + z_loc * h_scale[b0:b1, None, None]
 
             if roller_compaction_mm is not None:
-                # Rigid steel compaction roller gently levels protruding stone crowns into the road wear plane
-                over = (z_world - roller_compaction_mm).clamp_min(0.0)
-                z_world = z_world - over * 0.78
+                # Rigid-body compaction roller presses entire protruding stone downward (ZERO sliced flat plateaus!)
+                z_peak = torch.where(valid, z_world, torch.full_like(z_world, -1e9)).amax(dim=(1, 2))
+                peak_over = (z_peak - roller_compaction_mm).clamp_min(0.0)
+                z_world = z_world - 0.85 * peak_over[:, None, None]
 
             cid_grid = (torch.arange(b0, b1, device=DEVICE, dtype=torch.int64) + running_id)[:, None, None].expand(B, P, P)
             flat_idx = (py * res + px)[valid]

@@ -269,6 +269,15 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
         px_c = (cx[:, None] + ca * along - sa * lat).long()
         py_c = (cy[:, None] + sa * along + ca * lat).long()
 
+        # 3-point conformal bed support draping (needles/twigs bridge smoothly across underlying litter!)
+        z_start = h_buf[py_c[:, 0].remainder(res), px_c[:, 0].remainder(res)]
+        z_mid = h_buf[py_c[:, n_pts // 2].remainder(res), px_c[:, n_pts // 2].remainder(res)]
+        z_end = h_buf[py_c[:, -1].remainder(res), px_c[:, -1].remainder(res)]
+        u_t = ts + 0.5  # [0..1]
+        z_lin = z_start[:, None] * (1.0 - u_t) + z_end[:, None] * u_t
+        z_arch = torch.maximum(z_lin, z_mid[:, None]) + 0.35 * torch.sin(u_t * math.pi) * (0.6 + 0.4 * (layer_i / 4.0))
+        z_drape = z_arch + (0.28 + 0.35 * torch.rand((n_items, 1), generator=gen, device=DEVICE))
+
         # Half-width in pixels
         hw = max(0, int(round(w_mm * 0.5 * px_per_mm)))
         base_col = torch.tensor(rgb_srgb, device=DEVICE) ** 2.2
@@ -276,13 +285,13 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
         layer_tone = torch.ones((res, res), device=DEVICE)
         lh_f = layer_h.view(-1)
         lt_f = layer_tone.view(-1)
-        # Stamp needle/twig thickness cross-section
+        # Stamp needle/twig thickness cross-section draped conformally over bed
         for oy in range(-hw, hw + 1):
             for ox in range(-hw, hw + 1):
                 if hw > 0 and (ox * ox + oy * oy) > (hw + 0.35) ** 2:
                     continue
                 profile = math.sqrt(max(0.0, 1.0 - (ox * ox + oy * oy) / max(float((hw + 1) ** 2), 1.0)))
-                z_val = (z_jit[:, None] + (w_mm * 0.75) * profile).expand(-1, n_pts).reshape(-1)
+                z_val = (z_drape + (w_mm * 0.72) * profile).reshape(-1)
                 t_val = tone[:, None].expand(-1, n_pts).reshape(-1)
                 idx_f = (((py_c + oy).remainder(res)) * res + ((px_c + ox).remainder(res))).reshape(-1)
                 lh_f.scatter_reduce_(0, idx_f, z_val, reduce="amax", include_self=True)

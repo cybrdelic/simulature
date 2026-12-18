@@ -473,120 +473,155 @@ def deposit_botanical_litter_3d(
     gen: torch.Generator | None = None,
     device: torch.device = DEVICE,
 ) -> dict[str, torch.Tensor]:
-    """Drop and contact-settle 3D veined, serrated, moisture-curled botanical leaves + twigs over humus."""
+    """Batched GPU 3D thin-shell PBD leaf draping + twigs over humus (ZERO baked albedo drop-shadows!)."""
     gen = gen or torch.Generator(device=device).manual_seed(9005)
-    # 1. Damp decomposed forest humus bed with micro soil crumbs & buried woody twigs
+    # 1. Damp decomposed forest humus bed with micro soil crumbs
     bed_mac = _multiscale(res, [(4, 4, 0.50), (10, 10, 0.32), (24, 24, 0.18)], gen)
     bed_crumb = _multiscale(res, [(70, 70, 0.45), (170, 170, 0.35), (360, 360, 0.20)], gen)
     h_bed = 3.2 + 2.2 * bed_mac + 0.85 * bed_crumb
 
     alb = torch.empty((res, res, 3), device=device)
-    c_humus = torch.tensor([0.052, 0.036, 0.022], device=device)
+    c_humus = torch.tensor([0.062, 0.044, 0.028], device=device)
     alb[:] = c_humus * (0.78 + 0.42 * _smoothstep(-1.4, 1.4, bed_crumb))[..., None]
     rough = torch.full((res, res), 0.90, device=device)
     vein_map = torch.zeros((res, res), device=device)
     leaf_cov = torch.zeros((res, res), device=device)
 
-    # Pre-build a diverse bank of 9 botanical leaf prototypes (3 species x 3 curl/decay stages)
-    sp_sz = max(48, min(96, res // 12))
+    # Pre-build bank of 9 botanical leaf prototypes (3 species x 3 curl/decay stages)
+    sp_sz = max(48, min(88, res // 12))
     bank = []
     for k in range(3):
-        for d_idx, (curl, dec) in enumerate(((0.35, 0.12), (0.78, 0.42), (1.15, 0.72))):
+        for curl, dec in ((0.35, 0.12), (0.78, 0.42), (1.15, 0.72)):
             bank.append(_make_botanical_leaf_sprite(sp_sz, k, curl, dec, device))
+    bank_m = torch.stack([b[0] for b in bank], dim=0)
+    bank_h = torch.stack([b[1] for b in bank], dim=0)
+    bank_v = torch.stack([b[2] for b in bank], dim=0)
 
-    # Realistic tannin & chlorophyll degradation palette (linear RGB): aged dark brown -> russet -> warm ochre -> amber
     pal_decay = torch.tensor([
-        [0.068, 0.042, 0.024],  # heavily decomposed bottom layer
-        [0.105, 0.058, 0.026],  # dark weathered oak brown
-        [0.165, 0.088, 0.034],  # warm chestnut russet
-        [0.235, 0.128, 0.042],  # golden-ochre crisp autumn leaf
-        [0.195, 0.072, 0.028],  # dried maple crimson-russet
-        [0.145, 0.118, 0.048],  # olive-tan beech/alder leaf
+        [0.075, 0.046, 0.026],  # decomposed bottom layer
+        [0.115, 0.064, 0.028],  # weathered oak brown
+        [0.175, 0.095, 0.036],  # chestnut russet
+        [0.245, 0.135, 0.044],  # golden-ochre autumn leaf
+        [0.205, 0.078, 0.030],  # dried maple crimson-russet
+        [0.155, 0.126, 0.052],  # olive-tan beech/alder leaf
     ], device=device)
 
-    # 2. Drop leaves in stratified chronological layers (older decayed leaves underneath, fresher curled leaves on top!)
-    for i in range(n_leaves):
-        layer_frac = i / float(max(n_leaves - 1, 1))
-        # Physical leaf size: 55 mm to 125 mm
-        leaf_mm = float(55.0 + 70.0 * torch.rand((), generator=gen, device=device).item())
-        box_px = max(20, min(res // 3, int(round(leaf_mm * res / tile_mm))))
-        if box_px % 2 == 1:
-            box_px += 1
+    # 2. Batched GPU 3D thin-shell PBD leaf draping (9x9 elastic control grid per leaf, 4 Jacobi relax iters!)
+    G = 9
+    g_ax = torch.linspace(-0.5, 0.5, G, device=device, dtype=torch.float32)
+    gy_c, gx_c = torch.meshgrid(g_ax, g_ax, indexing="ij")
+    batch_sz = 32
+    max_box = max(24, min(res // 3, int(round(125.0 * res / tile_mm))))
+    if max_box % 2 == 1:
+        max_box += 1
+    hb = max_box // 2
+    loc_ax = torch.arange(-hb, hb, device=device, dtype=torch.float32)
+    ly_p, lx_p = torch.meshgrid(loc_ax, loc_ax, indexing="ij")
 
-        kind = int(torch.randint(0, 3, (), generator=gen, device=device).item())
-        dec_idx = 2 if layer_frac < 0.34 else (1 if layer_frac < 0.70 else 0)
-        m_sp, h_sp, v_sp = bank[kind * 3 + dec_idx]
+    for b0 in range(0, n_leaves, batch_sz):
+        B = min(batch_sz, n_leaves - b0)
+        layer_frac = (torch.arange(b0, b0 + B, device=device, dtype=torch.float32)) / float(max(n_leaves - 1, 1))
+        leaf_mm = 55.0 + 70.0 * torch.rand((B,), generator=gen, device=device)
+        scale_f = (leaf_mm * res / tile_mm) / float(max_box)
+        ang = torch.rand((B,), generator=gen, device=device) * (2.0 * math.pi)
+        aspect = 0.84 + 0.32 * torch.rand((B,), generator=gen, device=device)
+        cx = torch.randint(0, res, (B,), generator=gen, device=device).float()
+        cy = torch.randint(0, res, (B,), generator=gen, device=device).float()
+        ca, sa = torch.cos(ang), torch.sin(ang)
 
-        # Rotate sprite cleanly on GPU via affine_grid
-        ang = float(torch.rand((), generator=gen, device=device).item() * 2.0 * math.pi)
-        aspect = float(0.84 + 0.32 * torch.rand((), generator=gen, device=device).item())
-        ca, sa = math.cos(ang), math.sin(ang)
-        theta = torch.tensor([[[ca / aspect, -sa, 0.0], [sa / aspect, ca, 0.0]]], device=device)
-        grid = F.affine_grid(theta, (1, 1, box_px, box_px), align_corners=False)
-        stack_in = torch.stack([m_sp, h_sp, v_sp], dim=0)[None]
-        warped = F.grid_sample(stack_in, grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0]
-        lm = warped[0].clamp(0.0, 1.0)
-        lh = warped[1]
-        lv = warped[2].clamp(0.0, 1.0)
+        # Sample bed heights under 9x9 elastic thin-shell control vertices per leaf
+        wx_c = cx[:, None, None] + (gx_c[None] * ca[:, None, None] - gy_c[None] * sa[:, None, None]) * (leaf_mm[:, None, None] * res / tile_mm)
+        wy_c = cy[:, None, None] + (gx_c[None] * sa[:, None, None] + gy_c[None] * ca[:, None, None]) * (leaf_mm[:, None, None] * res / tile_mm)
+        ix_c = wx_c.round().long().remainder(res)
+        iy_c = wy_c.round().long().remainder(res)
+        z_bed_c = h_bed[iy_c, ix_c]  # (B, G, G)
 
-        # Toroidal drop position
-        cx = int(torch.randint(0, res, (), generator=gen, device=device).item())
-        cy = int(torch.randint(0, res, (), generator=gen, device=device).item())
-        half_b = box_px // 2
-        ys = (torch.arange(cy - half_b, cy - half_b + box_px, device=device) % res)
-        xs = (torch.arange(cx - half_b, cx - half_b + box_px, device=device) % res)
+        # Rest drying-curl target shape (free margins curl upward with drying moisture gradient!)
+        edge_r2 = (gx_c * gx_c + gy_c * gy_c)[None]
+        curl_amp = (0.8 + 2.8 * layer_frac)[:, None, None] * (0.65 + 0.70 * torch.rand((B, 1, 1), generator=gen, device=device))
+        z_rest = curl_amp * (edge_r2 * 4.0)
+        # Initialize thin shell hovering slightly above highest contact, then relax via 4 Jacobi bending+contact steps!
+        z_sh = z_bed_c.amax(dim=(1, 2), keepdim=True) + 0.55 + z_rest
+        for _ in range(4):
+            zp = F.pad(z_sh[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+            avg4 = 0.25 * (zp[:, 1:-1, :-2] + zp[:, 1:-1, 2:] + zp[:, :-2, 1:-1] + zp[:, 2:, 1:-1])
+            rp = F.pad(z_rest[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+            r_avg4 = 0.25 * (rp[:, 1:-1, :-2] + rp[:, 1:-1, 2:] + rp[:, :-2, 1:-1] + rp[:, 2:, 1:-1])
+            # Match discrete Laplacian curvature of rest curl while relaxing onto bed under gravity!
+            z_bend = avg4 + (z_rest - r_avg4) - 0.14
+            z_sh = torch.maximum(z_bed_c + 0.28, 0.35 * z_sh + 0.65 * z_bend)
 
-        # Contact height-settling: leaf drapes conformally over existing bed/lower leaves + 3D drying curl!
-        patch_h = h_bed[ys[:, None], xs[None, :]]
-        support_z = patch_h.mean() * 0.55 + patch_h.max() * 0.45
-        # Soft contact draping so leaf bridges across underlying leaves naturally without rigid flat disks
-        z_leaf = torch.maximum(patch_h + 0.35, 0.65 * support_z + 0.35 * patch_h) + lh * (0.75 + 0.45 * layer_frac)
+        # Upsample solved 9x9 thin-shell displacement onto the raster patch grid (B, 1, max_box, max_box)
+        z_sh_hi = F.interpolate(z_sh[:, None], size=(max_box, max_box), mode="bicubic", align_corners=False)[:, 0]
 
-        # Pick chronological leaf color + subtle fungal spotting & vein contrast
-        p_idx = 0 if layer_frac < 0.22 else int(torch.randint(1, len(pal_decay), (), generator=gen, device=device).item())
-        c_leaf = pal_decay[p_idx] * (0.82 + 0.36 * torch.rand((3,), generator=gen, device=device))
-        # Lighter dry midrib/veins + subtle darker marginal weathering
-        spot = 0.88 + 0.24 * torch.sin(torch.linspace(0, 9.0, box_px, device=device)[:, None] + ang) * torch.cos(torch.linspace(0, 7.0, box_px, device=device)[None, :])
-        col_patch = c_leaf.view(1, 1, 3) * spot[..., None] * (0.94 + 0.26 * lv[..., None])
-        # Dampness is higher on buried dark bottom layers, crisper/more matte on dry curled top leaves
-        r_leaf = (0.58 + 0.26 * (1.0 - layer_frac) + 0.10 * (1.0 - lv)).clamp(0.45, 0.92)
-        if layer_frac > 0.65:
-            r_leaf = (0.72 + 0.14 * (1.0 - lv)).clamp(0.62, 0.92)
+        # Rotate prototype bank textures onto patch coordinates in one batched grid_sample
+        kind = torch.randint(0, 3, (B,), generator=gen, device=device)
+        dec_idx = torch.where(layer_frac < 0.34, 2, torch.where(layer_frac < 0.70, 1, 0))
+        b_idx = kind * 3 + dec_idx
+        sprites_b = torch.stack([bank_m[b_idx], bank_h[b_idx], bank_v[b_idx]], dim=1)  # (B, 3, sp_sz, sp_sz)
 
-        # Soft contact drop-shadow darkened into underlying litter beneath new leaf!
-        shadow_w = (lm * 0.28).clamp(0.0, 0.28)
-        old_alb = alb[ys[:, None], xs[None, :]] * (1.0 - shadow_w[..., None])
-        alb[ys[:, None], xs[None, :]] = torch.lerp(old_alb, col_patch, lm[..., None])
-        h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_leaf, lm)
-        rough[ys[:, None], xs[None, :]] = torch.lerp(rough[ys[:, None], xs[None, :]], r_leaf, lm)
-        vein_map[ys[:, None], xs[None, :]] = torch.maximum(vein_map[ys[:, None], xs[None, :]], lv * lm)
-        leaf_cov[ys[:, None], xs[None, :]] = torch.maximum(leaf_cov[ys[:, None], xs[None, :]], lm)
+        inv_s = 1.0 / scale_f.clamp_min(0.18)
+        u_rot = (lx_p[None] * ca[:, None, None] + ly_p[None] * sa[:, None, None]) * (inv_s[:, None, None] / hb) / aspect[:, None, None]
+        v_rot = (-lx_p[None] * sa[:, None, None] + ly_p[None] * ca[:, None, None]) * (inv_s[:, None, None] / hb)
+        grid_b = torch.stack([u_rot, v_rot], dim=-1)
+        warped = F.grid_sample(sprites_b, grid_b, mode="bilinear", padding_mode="zeros", align_corners=False)
 
-    # 3. Scatter a few small fallen woody twigs across the litter bed
+        # Chronological pigment & roughness per leaf
+        p_idx = torch.where(layer_frac < 0.22, torch.zeros_like(kind), torch.randint(1, len(pal_decay), (B,), generator=gen, device=device))
+        c_leaf = pal_decay[p_idx] * (0.82 + 0.36 * torch.rand((B, 3), generator=gen, device=device))
+        r_base = torch.where(layer_frac > 0.65, 0.76, 0.58 + 0.26 * (1.0 - layer_frac))
+
+        # Deposit batch chronologically (clean un-shadowed pigment — HBAO provides ALL contact occlusion!)
+        for bi in range(B):
+            lm = warped[bi, 0].clamp(0.0, 1.0)
+            if float(lm.max().item()) < 0.05:
+                continue
+            lh = warped[bi, 1]
+            lv = warped[bi, 2].clamp(0.0, 1.0)
+            cxi = int(cx[bi].item()); cyi = int(cy[bi].item())
+            ys = (torch.arange(cyi - hb, cyi + hb, device=device) % res)
+            xs = (torch.arange(cxi - hb, cxi + hb, device=device) % res)
+            patch_h = h_bed[ys[:, None], xs[None, :]]
+            z_leaf = torch.maximum(patch_h + 0.12, z_sh_hi[bi]) + lh * 0.55
+            col_p = c_leaf[bi].view(1, 1, 3) * (0.92 + 0.26 * lv[..., None])
+            r_leaf = (r_base[bi] + 0.10 * (1.0 - lv)).clamp(0.45, 0.92)
+            # Clean lerp with ZERO baked shadow darkening
+            alb[ys[:, None], xs[None, :]] = torch.lerp(alb[ys[:, None], xs[None, :]], col_p, lm[..., None])
+            h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_leaf, lm)
+            rough[ys[:, None], xs[None, :]] = torch.lerp(rough[ys[:, None], xs[None, :]], r_leaf, lm)
+            vein_map[ys[:, None], xs[None, :]] = torch.maximum(vein_map[ys[:, None], xs[None, :]], lv * lm)
+            leaf_cov[ys[:, None], xs[None, :]] = torch.maximum(leaf_cov[ys[:, None], xs[None, :]], lm)
+
+    # 3. Fallen woody twigs conformally draped along 3-point bed support
     n_twigs = max(14, n_leaves // 16)
     for _ in range(n_twigs):
         tw_len = max(18, int(round(float(75.0 + 95.0 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)))
         tw_rad = max(1.6, float(2.2 + 2.6 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)
-        ang = float(torch.rand((), generator=gen, device=device).item() * 2.0 * math.pi)
-        cx = int(torch.randint(0, res, (), generator=gen, device=device).item())
-        cy = int(torch.randint(0, res, (), generator=gen, device=device).item())
-        # Rasterize curved twig in local bounding box
+        ang_t = float(torch.rand((), generator=gen, device=device).item() * 2.0 * math.pi)
+        cx_t = int(torch.randint(0, res, (), generator=gen, device=device).item())
+        cy_t = int(torch.randint(0, res, (), generator=gen, device=device).item())
         box = min(res // 2, tw_len + 12)
         if box % 2 == 1:
             box += 1
-        hb = box // 2
-        g = torch.arange(-hb, hb, device=device, dtype=torch.float32)
+        ht = box // 2
+        g = torch.arange(-ht, ht, device=device, dtype=torch.float32)
         gy, gx = torch.meshgrid(g, g, indexing="ij")
-        ca, sa = math.cos(ang), math.sin(ang)
-        u_t = gx * ca + gy * sa
-        v_t = -gx * sa + gy * ca - 0.04 * (u_t * u_t) / max(tw_len, 1.0)
+        ca_t, sa_t = math.cos(ang_t), math.sin(ang_t)
+        u_t = gx * ca_t + gy * sa_t
+        v_t = -gx * sa_t + gy * ca_t - 0.04 * (u_t * u_t) / max(tw_len, 1.0)
         t_mask = _smoothstep(tw_rad + 1.0, tw_rad * 0.4, v_t.abs()) * _smoothstep(tw_len * 0.52, tw_len * 0.44, u_t.abs())
         cyl_h = torch.sqrt((1.0 - (v_t / max(tw_rad, 1.0)).clamp(-1.0, 1.0) ** 2).clamp_min(0.0)) * (tw_rad * tile_mm / res)
-        ys = (torch.arange(cy - hb, cy - hb + box, device=device) % res)
-        xs = (torch.arange(cx - hb, cx - hb + box, device=device) % res)
-        c_twig = torch.tensor([0.11, 0.085, 0.062], device=device) * (0.8 + 0.35 * torch.rand((3,), generator=gen, device=device))
+        ys = (torch.arange(cy_t - ht, cy_t + ht, device=device) % res)
+        xs = (torch.arange(cx_t - ht, cx_t + ht, device=device) % res)
         patch_h = h_bed[ys[:, None], xs[None, :]]
-        h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, patch_h + cyl_h + 1.2, t_mask)
+        # 2-end + center bed bridging height
+        z0 = float(h_bed[(cy_t - int(sa_t * tw_len * 0.45)) % res, (cx_t - int(ca_t * tw_len * 0.45)) % res].item())
+        zm = float(h_bed[cy_t, cx_t].item())
+        z1 = float(h_bed[(cy_t + int(sa_t * tw_len * 0.45)) % res, (cx_t + int(ca_t * tw_len * 0.45)) % res].item())
+        z_line = zm + ((z1 - z0) / max(tw_len * 0.9, 1.0)) * u_t
+        z_sup = torch.maximum(patch_h, torch.full_like(patch_h, max(z0, z1, zm) * 0.45 + 0.55 * zm) + (z_line - zm))
+        c_twig = torch.tensor([0.125, 0.095, 0.068], device=device) * (0.8 + 0.35 * torch.rand((3,), generator=gen, device=device))
+        h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_sup + cyl_h + 0.6, t_mask)
         alb[ys[:, None], xs[None, :]] = torch.lerp(alb[ys[:, None], xs[None, :]], c_twig.view(1, 1, 3), t_mask[..., None])
         rough[ys[:, None], xs[None, :]] = torch.lerp(rough[ys[:, None], xs[None, :]], torch.full_like(t_mask, 0.88), t_mask)
 
@@ -594,7 +629,7 @@ def deposit_botanical_litter_3d(
 
 
 # ---------------------------------------------------------------------------
-# 6. Multi-Scale ODLA Moss Gametophyte Carpet Solver
+# 6. Vectorized GPU ODLA + Gray-Scott/Meinhardt Bryophyte Moss Carpet Solver
 # ---------------------------------------------------------------------------
 
 def simulate_odla_moss_carpet(
@@ -605,90 +640,70 @@ def simulate_odla_moss_carpet(
     gen: torch.Generator | None = None,
     device: torch.device = DEVICE,
 ) -> dict[str, torch.Tensor]:
-    """Grow a dense bryophyte moss carpet from thousands of micro-scale feathery gametophyte shoots.
+    """Grow a dense bryophyte moss carpet via vectorized GPU ODLA + Gray-Scott/Meinhardt reaction-diffusion.
 
-    Combines macro damp humus cushion hummocks with Oriented Diffusion-Limited Aggregation (ODLA)
-    tuft clustering and individual 5-point star-rosette feathery bryophyte shoot stamping on GPU —
-    eliminating flat blurred green blotches!
+    Replaces sequential polar-star sprite stamping and fake albedo drop-shadows with coupled
+    activator-inhibitor gametophyte tuft morphogenesis biased toward moist humus cushions!
     """
+    del tile_mm, n_shoots  # kept in signature for backward compatibility
     gen = gen or torch.Generator(device=device).manual_seed(9006)
-    # 1. Damp forest humus hummock cushions (preferred colonizing mounds + shaded dark inter-cushion crevices)
-    hummock = _multiscale(res, [(3, 3, 0.45), (7, 7, 0.35), (16, 16, 0.20)], gen)
-    cushion = torch.sigmoid(hummock * 1.45)
+    # 1. Multi-scale damp humus cushion hummocks (higher frequencies prevent macro tile autocorrelation!)
+    hummock = _multiscale(res, [(6, 6, 0.38), (13, 13, 0.36), (27, 27, 0.26)], gen)
+    cushion = torch.sigmoid(hummock * 1.15)
     micro_soil = _multiscale(res, [(80, 80, 0.5), (200, 200, 0.5)], gen)
-    h_mm = 6.5 * cushion + 0.75 * micro_soil
 
-    alb = torch.empty((res, res, 3), device=device)
-    alb[:] = torch.tensor([0.038, 0.032, 0.018], device=device) * (0.75 + 0.45 * _smoothstep(-1.3, 1.3, micro_soil))[..., None]
-    shoot_tip = torch.zeros((res, res), device=device)
+    # 2. Vectorized 48-step GPU Gray-Scott/Meinhardt activator-inhibitor tuft colony RD at sim_r
+    sim_r = min(384, res)
+    cush_s = F.interpolate(cushion[None, None], size=(sim_r, sim_r), mode="area")[0, 0]
+    seed_n = _multiscale(sim_r, [(18, 18, 0.35), (46, 46, 0.35), (96, 96, 0.30)], gen)
+    # Activator A = shoot tuft density, Inhibitor I = apical shading / nutrient depletion
+    A = ((seed_n + 0.45 * cush_s - 0.35) * 2.2).clamp(0.0, 1.0)
+    I = torch.full_like(A, 0.35)
+    moist_nutr = (0.55 + 0.65 * cush_s).clamp(0.35, 1.25)
 
-    # 2. Synthesize 3 feathery bryophyte shoot sprites (5-leaf star rosette + branching feathery frond!)
-    sp_sz = max(24, min(40, res // 26))
-    a = torch.linspace(-1.0, 1.0, sp_sz, device=device)
-    yy, xx = torch.meshgrid(a, a, indexing="ij")
-    ang = torch.atan2(yy, xx)
-    rad = torch.sqrt(xx * xx + yy * yy + 1e-6)
-    sprites = []
-    for n_pet, twist in ((5, 0.4), (6, 0.9), (7, 1.4)):
-        star = 0.30 + 0.58 * (0.5 + 0.5 * torch.cos(ang * n_pet + twist * rad * 2.5)).pow(1.6)
-        m = _smoothstep(0.08, -0.05, rad - star)
-        # Raised crisp stem core + pointed leaf tips
-        h_s = m * (1.2 + 2.4 * (1.0 - rad / star.clamp_min(0.25)).clamp(0.0, 1.0) + 0.8 * (0.5 + 0.5 * torch.cos(ang * n_pet)))
-        tip = m * _smoothstep(0.20, 0.82, rad / star.clamp_min(0.25))
-        sprites.append((m, h_s, tip))
+    # Anisotropic radial growth bias along dome slope normals (ODLA-like sunlit tuft divergence!)
+    gx_c = 0.5 * (torch.roll(cush_s, -1, dims=1) - torch.roll(cush_s, 1, dims=1))
+    gy_c = 0.5 * (torch.roll(cush_s, -1, dims=0) - torch.roll(cush_s, 1, dims=0))
+    for _ in range(48):
+        lap_a = (
+            0.20 * (torch.roll(A, 1, 0) + torch.roll(A, -1, 0) + torch.roll(A, 1, 1) + torch.roll(A, -1, 1))
+            + 0.05 * (torch.roll(torch.roll(A, 1, 0), 1, 1) + torch.roll(torch.roll(A, 1, 0), -1, 1)
+                      + torch.roll(torch.roll(A, -1, 0), 1, 1) + torch.roll(torch.roll(A, -1, 0), -1, 1))
+            - A
+        )
+        lap_i = (
+            0.25 * (torch.roll(I, 1, 0) + torch.roll(I, -1, 0) + torch.roll(I, 1, 1) + torch.roll(I, -1, 1)) - I
+        )
+        # Mild uphill advection toward sunlit cushion crowns (phototropic ODLA clustering)
+        adv = gx_c * (torch.roll(A, -1, 1) - torch.roll(A, 1, 1)) + gy_c * (torch.roll(A, -1, 0) - torch.roll(A, 1, 0))
+        auto_prod = 0.22 * (A * A) / (I + 0.22) * moist_nutr
+        A = (A + 0.14 * lap_a + 0.10 * adv + auto_prod - 0.11 * A).clamp(0.0, 1.4)
+        I = (I + 0.34 * lap_i + 0.20 * (A * A) - 0.16 * I + 0.04).clamp(0.05, 1.8)
 
-    # 3. ODLA-biased tuft placement: shoots aggregate preferentially on moist cushions (leaving realistic crevice shadows!)
-    # Draw candidate positions and weight accept probability by cushion height (self-reinforcing tuft clusters!)
-    cand = int(n_shoots * 1.6)
-    cxs = torch.randint(0, res, (cand,), generator=gen, device=device)
-    cys = torch.randint(0, res, (cand,), generator=gen, device=device)
-    cush_at = cushion[cys, cxs]
-    keep = torch.rand((cand,), generator=gen, device=device) < (0.14 + 0.86 * cush_at.pow(1.35))
-    cxs = cxs[keep][:n_shoots]
-    cys = cys[keep][:n_shoots]
-    actual_n = len(cxs)
+    col_norm = (A / A.quantile(0.95).clamp_min(1e-3)).clamp(0.0, 1.2) if hasattr(A, "quantile") else (A / A.max().clamp_min(1e-3))
+    tuft_hi = F.interpolate(col_norm[None, None], size=(res, res), mode="bicubic", align_corners=False)[0, 0].clamp(0.0, 1.2)
 
-    c_deep = torch.tensor([0.042, 0.088, 0.022], device=device)
-    c_mid  = torch.tensor([0.088, 0.175, 0.036], device=device)
-    c_tip  = torch.tensor([0.215, 0.305, 0.062], device=device)  # sunlit lime-gold chlorophyll shoot tips!
-    c_dry  = torch.tensor([0.165, 0.135, 0.045], device=device)  # occasional ochre sporophyte / dry tip
+    # 3. Crisp high-frequency gametophyte shoot micro-relief (pure heightfield, ZERO star stamps!)
+    shoot_c = _multiscale(res, [(42, 42, 0.35), (108, 108, 0.38), (240, 240, 0.27)], gen)
+    shoot_f = _multiscale(res, [(180, 180, 0.45), (380, 380, 0.55)], gen)
+    filaments = (0.55 * (1.0 - shoot_c.abs().clamp(0.0, 1.6) / 1.6) + 0.45 * (0.5 + 0.5 * torch.tanh(shoot_f * 1.4))).clamp(0.0, 1.0)
+    moss_cov = torch.sigmoid((tuft_hi * 0.72 + 0.36 * cushion + 0.24 * filaments - 0.52) * 9.5).clamp(0.0, 1.0)
+    shoot_tip = (moss_cov * filaments * (0.45 + 0.55 * cushion)).clamp(0.0, 1.0)
+    h_mm = 6.2 * cushion + 0.65 * micro_soil + moss_cov * (1.8 + 3.4 * filaments + 1.1 * tuft_hi.clamp(0.0, 1.0))
 
-    # Batch-stamp shoots into height & albedo fields (very fast on GPU because each sprite is tiny!)
-    for idx_s in range(actual_n):
-        cx = int(cxs[idx_s].item())
-        cy = int(cys[idx_s].item())
-        cush_v = float(cushion[cy, cx].item())
-        k_sp = idx_s % 3
-        m_sp, h_sp, t_sp = sprites[k_sp]
-        # Scale slightly smaller in shaded crevices, lusher on sunlit cushion crowns
-        box_px = max(10, int(round(sp_sz * (0.58 + 0.58 * cush_v))))
-        if box_px % 2 == 1:
-            box_px += 1
-        ang_r = float(torch.rand((), generator=gen, device=device).item() * 2.0 * math.pi)
-        ca, sa = math.cos(ang_r), math.sin(ang_r)
-        theta = torch.tensor([[[ca, -sa, 0.0], [sa, ca, 0.0]]], device=device)
-        grid = F.affine_grid(theta, (1, 1, box_px, box_px), align_corners=False)
-        w3 = F.grid_sample(torch.stack([m_sp, h_sp, t_sp], dim=0)[None], grid, mode="bilinear", padding_mode="zeros", align_corners=False)[0]
-        lm, lh, lt = w3[0].clamp(0.0, 1.0), w3[1], w3[2].clamp(0.0, 1.0)
+    # 4. Clean un-shadowed pigment (HBAO in _height_to_normal_hbao computes ALL crevice occlusion!)
+    c_humus = torch.tensor([0.056, 0.044, 0.026], device=device) * (0.78 + 0.44 * _smoothstep(-1.3, 1.3, micro_soil))[..., None]
+    c_deep = torch.tensor([0.052, 0.105, 0.028], device=device)
+    c_mid  = torch.tensor([0.105, 0.198, 0.044], device=device)
+    c_tip  = torch.tensor([0.235, 0.320, 0.072], device=device)
+    c_dry  = torch.tensor([0.185, 0.150, 0.054], device=device)
 
-        hb = box_px // 2
-        ys = (torch.arange(cy - hb, cy - hb + box_px, device=device) % res)
-        xs = (torch.arange(cx - hb, cx - hb + box_px, device=device) % res)
-
-        # Chlorophyll gradient: deeper emerald at base of tuft, bright yellow-green at new apical tips
-        warm_v = float(torch.rand((), generator=gen, device=device).item())
-        base_c = torch.lerp(c_deep, c_mid, 0.35 + 0.65 * cush_v)
-        tip_c = c_dry if warm_v > 0.90 else torch.lerp(c_mid, c_tip, 0.45 + 0.55 * cush_v)
-        col_p = torch.lerp(base_c.view(1, 1, 3), tip_c.view(1, 1, 3), lt[..., None])
-
-        patch_h = h_mm[ys[:, None], xs[None, :]]
-        z_new = patch_h * 0.72 + (6.5 * cush_v + 2.2) * 0.28 + lh * (0.95 + 0.65 * cush_v)
-        h_mm[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_new, lm)
-        # Micro drop shadow under each tiny overlapping gametophyte shoot -> real fuzzy velvety depth!
-        old_a = alb[ys[:, None], xs[None, :]] * (1.0 - 0.22 * lm[..., None])
-        alb[ys[:, None], xs[None, :]] = torch.lerp(old_a, col_p, lm[..., None])
-        shoot_tip[ys[:, None], xs[None, :]] = torch.maximum(shoot_tip[ys[:, None], xs[None, :]], lt * lm)
-
+    dry_spor = _smoothstep(1.35, 2.15, _multiscale(res, [(28, 28, 0.5), (72, 72, 0.5)], gen))
+    base_m = torch.lerp(c_deep.view(1, 1, 3), c_mid.view(1, 1, 3), (0.30 + 0.70 * cushion)[..., None])
+    tip_m = torch.lerp(c_mid.view(1, 1, 3), c_tip.view(1, 1, 3), (0.35 + 0.65 * cushion)[..., None])
+    tip_m = torch.lerp(tip_m, c_dry.view(1, 1, 3), (dry_spor * 0.55)[..., None])
+    moss_col = torch.lerp(base_m, tip_m, shoot_tip[..., None])
+    alb = torch.lerp(c_humus, moss_col, moss_cov[..., None]).clamp(0.022, 0.85)
     return {"height_mm": h_mm, "albedo_lin": alb, "shoot_tip": shoot_tip, "cushion": cushion}
 
 
@@ -747,31 +762,22 @@ def simulate_wood_pyrolysis_alligatoring(
     Gc_wood = (0.85 + 0.65 * latewood).clamp(0.5, 2.0)
 
     # Primary longitudinal thermal-shrinkage fissures along grain + secondary cross-grain alligator checks!
+    # Zero warped synthetic grids — driven purely by orthotropic Miehe-AT1 phase-field fracture over wood.py!
     cracks_long, _ = solve_phase_field_fracture(
-        E_wood, Gc_wood, sim_res=min(224, res), strain_max=(0.92, 0.24, 0.08),
-        eq_iters=10, n_flaws=6, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=1.35, trace_steps=190,
+        E_wood, Gc_wood, sim_res=min(224, res), strain_max=(0.95, 0.24, 0.06),
+        eq_iters=6, n_flaws=10, gen=gen, out_res=res, l0_px=1.20,
     )
     cracks_cross, _ = solve_phase_field_fracture(
-        E_wood, Gc_wood, sim_res=min(192, res), strain_max=(0.28, 0.88, 0.12),
-        eq_iters=10, n_flaws=12, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=1.05, trace_steps=130,
+        E_wood, Gc_wood, sim_res=min(192, res), strain_max=(0.28, 0.92, 0.12),
+        eq_iters=6, n_flaws=14, gen=gen, out_res=res, l0_px=1.05,
     )
-    # Fine rectangular cellular thermal-contraction tessellation aligned to wood grain (alligator char cells!)
-    warp_x = 0.008 * _multiscale(res, [(6, 12, 0.6), (16, 32, 0.4)], gen)
-    warp_y = 0.012 * _multiscale(res, [(8, 8, 0.6), (20, 20, 0.4)], gen)
-    u_c = ((x_g + warp_x) * 26.0 + 0.35 * latewood).remainder(1.0)
-    v_c = ((y_g + warp_y) * 10.0 + 0.20 * _multiscale(res, [(8, 4, 1.0)], gen)).remainder(1.0)
-    dx_c = torch.minimum(u_c, 1.0 - u_c)
-    dy_c = torch.minimum(v_c, 1.0 - v_c)
-    cell_crack = torch.maximum(_smoothstep(0.085, 0.018, dx_c), _smoothstep(0.065, 0.014, dy_c)) * (0.45 + 0.55 * (1.0 - latewood))
-
-    alligator = torch.maximum(torch.maximum(cracks_long, cracks_cross * 0.82), torch.maximum(cell_crack * 0.78, plank_seam)).clamp(0.0, 1.0)
-    # Slight domed pyrolysis swelling of individual charcoal blocks between shrinkage fissures
-    block_dome = _smoothstep(0.0, 0.25, torch.minimum(dx_c, dy_c * 1.4)) * (1.0 - alligator)
+    alligator = torch.maximum(torch.maximum(cracks_long, cracks_cross * 0.85), plank_seam).clamp(0.0, 1.0)
+    # Domed pyrolysis swelling of individual charcoal islands derived smoothly from solved fissure spacing
+    sig_dome = max(2.5, float(res) / 140.0)
+    block_dome = (_periodic_blur(1.0 - alligator, sig_dome, sig_dome) * (1.0 - alligator)).clamp(0.0, 1.0)
     micro_char = _multiscale(res, [(120, 40, 0.5), (320, 110, 0.5)], gen)
 
-    h_mm = 2.8 * latewood + 1.35 * block_dome - 5.6 * alligator - 3.5 * plank_seam + 0.35 * micro_char
+    h_mm = 2.8 * latewood + 1.45 * block_dome - 5.6 * alligator - 3.5 * plank_seam + 0.35 * micro_char
     return {
         "height_mm": h_mm,
         "latewood": latewood,

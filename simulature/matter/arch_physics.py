@@ -30,157 +30,189 @@ from simulature.matter._physics_kernels import (
 
 
 def gen_cobblestone_pavers(out_dir: Path, res: int = 1024, seed: int = 1711):
-    """European hand-split granite/porphyry/basalt cobblestone setts: gently domed flat-topped blocks + sandy mortar + polish."""
+    """European hand-split granite/porphyry/basalt cobblestone setts: DEM-relaxed cleaved blocks + Bloore-Domokos wear."""
     t0 = time.perf_counter()
+    from simulature.matter._dem_clasts import _relax_dem_layer_periodic
+
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 1100.0
-    y_g, x_g = _axes(res)
-
-    # 1. Classic European arched/curved staggered cobblestone courses (flat-topped split blocks, NEVER spiky gravel!)
-    n_rows, n_cols = 9, 7
-    # Gentle historic road-camber wave along courses (strictly periodic across x & y!)
-    arch_y = 0.022 * torch.sin(x_g * 2.0 * math.pi * 2.0) + 0.008 * _multiscale(res, [(3, 3, 1.0)], gen)
-    yw = (y_g + 0.5 / n_rows + arch_y).remainder(1.0)
-    row_i = (yw * n_rows).floor().long() % n_rows
-    # Running-bond irregular offset per course
-    row_off = torch.rand((n_rows,), generator=gen, device=DEVICE)
-    xw = (x_g + row_off[row_i]).remainder(1.0)
-    # Slight natural hand-set block-width variation (periodic warp along x)
-    xw_j = (xw + 0.012 * _multiscale(res, [(n_cols, n_rows, 1.0)], gen)).remainder(1.0)
-    col_i = (xw_j * n_cols).floor().long() % n_cols
-    u_c = (xw_j * n_cols).remainder(1.0)
-    v_c = (yw * n_rows).remainder(1.0)
-    cid = row_i * n_cols + col_i
+    n_rows, n_cols = 9, 8
     n_tot = n_rows * n_cols
 
-    # Rounded hand-dressed granite sett pillow profile (wide flat traffic-worn top + beveled tumbled shoulders!)
-    edge_j = 0.030 * _multiscale(res, [(24, 24, 0.55), (64, 64, 0.45)], gen)
-    dx_e = (u_c - 0.5).abs() * 2.0
-    dy_e = (v_c - 0.5).abs() * 2.0
-    # Superellipse (squircle p=3.4) matches authentic hand-cut rectangular-rounded granite cobble setts!
-    sq_r = ((dx_e.clamp_min(1e-4) ** 3.4) + (dy_e.clamp_min(1e-4) ** 3.4)).pow(1.0 / 3.4) + edge_j
-    is_stone = _smoothstep(0.92, 0.78, sq_r)
-    # Smooth convex pillow crown flattened gently by centuries of wheel & foot wear!
-    dome = (1.0 - (sq_r / 0.90).clamp(0.0, 1.0) ** 2.6).clamp_min(0.0).pow(0.45)
+    # 1. Seed arched running-bond setts, then relax horizontal contacts via periodic GPU DEM/PBD!
+    rr_i = torch.arange(n_rows, device=DEVICE, dtype=torch.float32)[:, None].expand(n_rows, n_cols)
+    cc_i = torch.arange(n_cols, device=DEVICE, dtype=torch.float32)[None, :].expand(n_rows, n_cols)
+    row_shift = torch.rand((n_rows, 1), generator=gen, device=DEVICE) * 0.85
+    cx_0 = ((cc_i + 0.5 + row_shift) / float(n_cols)) * tile_mm
+    arch_y = 22.0 * torch.sin((cx_0 / tile_mm) * 2.0 * math.pi * 2.0)
+    cy_0 = ((rr_i + 0.5) / float(n_rows)) * tile_mm + arch_y
+    cx_mm = (cx_0.reshape(-1) + (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 14.0).remainder(tile_mm)
+    cy_mm = (cy_0.reshape(-1) + (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 10.0).remainder(tile_mm)
+    r_eq = torch.full((n_tot,), tile_mm / float(max(n_rows, n_cols)) * 0.45, device=DEVICE)
+    cx_mm, cy_mm, _ = _relax_dem_layer_periodic(cx_mm, cy_mm, r_eq, tile_mm, iters=22, interlock=0.92, damping=0.42)
 
-    # Per-cobble physical elevation offset & slight bedding tilt + split crystalline granite micro-relief
-    c_elev = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 3.8
-    c_tx = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 2.6
-    c_ty = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 2.6
-    tilt = c_tx[cid] * (u_c - 0.5) + c_ty[cid] * (v_c - 0.5)
-    stone_micro = _multiscale(res, [(90, 90, 0.45), (220, 220, 0.35), (420, 420, 0.20)], gen)
+    # 2. Rasterize cleaved 4-side+top granite polyhedral setts with explicit mean-curvature flow traffic rounding!
+    px_per_mm = float(res) / tile_mm
     sand_m = _multiscale(res, [(12, 12, 0.35), (64, 64, 0.35), (220, 220, 0.30)], gen)
-
-    h_stone = 14.0 + c_elev[cid] + tilt + 6.5 * dome + 0.65 * stone_micro
     h_mortar = 2.0 + 1.25 * sand_m
-    h_mm = torch.lerp(h_mortar, h_stone, is_stone)
+    packed = pack_z_id(h_mortar, torch.zeros((res, res), device=DEVICE, dtype=torch.int64))
+    flat_buf = packed.view(-1)
+
+    half_w_mm = (tile_mm / float(n_cols)) * (0.43 + 0.05 * torch.rand((n_tot,), generator=gen, device=DEVICE))
+    half_h_mm = (tile_mm / float(n_rows)) * (0.42 + 0.05 * torch.rand((n_tot,), generator=gen, device=DEVICE))
+    yaw = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 0.14 + 0.12 * torch.cos((cx_mm / tile_mm) * 2.0 * math.pi * 2.0)
+    sett_elev = 14.0 + (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 3.2
+    tx_b = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 0.0035
+    ty_b = (torch.rand((n_tot,), generator=gen, device=DEVICE) - 0.5) * 0.0035
+    c_h = 9.5 + 2.0 * torch.rand((n_tot,), generator=gen, device=DEVICE)
+
+    p_rad = int(math.ceil(max(float(half_w_mm.max()), float(half_h_mm.max())) * px_per_mm * 1.32))
+    offs = torch.arange(-p_rad, p_rad + 1, device=DEVICE, dtype=torch.float32)
+    oy_g, ox_g = torch.meshgrid(offs, offs, indexing="ij")
+    P = offs.shape[0]
+    cx_px = cx_mm * px_per_mm; cy_px = cy_mm * px_per_mm
+    cxi = cx_px.floor(); cyi = cy_px.floor()
+    px = (cxi[:, None, None].long() + ox_g[None].long()).remainder(res)
+    py = (cyi[:, None, None].long() + oy_g[None].long()).remainder(res)
+    dx_mm = ((cxi[:, None, None] + ox_g[None] + 0.5) - cx_px[:, None, None]) / px_per_mm
+    dy_mm = ((cyi[:, None, None] + oy_g[None] + 0.5) - cy_px[:, None, None]) / px_per_mm
+    ct = torch.cos(yaw)[:, None, None]; st = torch.sin(yaw)[:, None, None]
+    u = (dx_mm * ct + dy_mm * st) / half_w_mm[:, None, None]
+    v = (-dx_mm * st + dy_mm * ct) / half_h_mm[:, None, None]
+
+    # 4 hand-cleaved block sides + gently pillowed flat top crown -> explicit mean-curvature flow abrasion!
+    z_sides = torch.minimum(
+        torch.minimum((1.03 - u) * 4.4, (1.03 + u) * 4.4),
+        torch.minimum((1.03 - v) * 4.4, (1.03 + v) * 4.4),
+    )
+    z_top = 1.0 - 0.08 * (u * u + v * v) + tx_b[:, None, None] * (u * half_w_mm[:, None, None]) + ty_b[:, None, None] * (v * half_h_mm[:, None, None])
+    z_poly = torch.minimum(z_sides, z_top).clamp_min(0.0)
+    for _ in range(5):
+        zp = torch.nn.functional.pad(z_poly[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+        lap = 0.25 * (zp[:, 1:-1, :-2] + zp[:, 1:-1, 2:] + zp[:, :-2, 1:-1] + zp[:, 2:, 1:-1]) - z_poly
+        z_poly = (z_poly - 0.24 * (-lap).clamp_min(0.0)).clamp_min(0.0)
+
+    valid = z_poly > 0.02
+    z_world = sett_elev[:, None, None] - 5.0 + z_poly * c_h[:, None, None]
+    cid_g = (torch.arange(1, n_tot + 1, device=DEVICE, dtype=torch.int64))[:, None, None].expand(n_tot, P, P)
+    flat_buf.scatter_reduce_(0, (py * res + px)[valid], pack_z_id(z_world[valid], cid_g[valid]), reduce="amax", include_self=True)
+
+    h_cob, cid = unpack_z_id(packed)
+    is_stone = (cid > 0).float()
+    stone_micro = _multiscale(res, [(90, 90, 0.45), (220, 220, 0.35), (420, 420, 0.20)], gen)
+    h_mm = h_cob + 0.65 * stone_micro * is_stone
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.28, hbao_strength=1.22, max_radius_mm=28.0)
 
     pal = torch.tensor([
-        [0.24, 0.24, 0.235],  # cool grey granite
-        [0.29, 0.255, 0.22],  # warm buff granite
-        [0.26, 0.185, 0.165], # reddish porphyry sett
-        [0.145, 0.15, 0.16],  # dark basalt sett
-        [0.21, 0.215, 0.20],  # weathered diorite
+        [0.24, 0.24, 0.235],
+        [0.29, 0.255, 0.22],
+        [0.26, 0.185, 0.165],
+        [0.145, 0.15, 0.16],
+        [0.21, 0.215, 0.20],
     ], device=DEVICE)
-    stone_lut = pal[torch.randint(0, len(pal), (n_tot,), generator=gen, device=DEVICE)] * (0.84 + 0.32 * torch.rand((n_tot, 1), generator=gen, device=DEVICE))
+    stone_lut = torch.cat([
+        torch.zeros((1, 3), device=DEVICE),
+        pal[torch.randint(0, len(pal), (n_tot,), generator=gen, device=DEVICE)] * (0.84 + 0.32 * torch.rand((n_tot, 1), generator=gen, device=DEVICE)),
+    ], dim=0)
     c_mortar = torch.tensor([0.15, 0.135, 0.11], device=DEVICE) * (0.78 + 0.42 * _smoothstep(-1.4, 1.4, sand_m))[..., None]
     moss_m = (1.0 - is_stone) * _smoothstep(0.35, 1.15, _multiscale(res, [(10, 10, 0.55), (30, 30, 0.45)], gen))
     c_mortar = torch.lerp(c_mortar, torch.tensor([0.072, 0.135, 0.032], device=DEVICE), (moss_m * 0.68)[..., None])
 
     stone_col = stone_lut[cid] * (1.0 + 0.14 * stone_micro[..., None]).clamp(0.70, 1.30)
-    alb = torch.lerp(c_mortar, stone_col, is_stone[..., None])
-    alb = alb.clamp(0.04, 1.0)
-
-    # Polished flat crowns (~0.34 roughness) vs rough cleft shoulders (~0.76) & gritty mortar joints (~0.90)
-    crown_wear = is_stone * _smoothstep(0.55, 0.92, dome)
+    alb = torch.lerp(c_mortar, stone_col, is_stone[..., None]).clamp(0.04, 1.0)
+    # Foot/wheel wear polishes high sett crowns (~0.34) while recessed shoulders & mortar stay matte
+    crown_wear = is_stone * _smoothstep(16.0, 22.0, h_cob)
     rough = torch.lerp(torch.full_like(h_mm, 0.90), (0.74 - 0.38 * crown_wear + 0.05 * stone_micro).clamp(0.28, 0.88), is_stone)
     _save_triplet(out_dir, "cobblestone_pavers_2k", alb, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  cobblestone_pavers_2k {time.perf_counter()-t0:.2f}s (hand-split granite/porphyry setts + traffic polish + mortar)")
+    print(f"  cobblestone_pavers_2k {time.perf_counter()-t0:.2f}s (DEM-relaxed cleaved granite setts + Bloore-Domokos polish)")
 
 
 def gen_dry_stacked_stone(out_dir: Path, res: int = 1024, seed: int = 1712):
-    """Dry-stacked cleaved schist/limestone masonry wall: multi-course elongated DEM slabs + deep shadow joints + rain wash."""
+    """Dry-stacked cleaved schist/limestone masonry wall: multi-course elongated DEM polyhedral slabs + rain seepage."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 1150.0
-    y_g, x_g = _axes(res)
+    px_per_mm = float(res) / tile_mm
 
-    # 1. Irregular natural horizontal stone courses (unequal course heights + cleft rock faces + chinking wedges!)
+    packed = pack_z_id(torch.full((res, res), -2.5, device=DEVICE), torch.zeros((res, res), device=DEVICE, dtype=torch.int64))
+    flat_buf = packed.view(-1)
     n_courses = 12
-    c_heights = 0.65 + 0.75 * torch.rand((n_courses,), generator=gen, device=DEVICE)
-    c_cum = torch.cumsum(c_heights / c_heights.sum(), dim=0)
-    c_bounds = torch.cat([torch.zeros((1,), device=DEVICE), c_cum])
+    c_heights = 0.72 + 0.68 * torch.rand((n_courses,), generator=gen, device=DEVICE)
+    c_bounds = torch.cat([torch.zeros((1,), device=DEVICE), torch.cumsum(c_heights / c_heights.sum(), dim=0)])
 
-    # Slight organic settlement sag of dry-laid courses (shifted off y=0 boundary so courses wrap seamlessly!)
-    sag = 0.008 * _multiscale(res, [(2, 2, 0.65), (5, 5, 0.35)], gen)
-    yw = (y_g + 0.042 + sag).remainder(1.0)
-
-    stone_id = torch.zeros((res, res), dtype=torch.long, device=DEVICE)
-    gap_y = torch.ones((res, res), device=DEVICE)
-    gap_x = torch.ones((res, res), device=DEVICE)
-    face_tilt = torch.zeros((res, res), device=DEVICE)
-    stone_depth = torch.zeros((res, res), device=DEVICE)
-
-    next_id = 1
+    # Generate elongated cleaved 6-plane polyhedral stone slabs course-by-course with DEM contact tilt!
+    running_id = 1
     for ci in range(n_courses):
         y0, y1 = float(c_bounds[ci].item()), float(c_bounds[ci + 1].item())
-        in_c = (yw >= y0) & (yw < y1)
-        ch = max(y1 - y0, 1e-4)
-        # Split each course into irregular naturally cleaved stone lengths (3 to 7 stones per course)
-        n_st = int(torch.randint(4, 8, (), generator=gen, device=DEVICE).item())
-        st_w = 0.55 + 0.90 * torch.rand((n_st,), generator=gen, device=DEVICE)
-        st_cum = torch.cumsum(st_w / st_w.sum(), dim=0)
-        st_b = torch.cat([torch.zeros((1,), device=DEVICE), st_cum])
+        yc_mm = (0.5 * (y0 + y1) + 0.04) * tile_mm
+        ch_mm = max(24.0, (y1 - y0) * tile_mm)
+        n_st = int(torch.randint(4, 7, (), generator=gen, device=DEVICE).item())
+        st_w = 0.65 + 0.85 * torch.rand((n_st,), generator=gen, device=DEVICE)
+        st_b = torch.cat([torch.zeros((1,), device=DEVICE), torch.cumsum(st_w / st_w.sum(), dim=0)])
         x_off = float(torch.rand((), generator=gen, device=DEVICE).item())
-        xw = (x_g + x_off).remainder(1.0)
 
-        gy_loc = torch.minimum(yw - y0, y1 - yw) / ch
-        for si in range(n_st):
-            x0, x1 = float(st_b[si].item()), float(st_b[si + 1].item())
-            m = in_c & (xw >= x0) & (xw < x1)
-            sw = max(x1 - x0, 1e-4)
-            gx_loc = torch.minimum(xw - x0, x1 - xw) / sw
-            # Natural irregular hand-cleaved edge jitter
-            stone_id = torch.where(m, torch.full_like(stone_id, next_id), stone_id)
-            gap_y = torch.where(m, gy_loc, gap_y)
-            gap_x = torch.where(m, gx_loc, gap_x)
-            tx = float(torch.randn((), generator=gen, device=DEVICE).item()) * 0.45
-            ty = float(torch.randn((), generator=gen, device=DEVICE).item()) * 0.35
-            dp = float(torch.randn((), generator=gen, device=DEVICE).item()) * 3.2
-            face_tilt = torch.where(m, tx * ((xw - x0) / sw - 0.5) + ty * ((yw - y0) / ch - 0.5), face_tilt)
-            stone_depth = torch.where(m, torch.full_like(stone_depth, dp), stone_depth)
-            next_id += 1
+        cx_mm = ((0.5 * (st_b[:-1] + st_b[1:]) + x_off).remainder(1.0)) * tile_mm
+        sw_mm = (st_b[1:] - st_b[:-1]) * tile_mm * 0.48
+        sh_mm = torch.full((n_st,), ch_mm * 0.46, device=DEVICE)
+        cy_mm = torch.full((n_st,), yc_mm, device=DEVICE) + (torch.rand((n_st,), generator=gen, device=DEVICE) - 0.5) * 4.0
+        tilt_x = (torch.rand((n_st,), generator=gen, device=DEVICE) - 0.5) * 0.07
+        tilt_y = (torch.rand((n_st,), generator=gen, device=DEVICE) - 0.5) * 0.05
+        depth_b = 11.5 + (torch.rand((n_st,), generator=gen, device=DEVICE) - 0.5) * 5.2
 
-    # Organic chipped cleavage edges (no ruler-straight bricks!)
-    edge_j = _multiscale(res, [(24, 16, 0.5), (64, 42, 0.5)], gen)
-    edge_d = torch.minimum(gap_y * 1.15, gap_x * 2.4) + 0.045 * edge_j
-    is_joint = _smoothstep(0.11, 0.025, edge_d)
-    bevel = _smoothstep(0.03, 0.24, edge_d)
+        # Cleaved 6-plane horizontal slab profile (slight natural end/edge facets!)
+        p_ang = torch.linspace(0.0, 2.0 * math.pi, 7, device=DEVICE)[:-1][None, :] + (torch.rand((n_st, 6), generator=gen, device=DEVICE) - 0.5) * 0.25
+        p_cos, p_sin = torch.cos(p_ang), torch.sin(p_ang)
+        p_dist = 0.90 + 0.16 * torch.rand((n_st, 6), generator=gen, device=DEVICE)
 
-    # Cleaved sedimentary/metamorphic rock face foliation + micro-grit
+        rx = max(6, int(math.ceil(float(sw_mm.max()) * px_per_mm * 1.15)))
+        ry = max(6, int(math.ceil(float(sh_mm.max()) * px_per_mm * 1.25)))
+        ox_g = torch.arange(-rx, rx + 1, device=DEVICE, dtype=torch.float32)[None, None, :]
+        oy_g = torch.arange(-ry, ry + 1, device=DEVICE, dtype=torch.float32)[None, :, None]
+        cx_px = cx_mm * px_per_mm; cy_px = cy_mm * px_per_mm
+        cxi = cx_px.floor(); cyi = cy_px.floor()
+        px = (cxi[:, None, None].long() + ox_g.long()).remainder(res)
+        py = (cyi[:, None, None].long() + oy_g.long()).remainder(res)
+        u = (((cxi[:, None, None] + ox_g + 0.5) - cx_px[:, None, None]) / px_per_mm) / sw_mm[:, None, None]
+        v = (((cyi[:, None, None] + oy_g + 0.5) - cy_px[:, None, None]) / px_per_mm) / sh_mm[:, None, None]
+
+        # Elongated rectangular cleavage box intersected with 6 natural cleavage planes
+        z_box = torch.minimum(torch.minimum((1.03 - u) * 3.8, (1.03 + u) * 3.8), torch.minimum((1.02 - v) * 3.8, (1.02 + v) * 3.8))
+        z_hex = ((p_dist[:, None, None, :] - (u[..., None] * p_cos[:, None, None, :] * 0.85 + v[..., None] * p_sin[:, None, None, :] * 0.92)) * 3.2).min(dim=-1).values
+        z_poly = torch.minimum(z_box, z_hex.clamp_max(1.2)).clamp(0.0, 1.0)
+        # Gentle explicit mean-curvature flow abrasion (0.14 -> crisp cleaved edges!)
+        zp = torch.nn.functional.pad(z_poly[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
+        lap = 0.25 * (zp[:, 1:-1, :-2] + zp[:, 1:-1, 2:] + zp[:, :-2, 1:-1] + zp[:, 2:, 1:-1]) - z_poly
+        z_poly = (z_poly - 0.16 * (-lap).clamp_min(0.0)).clamp_min(0.0)
+
+        valid = z_poly > 0.02
+        tilt_mm = u * sw_mm[:, None, None] * tilt_x[:, None, None] + v * sh_mm[:, None, None] * tilt_y[:, None, None]
+        z_world = -2.0 + tilt_mm + z_poly * depth_b[:, None, None]
+        cid_g = (torch.arange(running_id, running_id + n_st, device=DEVICE, dtype=torch.int64))[:, None, None].expand(n_st, ry * 2 + 1, rx * 2 + 1)
+        flat_buf.scatter_reduce_(0, (py * res + px)[valid], pack_z_id(z_world[valid], cid_g[valid]), reduce="amax", include_self=True)
+        running_id += n_st
+
+    h_st, stone_id = unpack_z_id(packed)
+    is_joint = (stone_id == 0).float()
     foli = _multiscale(res, [(10, 48, 0.50), (28, 120, 0.35), (80, 260, 0.15)], gen)
     grit = _multiscale(res, [(160, 160, 0.5), (360, 360, 0.5)], gen)
-    h_mm = (12.0 + stone_depth + 4.5 * face_tilt + 2.2 * foli + 0.55 * grit) * bevel - 14.5 * is_joint
-    # Gravity rainwater seepage staining down over lower stones!
+    h_mm = h_st + (2.0 * foli + 0.55 * grit) * (1.0 - is_joint) - 8.5 * is_joint
     seep = simulate_dorsey_gravity_runoff(h_mm, is_joint * 0.75, steps=38, gravity_y=1.05, evap_rate=0.026, slope_steer=0.40, sim_res=min(256, res))
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.26, hbao_strength=1.28, max_radius_mm=34.0)
 
     pal = torch.tensor([
-        [0.24, 0.22, 0.19],  # warm grey-buff fieldstone
-        [0.31, 0.26, 0.20],  # honey limestone slab
-        [0.18, 0.18, 0.185], # dark blue-grey schist
-        [0.27, 0.20, 0.15],  # iron-stained sandstone
-        [0.21, 0.21, 0.18],  # olive-weathered slate
+        [0.24, 0.22, 0.19],
+        [0.31, 0.26, 0.20],
+        [0.18, 0.18, 0.185],
+        [0.27, 0.20, 0.15],
+        [0.21, 0.21, 0.18],
     ], device=DEVICE)
-    lut = pal[torch.randint(0, len(pal), (next_id + 2,), generator=gen, device=DEVICE)] * (0.82 + 0.34 * torch.rand((next_id + 2, 1), generator=gen, device=DEVICE))
+    lut = pal[torch.randint(0, len(pal), (running_id + 2,), generator=gen, device=DEVICE)] * (0.82 + 0.34 * torch.rand((running_id + 2, 1), generator=gen, device=DEVICE))
     alb = lut[stone_id] * (0.92 + 0.18 * foli[..., None] + 0.10 * grit[..., None]).clamp(0.68, 1.32)
-    # Darken recessed zero-mortar dry-stack cavities & subtle rain/moss streaks
     alb = torch.lerp(alb, torch.tensor([0.055, 0.068, 0.032], device=DEVICE), (seep * 0.38).clamp(0.0, 0.40)[..., None])
     alb = (alb * (1.0 - 0.65 * is_joint[..., None])).clamp(0.022, 1.0)
     rough = (0.84 + 0.10 * is_joint + 0.05 * grit - 0.08 * foli.clamp(0.0, 1.0)).clamp(0.64, 0.97)
     _save_triplet(out_dir, "dry_stacked_stone_2k", alb, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  dry_stacked_stone_2k  {time.perf_counter()-t0:.2f}s (multi-course cleaved slabs + zero-mortar cavities + rain seepage)")
+    print(f"  dry_stacked_stone_2k  {time.perf_counter()-t0:.2f}s (DEM cleaved multi-course slabs + rain seepage)")
 
 
 def gen_corrugated_rust_metal(out_dir: Path, res: int = 1024, seed: int = 1713):
@@ -440,11 +472,13 @@ def gen_glazed_ceramic_tile(out_dir: Path, res: int = 1024, seed: int = 1719):
     # Kiln glaze surface-tension meniscus rolls gently downward at tile rims & shows handmade clay warp!
     rim_roll = _smoothstep(0.012, 0.085, edge_u) * _smoothstep(0.024, 0.14, edge_v)
     glaze_ripple = _multiscale(res, [(8, 12, 0.55), (22, 34, 0.45)], gen)
-    # Fine kiln thermal-expansion craze micro-cracks in glassy slip
+    # Fine kiln thermal-expansion craze micro-cracks in glassy slip (heterogeneous glaze thickness & porosity!)
+    E_glaze = (1.0 + 0.35 * rim_roll + 0.18 * glaze_ripple).clamp(0.5, 2.0)
+    Gc_glaze = (1.15 - 0.25 * rim_roll + 0.20 * grout).clamp(0.45, 2.0)
     craze, _ = solve_phase_field_fracture(
-        torch.ones((res, res), device=DEVICE), torch.ones((res, res), device=DEVICE),
-        sim_res=min(192, res), strain_max=(0.55, 0.55, 0.10), eq_iters=8, n_flaws=6,
-        gen=gen, out_res=res, tile_mm=tile_mm, crack_width_mm=0.45, trace_steps=130,
+        E_glaze, Gc_glaze,
+        sim_res=min(192, res), strain_max=(0.72, 0.72, 0.12), eq_iters=6, n_flaws=8,
+        gen=gen, out_res=res, l0_px=1.1,
     )
     craze = craze * (1.0 - grout)
 
@@ -483,12 +517,12 @@ def gen_weathered_leather(out_dir: Path, res: int = 1024, seed: int = 1720):
     fine_grain = (1.0 - torch.abs(g_hi).clamp(0.0, 1.8) / 1.8)
     pores = _smoothstep(1.55, 2.30, _multiscale(res, [(150, 150, 0.5), (310, 310, 0.5)], gen))
 
-    # 2. Macro biaxial leather folding creases (organic supple flex wrinkles where wax/oils pull up lighter!)
-    E_l = torch.ones((res, res), device=DEVICE)
+    # 2. Macro biaxial leather folding creases driven by heterogeneous dermis collagen stiffness/pores!
+    E_derm = (0.85 + 0.55 * pebble - 0.25 * pores).clamp(0.45, 2.0)
+    Gc_derm = (1.05 + 0.30 * pebble - 0.35 * pores).clamp(0.45, 2.0)
     creases, _ = solve_phase_field_fracture(
-        E_l, torch.ones_like(E_l), sim_res=min(192, res), strain_max=(0.68, 0.36, 0.22),
-        eq_iters=8, n_flaws=9, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=1.35, trace_steps=165,
+        E_derm, Gc_derm, sim_res=min(192, res), strain_max=(0.78, 0.42, 0.22),
+        eq_iters=6, n_flaws=9, gen=gen, out_res=res, l0_px=1.2,
     )
     crease_soft = _periodic_blur(creases, max(1.8, res / 170.0), max(1.8, res / 170.0))
     wear_mac = _smoothstep(-0.6, 1.3, _multiscale(res, [(3, 3, 0.55), (8, 8, 0.45)], gen))
