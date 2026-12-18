@@ -139,7 +139,9 @@ def _build_terrain_core_1to1(H_m: np.ndarray, extent_m: float, upsample: int = 2
     return P, N, U, I, C
 
 
-def _build_terrain_horizon_skirt(H_m: np.ndarray, extent_m: float, tile_m: float = 6.5) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _build_terrain_horizon_skirt(
+    H_m: np.ndarray, extent_m: float, tile_m: float = 6.5, ocean_y: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build seamless world-space-tiled distant surround foothills extending 180 m beyond perimeter (ZERO radial streaks!)."""
     ny, nx = H_m.shape
     half = 0.5 * extent_m
@@ -165,12 +167,16 @@ def _build_terrain_horizon_skirt(H_m: np.ndarray, extent_m: float, tile_m: float
         rlen = max(math.hypot(x0, z0), 1e-4)
         ux, uz = x0 / rlen, z0 / rlen
         ang = math.atan2(z0, x0)
+        is_sea_edge = (ocean_y is not None and y0 < ocean_y + 0.15)
         for ri_k, dist in enumerate(rings_dist):
             px = x0 + ux * dist
             pz = z0 + uz * dist
             if ri_k == 0:
-                # Exact seam contact slightly tucked by 2 cm so zero hairline crack ever opens
                 py = y0 - 0.02
+            elif is_sea_edge:
+                # Ocean-facing perimeter slopes smoothly below open sea seabed so distant ocean reaches the horizon seamlessly!
+                f = dist / rings_dist[-1]
+                py = min(y0, ocean_y - 0.15) - 4.8 * f
             else:
                 f = dist / rings_dist[-1]
                 # Carry perimeter ridge height naturally outward into distant undulating foothills (NO flat shelf drop-off!)
@@ -178,7 +184,6 @@ def _build_terrain_horizon_skirt(H_m: np.ndarray, extent_m: float, tile_m: float
                 py = y0 * (1.0 - 0.22 * f) + h_med * (0.22 * f) + undul * (0.4 + 0.6 * f)
             idx = ri_k * M + k
             P[idx] = [px, py, pz]
-            # True world-space metric UVs -> ZERO radial UV stretching at any distance!
             U[idx] = [px / tile_m, pz / tile_m]
             shade = 0.92 - 0.14 * (ri_k / float(n_r - 1))
             C[idx] = [shade, shade, shade, 1.0]
@@ -194,6 +199,33 @@ def _build_terrain_horizon_skirt(H_m: np.ndarray, extent_m: float, tile_m: float
             tris.extend([a0, b0, c0, b0, d0, c0])
     I = np.asarray(tris, np.uint32)
     N = compute_smooth_normals(P, I)
+    return P, N, U, I, C
+
+
+def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 225.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build a seamless flat outer ocean water sheet extending from core edges to the horizon (`outer_r`)."""
+    h0 = 0.494 * extent_m
+    # 8-quad frame around the central [-h0, +h0]^2 square out to [-outer_r, +outer_r]^2
+    xs = [-outer_r, -h0, h0, outer_r]
+    zs = [-outer_r, -h0, h0, outer_r]
+    pts, uvs, cols, tris = [], [], [], []
+    for iz in range(3):
+        for ix in range(3):
+            if ix == 1 and iz == 1:
+                continue  # core already covered by `build_terrain_water_mesh`
+            x0, x1 = xs[ix], xs[ix + 1]
+            z0, z1 = zs[iz], zs[iz + 1]
+            b = len(pts)
+            for px, pz in ((x0, z0), (x1, z0), (x0, z1), (x1, z1)):
+                pts.append([px, ocean_y, pz])
+                uvs.append([px / extent_m + 0.5, pz / extent_m + 0.5])
+                cols.append([0.92, 0.96, 0.98, 1.0])
+            tris.extend([b, b + 2, b + 1, b + 1, b + 2, b + 3])
+    P = np.asarray(pts, np.float32)
+    N = np.tile(np.array([[0.0, 1.0, 0.0]], np.float32), (len(P), 1))
+    U = np.asarray(uvs, np.float32)
+    C = np.asarray(cols, np.float32)
+    I = np.asarray(tris, np.uint32)
     return P, N, U, I, C
 
 
@@ -320,6 +352,10 @@ def assemble_and_render_biome_world(
     elif spec.name in ("yosemite_valley", "pnw_temperate_rainforest"):
         # Forested moderate slopes carry rich humus/needle duff rather than exposed grey scree; granite stays on cliffs & boulders!
         tile_packs["talus"] = tile_packs["ground"]
+    elif spec.name == "savanna_steppe":
+        # Warm golden Serengeti ochre steppe earth harmonizing with umbrella acacias & dry grass!
+        for k_s in ("ground", "riparian"):
+            tile_packs[k_s]["albedo_lin"] = np.clip(tile_packs[k_s]["albedo_lin"] * np.array([1.22, 0.98, 0.62], np.float32), 0.0, 0.90)
     if state.snow_mask is not None:
         tile_packs["snow"] = load_material_tile_pack(mat_cache, "alpine_snow_crust_2k", tile_res=512)
 
@@ -365,6 +401,10 @@ def assemble_and_render_biome_world(
     if spec.name == "red_rock_desert":
         ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
         ha = np.clip(ha * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
+        h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
+    elif spec.name == "savanna_steppe":
+        ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
+        ha = np.clip(ha * np.array([1.22, 0.98, 0.62], np.float32), 0.0, 0.90)
         h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
     h_nrm_im = Image.open(mat_cache / f"{hor_stem}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
     h_mr_im  = Image.open(mat_cache / f"{hor_stem}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
@@ -469,22 +509,24 @@ def assemble_and_render_biome_world(
     proto_builders: list[MeshBuilder] = []
     instanced_nodes: list[tuple[int, list[float], list[float], float | list[float]]] = []
 
+    h_min, h_max = float(state.height_m.min()), float(state.height_m.max())
+    h_span = max(h_max - h_min, 0.5)
+    water_y_ref = h_min + (spec.water_basin_frac or 0.14) * h_span
+    is_open_sea = spec.name in ("coastal_bluff", "arctic_tundra_fjord", "mangrove_karst_wetland") and (spec.water_basin_frac is not None)
+
     mb_terr = MeshBuilder("Terrain_Core_1to1", mat_terrain)
     mb_terr.add_chunk(*_build_terrain_core_1to1(state.height_m, state.extent_m, upsample=2))
     builders.append(mb_terr)
 
     mb_hor = MeshBuilder("Terrain_Horizon_1to1", mat_horizon)
-    mb_hor.add_chunk(*_build_terrain_horizon_skirt(state.height_m, state.extent_m, tile_m=6.5))
+    mb_hor.add_chunk(*_build_terrain_horizon_skirt(state.height_m, state.extent_m, tile_m=6.5, ocean_y=(water_y_ref if is_open_sea else None)))
     builders.append(mb_hor)
 
-    h_min, h_max = float(state.height_m.min()), float(state.height_m.max())
-    h_span = max(h_max - h_min, 0.5)
     wm = build_terrain_water_mesh(
         state.height_m, state.water_depth_m, state.flow_accum,
         center_xz=(0.0, 0.0), width_m=state.extent_m, base_y=h_min, height_scale_m=h_span,
         basin_frac=spec.water_basin_frac, creek_mode=spec.creek_mode, creek_depth_m=spec.creek_depth_m, uv_rep=1.0,
     )
-    water_y_ref = h_min + (spec.water_basin_frac or 0.14) * h_span
     if wm is not None:
         wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=1024)
         w_nrm = Image.fromarray((np.clip(wpbr["normal_gl"], 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
@@ -503,6 +545,8 @@ def assemble_and_render_biome_world(
         )
         mb_wat = MeshBuilder("RefractiveWater_1to1", mat_water)
         mb_wat.add_chunk(wm[0], wm[1], wm[2], wm[4], wm[3])
+        if is_open_sea:
+            mb_wat.add_chunk(*_build_ocean_horizon_ring(state.extent_m, water_y_ref, outer_r=225.0))
         builders.append(mb_wat)
 
     # 3. Grounded Weathered Geological Boulders (strictly on talus slopes, cliff toes & stream banks!)

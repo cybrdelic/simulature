@@ -254,8 +254,8 @@ def compute_biome_six_views(
         hx, hz = float(t_xz[hero_i, 0]), float(t_xz[hero_i, 1])
         hh = float(t_h[hero_i])
         hy_base = sample_height_yup(H, extent_m, hx, hz)
-        # Stand ~5.5..8.5 m off from hero tree on an open dry spot looking up at 62% of its crown height!
-        rad_stand = max(4.2, min(9.5, hh * 0.42))
+        # Stand ~3.8..9.0 m off from hero tree on an open dry spot looking up right into its sunlit crown!
+        rad_stand = max(3.8, min(9.2, hh * 0.52))
         up_pos = (hx + rad_stand * 0.7, hy_base + 1.45, hz + rad_stand * 0.7)
         for k_az in range(12):
             ang = k_az * (2.0 * math.pi / 12.0) + 0.5
@@ -270,7 +270,7 @@ def compute_biome_six_views(
                 sy = sample_height_yup(H, extent_m, sx, sz) + 1.45
                 up_pos = (float(sx), float(sy), float(sz))
                 break
-        up_tgt = (hx, hy_base + max(4.2, hh * 0.62), hz)
+        up_tgt = (hx, hy_base + max(2.1, hh * 0.66), hz)
     else:
         up_pos = (best_a_pos[0], best_a_pos[1] - 0.15, best_a_pos[2])
         up_tgt = (0.0, h_max + 2.5, -0.15 * extent_m)

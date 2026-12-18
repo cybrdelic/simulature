@@ -77,7 +77,7 @@ SPECIES_TRAITS: dict[str, SpeciesTrait] = {
     "quaking_aspen":       SpeciesTrait("quaking_aspen",       True,  0.45, 0.92, 1.00, 0.34, 0.64, 0.88, 0.24, 27.0, 2.2, 14.5, 0.36, 0.34, 0.24, 0.38, 0.20, 3.4, 0.65, 0.38, 22.0),
     "weeping_willow":      SpeciesTrait("weeping_willow",      True,  0.35, 0.85, 1.00, 0.58, 0.90, 1.00, 0.25, 22.0, 2.0, 12.5, 0.72, 0.32, 0.48, 0.45, 0.25, 4.4, 0.70, 0.28, 16.0),
     "japanese_red_maple":  SpeciesTrait("japanese_red_maple",  True,  0.16, 0.58, 0.88, 0.36, 0.65, 0.88, 0.26, 26.0, 1.4,  8.0, 0.36, 0.16, 0.48, 0.44, 0.22, 3.8, 0.40, 0.30, 14.0),
-    "savanna_acacia":      SpeciesTrait("savanna_acacia",      True,  0.52, 0.96, 1.00, 0.08, 0.26, 0.55, 0.22, 24.0, 1.6,  9.5, 0.52, 0.18, 0.62, 0.95, 0.48, 2.8, 0.62, 0.72, 16.0),
+    "savanna_acacia":      SpeciesTrait("savanna_acacia",      True,  0.52, 0.96, 1.00, 0.06, 0.22, 0.55, 0.22, 24.0, 2.0, 11.5, 0.56, 0.26, 0.64, 0.90, 0.18, 2.8, 0.62, 0.72, 16.0),
     "bamboo_grove":        SpeciesTrait("bamboo_grove",        True,  0.22, 0.74, 1.00, 0.52, 0.82, 0.96, 0.24, 28.0, 3.0, 10.5, 0.12, 0.55, 0.32, 0.36, 0.24, 4.2, 0.88, 0.35, 10.0),
     "red_mangrove":        SpeciesTrait("red_mangrove",        True,  0.35, 0.88, 1.00, 0.66, 0.95, 1.00, 0.16, 18.0, 1.8,  9.0, 0.42, 0.22, 0.42, 0.46, 0.18, 4.6, 0.55, 0.20, 14.0),
     "california_fan_palm": SpeciesTrait("california_fan_palm", True,  0.48, 0.95, 1.00, 0.24, 0.62, 0.95, 0.26, 24.0, 2.5, 14.0, 0.50, 0.24, 0.26, 0.42, 0.24, 3.0, 0.75, 0.78, 16.0),
@@ -429,18 +429,21 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
         H0 = 12.2 * bluff_raw + strata + beach + arroyo + (0.30 + 0.85 * bluff_raw) * fbm
     elif b == "arctic_tundra_fjord":
         # Glacial U-fjord water channel flanked by permafrost tundra headland & steep calving ice wall!
-        fjord = -3.8 * np.exp(-(((u + 0.10 * np.sin(v * 2.5)) / 0.36) ** 2.4)) * np.clip((v + 0.45) * 1.8, 0.0, 1.0)
+        fjord = -3.8 * np.exp(-(np.abs((u + 0.10 * np.sin(v * 2.5)) / 0.36) ** 2.4)) * np.clip((v + 0.45) * 1.8, 0.0, 1.0)
         headland = 9.5 * np.clip((np.abs(u) - 0.25) / 0.65, 0.0, 1.0) ** 1.35
         glacier_wall = 11.5 * 0.5 * (1.0 + np.tanh((-v - 0.34 + 0.10 * np.sin(u * 4.2)) / 0.07))
         H0 = headland + glacier_wall + fjord + 0.95 * fbm
     elif b == "savanna_steppe":
-        # Broad gently rolling golden steppe with a weathered granite kopje outcrop & seasonal watering pan!
-        kopje = 9.5 * np.exp(-(((u + 0.36) / 0.24) ** 2 + ((v + 0.28) / 0.22) ** 2) ** 1.3)
-        pan = -1.35 * np.exp(-(((u - 0.28) / 0.22) ** 2 + ((v - 0.26) / 0.20) ** 2))
-        H0 = 1.6 * (u * 0.3 - v * 0.4) + kopje + pan + 0.72 * fbm
+        # Broad gently rolling golden Serengeti steppe with weathered multi-tor granite kopje & seasonal watering pan!
+        k1 = 7.4 * np.exp(-(((u + 0.38) / 0.22) ** 2 + ((v + 0.30) / 0.18) ** 2) ** 1.15)
+        k2 = 5.2 * np.exp(-(((u + 0.16) / 0.17) ** 2 + ((v + 0.36) / 0.16) ** 2) ** 1.20)
+        k3 = 3.8 * np.exp(-(((u + 0.46) / 0.16) ** 2 + ((v + 0.08) / 0.15) ** 2) ** 1.25)
+        kopje = np.maximum(k1, np.maximum(k2, k3))
+        pan = -1.45 * np.exp(-(((u - 0.26) / 0.24) ** 2 + ((v - 0.24) / 0.22) ** 2))
+        H0 = 1.6 * (u * 0.3 - v * 0.4) + kopje + pan + (0.65 + 0.55 * np.clip(kopje / 5.0, 0.0, 1.0)) * fbm
     elif b == "mangrove_karst_wetland":
         # Shallow turquoise tidal lagoon rimmed by raised karst travertine ledges & muddy intertidal mangrove shoals!
-        lagoon = -2.8 * np.exp(-(((u - 0.08 * np.sin(v * 3.0)) / 0.46) ** 2.2))
+        lagoon = -2.8 * np.exp(-(np.abs((u - 0.08 * np.sin(v * 3.0)) / 0.46) ** 2.2))
         karst_rim = 7.8 * np.clip((np.hypot(u * 0.9, v * 0.85) - 0.52) / 0.45, 0.0, 1.0) ** 1.25
         H0 = karst_rim + lagoon + 0.55 * fbm
     elif b == "volcanic_basalt_field":
