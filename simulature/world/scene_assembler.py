@@ -116,25 +116,37 @@ def ensure_material_pack(cache_dir: Path, stem: str, res: int = 1024) -> Path:
     return cache_dir
 
 
-def _build_terrain_mesh_1to1(H_m: np.ndarray, extent_m: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build real-scale (1:1 m) terrain mesh + seamless distant surround horizon skirt (zero floating slab edges inside!)."""
-    ny, nx = H_m.shape
+def _build_terrain_core_1to1(H_m: np.ndarray, extent_m: float, upsample: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build smooth high-resolution 1:1 m core terrain mesh (upsampled bicubically so 0.5 m ground macro is smooth!)."""
+    ny0, nx0 = H_m.shape
+    if upsample > 1:
+        nx, ny = nx0 * upsample, ny0 * upsample
+        H_hi = np.asarray(Image.fromarray(H_m.astype(np.float32)).resize((nx, ny), Image.Resampling.BICUBIC), dtype=np.float32)
+    else:
+        nx, ny = nx0, ny0
+        H_hi = H_m.astype(np.float32)
     half = 0.5 * extent_m
     xs = np.linspace(-half, half, nx, dtype=np.float32)
     zs = np.linspace(-half, half, ny, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
-    P_core = np.stack([X, H_m.astype(np.float32), Z], axis=-1).reshape(-1, 3)
-    U_core = np.stack([(X / extent_m) + 0.5, (Z / extent_m) + 0.5], axis=-1).reshape(-1, 2).astype(np.float32)
-    C_core = np.ones((len(P_core), 4), dtype=np.float32)
+    P = np.stack([X, H_hi, Z], axis=-1).reshape(-1, 3)
+    U = np.stack([(X / extent_m) + 0.5, (Z / extent_m) + 0.5], axis=-1).reshape(-1, 2).astype(np.float32)
+    C = np.ones((len(P), 4), dtype=np.float32)
     jj, ii = np.meshgrid(np.arange(ny - 1, dtype=np.uint32), np.arange(nx - 1, dtype=np.uint32), indexing="ij")
     a = jj * nx + ii; b = a + 1; c = (jj + 1) * nx + ii; d = c + 1
-    I_core = np.concatenate([np.stack([a, c, b], axis=-1).reshape(-1, 3), np.stack([b, c, d], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
+    I = np.concatenate([np.stack([a, c, b], axis=-1).reshape(-1, 3), np.stack([b, c, d], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
+    N = compute_smooth_normals(P, I)
+    return P, N, U, I, C
 
-    # Seamless outer horizon skirt extending 110 m beyond perimeter so eye-level inside views never see floating slab edges!
+
+def _build_terrain_horizon_skirt(H_m: np.ndarray, extent_m: float, tile_m: float = 6.5) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build seamless world-space-tiled distant surround foothills extending 180 m beyond perimeter (ZERO radial streaks!)."""
+    ny, nx = H_m.shape
+    half = 0.5 * extent_m
+    xs = np.linspace(-half, half, nx, dtype=np.float32)
+    zs = np.linspace(-half, half, ny, dtype=np.float32)
     h_med = float(np.median(H_m))
-    ring_pts = []
-    ring_uvs = []
-    # Trace perimeter counter-clockwise: top (j=0), right (i=nx-1), bottom (j=ny-1), left (i=0)
+
     perim_rc = (
         [(0, i) for i in range(nx - 1)]
         + [(j, nx - 1) for j in range(ny - 1)]
@@ -142,37 +154,45 @@ def _build_terrain_mesh_1to1(H_m: np.ndarray, extent_m: float) -> tuple[np.ndarr
         + [(j, 0) for j in range(ny - 1, 0, -1)]
     )
     M = len(perim_rc)
-    p_inner = np.empty((M, 3), np.float32)
-    p_outer = np.empty((M, 3), np.float32)
-    u_inner = np.empty((M, 2), np.float32)
-    u_outer = np.empty((M, 2), np.float32)
+    rings_dist = [0.0, 14.0, 48.0, 110.0, 195.0]
+    n_r = len(rings_dist)
+    P = np.empty((n_r * M, 3), np.float32)
+    U = np.empty((n_r * M, 2), np.float32)
+    C = np.ones((n_r * M, 4), np.float32)
+
     for k, (rj, ri) in enumerate(perim_rc):
         x0 = float(xs[ri]); z0 = float(zs[rj]); y0 = float(H_m[rj, ri])
         rlen = max(math.hypot(x0, z0), 1e-4)
         ux, uz = x0 / rlen, z0 / rlen
-        p_inner[k] = [x0, y0, z0]
-        # Gently rolling distant foothills/horizon beyond simulated basin
         ang = math.atan2(z0, x0)
-        y_far = 0.55 * y0 + 0.45 * h_med + 2.4 * math.sin(ang * 5.0 + 0.6) + 1.4 * math.cos(ang * 9.0 - 0.4)
-        p_outer[k] = [x0 + ux * 115.0, y_far, z0 + uz * 115.0]
-        u_inner[k] = [ri / max(nx - 1, 1), rj / max(ny - 1, 1)]
-        u_outer[k] = [float(np.clip(u_inner[k, 0], 0.02, 0.98)), float(np.clip(u_inner[k, 1], 0.02, 0.98))]
+        for ri_k, dist in enumerate(rings_dist):
+            px = x0 + ux * dist
+            pz = z0 + uz * dist
+            if ri_k == 0:
+                # Exact seam contact slightly tucked by 2 cm so zero hairline crack ever opens
+                py = y0 - 0.02
+            else:
+                f = dist / rings_dist[-1]
+                # Carry perimeter ridge height naturally outward into distant undulating foothills (NO flat shelf drop-off!)
+                undul = (2.8 * math.sin(ang * 5.0 + 0.6) + 1.8 * math.cos(ang * 9.0 - 0.4) + 1.2 * math.sin(ang * 13.0 + 1.1)) * min(1.0, dist / 45.0)
+                py = y0 * (1.0 - 0.22 * f) + h_med * (0.22 * f) + undul * (0.4 + 0.6 * f)
+            idx = ri_k * M + k
+            P[idx] = [px, py, pz]
+            # True world-space metric UVs -> ZERO radial UV stretching at any distance!
+            U[idx] = [px / tile_m, pz / tile_m]
+            shade = 0.92 - 0.14 * (ri_k / float(n_r - 1))
+            C[idx] = [shade, shade, shade, 1.0]
 
-    off = len(P_core)
-    P_sk = np.concatenate([p_inner, p_outer], axis=0)
-    U_sk = np.concatenate([u_inner, u_outer], axis=0)
-    C_sk = np.ones((len(P_sk), 4), np.float32)
-    C_sk[M:, :3] = 0.82
-    I_sk_l = []
-    for k in range(M):
-        kn = (k + 1) % M
-        a0, b0 = off + k, off + kn
-        c0, d0 = off + M + k, off + M + kn
-        I_sk_l.extend([a0, b0, c0, b0, d0, c0])
-    P = np.concatenate([P_core, P_sk], axis=0)
-    U = np.concatenate([U_core, U_sk], axis=0)
-    C = np.concatenate([C_core, C_sk], axis=0)
-    I = np.concatenate([I_core, np.asarray(I_sk_l, np.uint32)], axis=0)
+    tris = []
+    for ri_k in range(n_r - 1):
+        base0 = ri_k * M
+        base1 = (ri_k + 1) * M
+        for k in range(M):
+            kn = (k + 1) % M
+            a0, b0 = base0 + k, base0 + kn
+            c0, d0 = base1 + k, base1 + kn
+            tris.extend([a0, b0, c0, b0, d0, c0])
+    I = np.asarray(tris, np.uint32)
     N = compute_smooth_normals(P, I)
     return P, N, U, I, C
 
@@ -264,7 +284,7 @@ def assemble_and_render_biome_world(
     render_size: tuple[int, int] = (960, 600),
     spp_overview: int = 14,
     spp_inside: int = 18,
-    tex_res_terrain: int = 2048,
+    tex_res_terrain: int = 4096,
 ) -> dict[str, object]:
     """Assemble a real-scale (1:1 m) simulated BiomeSimState into glTF 2.0 & capture all 6 multi-perspective RT views!"""
     t0 = time.perf_counter()
@@ -294,15 +314,22 @@ def assemble_and_render_biome_world(
         # Iron-oxide weathered Navajo sandstone sand grains harmonizing desert floor with red slickrock mesas!
         for k_s in ("ground", "riparian"):
             tile_packs[k_s]["albedo_lin"] = np.clip(tile_packs[k_s]["albedo_lin"] * np.array([1.22, 0.72, 0.46], np.float32), 0.0, 0.92)
+        # Soften ultra-dark crevice spots on tiled Navajo cliff walls so 18x tiled canyon faces look smoothly stratified!
+        for k_r in ("rock", "talus"):
+            tile_packs[k_r]["albedo_lin"] = np.clip(tile_packs[k_r]["albedo_lin"] * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
+    elif spec.name in ("yosemite_valley", "pnw_temperate_rainforest"):
+        # Forested moderate slopes carry rich humus/needle duff rather than exposed grey scree; granite stays on cliffs & boulders!
+        tile_packs["talus"] = tile_packs["ground"]
     if state.snow_mask is not None:
         tile_packs["snow"] = load_material_tile_pack(mat_cache, "alpine_snow_crust_2k", tile_res=512)
 
     dx = state.extent_m / float(max(state.height_m.shape[1] - 1, 1))
+    splat_rep = 14.0 if spec.name == "red_rock_desert" else 26.0
     splat = synthesize_terrain_splat_pbr(
         state.height_m, state.flow_accum, state.water_depth_m, dx,
         tex_res=tex_res_terrain, biome=spec.name, season=state.season,
         snow_mask=state.snow_mask, wildfire_scar=state.wildfire_scar,
-        material_tiles=tile_packs, tile_rep=22.0, submerged_bed_only=True,
+        material_tiles=tile_packs, tile_rep=splat_rep, submerged_bed_only=True,
     )
 
     # Couple ecological canopy shade & root moisture subtly into ground albedo (darker damp litter right under crowns!)
@@ -331,6 +358,17 @@ def assemble_and_render_biome_world(
         np.zeros((tex_res_terrain, tex_res_terrain), dtype=np.uint8),
     ])
     mat_terrain = register_pbr_material(materials, images_png, f"Terrain_{spec.name}", terr_alb_im, terr_nrm_im, Image.fromarray(terr_mr, "RGB"), normal_scale=1.0)
+
+    # Register Seamless World-Space Tiled Horizon Surround Material (uses snow in winter, warm rock/ground otherwise!)
+    hor_stem = "alpine_snow_crust_2k" if (state.snow_mask is not None and float(state.snow_mask.mean()) > 0.35) else (spec.rock_mat if spec.name == "red_rock_desert" else spec.ground_mat)
+    h_alb_im = Image.open(mat_cache / f"{hor_stem}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    if spec.name == "red_rock_desert":
+        ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
+        ha = np.clip(ha * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
+        h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
+    h_nrm_im = Image.open(mat_cache / f"{hor_stem}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    h_mr_im  = Image.open(mat_cache / f"{hor_stem}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+    mat_horizon = register_pbr_material(materials, images_png, f"TerrainHorizon_{spec.name}", h_alb_im, h_nrm_im, h_mr_im, normal_scale=0.85)
 
     # Register Boulder Material (direct Simulature CUDA geology pack!)
     b_alb = Image.open(mat_cache / f"{spec.boulder_mat}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
@@ -431,26 +469,34 @@ def assemble_and_render_biome_world(
     proto_builders: list[MeshBuilder] = []
     instanced_nodes: list[tuple[int, list[float], list[float], float | list[float]]] = []
 
-    mb_terr = MeshBuilder("Terrain_1to1", mat_terrain)
-    mb_terr.add_chunk(*_build_terrain_mesh_1to1(state.height_m, state.extent_m))
+    mb_terr = MeshBuilder("Terrain_Core_1to1", mat_terrain)
+    mb_terr.add_chunk(*_build_terrain_core_1to1(state.height_m, state.extent_m, upsample=2))
     builders.append(mb_terr)
+
+    mb_hor = MeshBuilder("Terrain_Horizon_1to1", mat_horizon)
+    mb_hor.add_chunk(*_build_terrain_horizon_skirt(state.height_m, state.extent_m, tile_m=6.5))
+    builders.append(mb_hor)
 
     h_min, h_max = float(state.height_m.min()), float(state.height_m.max())
     h_span = max(h_max - h_min, 0.5)
     wm = build_terrain_water_mesh(
         state.height_m, state.water_depth_m, state.flow_accum,
         center_xz=(0.0, 0.0), width_m=state.extent_m, base_y=h_min, height_scale_m=h_span,
-        basin_frac=spec.water_basin_frac, creek_mode=spec.creek_mode, creek_depth_m=spec.creek_depth_m, uv_rep=14.0,
+        basin_frac=spec.water_basin_frac, creek_mode=spec.creek_mode, creek_depth_m=spec.creek_depth_m, uv_rep=1.0,
     )
     water_y_ref = h_min + (spec.water_basin_frac or 0.14) * h_span
     if wm is not None:
-        wpbr = synthesize_water_pbr(res=512, wind_speed_ms=max(2.5, spec.climate.wind_speed_ms * 0.7))
+        wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=1024)
         w_nrm = Image.fromarray((np.clip(wpbr["normal_gl"], 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
-        w_alb = Image.new("RGB", (512, 512), (242, 248, 250))
-        w_mr = Image.new("RGB", (512, 512), (255, 16, 0))
+        # Clear refractive optical surface brightened slightly where Froude riffle foam aerates rapid steps
+        foam = np.clip(wpbr["foam_mask"], 0.0, 1.0)
+        w_alb_arr = np.clip(np.dstack([0.94 + 0.06 * foam, 0.97 + 0.03 * foam, 0.99 + 0.01 * foam]) * 255.0, 0, 255).astype(np.uint8)
+        w_alb = Image.fromarray(w_alb_arr, "RGB")
+        w_rgh = (np.clip(wpbr["roughness"] * 0.65, 0.03, 0.55) * 255.0).round().astype(np.uint8)
+        w_mr = Image.fromarray(np.dstack([np.full_like(w_rgh, 255), w_rgh, np.zeros_like(w_rgh)]), "RGB")
         mat_water = register_pbr_material(
             materials, images_png, f"Water_{spec.name}", w_alb, w_nrm, w_mr,
-            normal_scale=0.62, double_sided=True, ior=1.333, transmission=0.86,
+            normal_scale=0.68, double_sided=True, ior=1.333, transmission=0.86,
             volume_attenuation_color=list(spec.water_attenuation_rgb),
             volume_attenuation_distance=spec.water_attenuation_dist, volume_thickness=1.2,
             clearcoat=0.75, clearcoat_roughness=0.04,
@@ -520,10 +566,10 @@ def assemble_and_render_biome_world(
         sn_nrm = Image.open(mat_cache / "alpine_snow_crust_2k_normal.png").convert("RGB").resize((256, 256))
         sn_mr  = Image.open(mat_cache / "alpine_snow_crust_2k_mr.png").convert("RGB").resize((256, 256))
         mat_sn_cap = register_pbr_material(materials, images_png, "CanopySnowPillow", sn_alb, sn_nrm, sn_mr, sheen_color=[0.85, 0.90, 0.98], sheen_roughness=0.55)
-        # Flattened organic directional top-only snow cushion resting ON TOP of upper conifer boughs!
+        # Small organic sculpted snow tuft nestled gently along upper conifer bough shoots (NEVER giant flat plates!)
         sp_p, sp_n, sp_u, sp_i, sp_c = _build_weathered_boulder_proto(9911)
-        sp_p[:, 1] = np.maximum(0.0, sp_p[:, 1]) * 0.28 + 0.08
-        sp_p[:, 0] *= 0.42; sp_p[:, 2] *= 0.42
+        sp_p[:, 1] = np.maximum(0.0, sp_p[:, 1]) * 0.22 + 0.04
+        sp_p[:, 0] *= 0.24; sp_p[:, 2] *= 0.20
         snow_cap_proto_idx = len(proto_builders)
         mb_sc = MeshBuilder("SnowPillowProto", mat_sn_cap)
         mb_sc.add_chunk(sp_p, compute_smooth_normals(sp_p, sp_i), sp_u, sp_i, sp_c)
@@ -569,10 +615,15 @@ def assemble_and_render_biome_world(
             continue
 
         # Living Hallé-Oldeman Tree coupled directly to simulated local wind, phototropic light gap & moisture stress!
+        # Sink trunk base adaptively by local terrain slope so ALL buttress roots bury solidly into sloped soil!
         living_tall_trees.append(ind)
+        ix_t = int(np.clip((ind.x / state.extent_m + 0.5) * (state.slope_deg.shape[1] - 1), 0, state.slope_deg.shape[1] - 1))
+        iz_t = int(np.clip((ind.z / state.extent_m + 0.5) * (state.slope_deg.shape[0] - 1), 0, state.slope_deg.shape[0] - 1))
+        sl_loc = min(float(state.slope_deg[iz_t, ix_t]), 34.0)
+        y_root_sink = 0.22 + 0.68 * ind.dbh_m * math.tan(math.radians(sl_loc))
         tr = build_species_tree(
             ind.species, height_m=ind.height_m, dbh_m=ind.dbh_m, seed=ind.seed,
-            origin_yup=(ind.x, ind.y_ground, ind.z),
+            origin_yup=(ind.x, ind.y_ground - y_root_sink, ind.z),
             wind_vector_yup=(ind.local_wind_xz[0], 0.0, ind.local_wind_xz[1]),
             phototropic_gap_yup=(ind.phototropic_gap_xz[0], 0.0, ind.phototropic_gap_xz[1]),
             moisture_stress=ind.moisture_stress,
@@ -594,13 +645,14 @@ def assemble_and_render_biome_world(
             drop_prob = 0.82 if (state.season == "winter" and ind.species in ("black_oak", "white_alder", "quaking_aspen", "weeping_willow", "japanese_red_maple")) else 0.0
             base_i = proto_base_idx[tr.foliage_key]
             n_mod = 6 if tr.foliage_key == "pine" else 3
+            bough_boost = 1.32 if tr.foliage_key == "pine" else 1.08
             for loc_i, pos, rot, scl in tr.boughs:
                 if drop_prob > 0.0 and rng.random() < drop_prob:
                     continue
-                instanced_nodes.append((base_i + (loc_i % n_mod), pos, rot, scl))
-                # Directional top-only snow pillows resting on upper conifer boughs in winter!
-                if snow_cap_proto_idx is not None and ind.species in ("ponderosa_pine", "incense_cedar", "coast_redwood") and pos[1] > ind.y_ground + ind.height_m * 0.45 and rng.random() < 0.48:
-                    instanced_nodes.append((snow_cap_proto_idx, [pos[0], pos[1] + 0.14 * scl, pos[2]], _yaw_quat(float(rng.uniform(0.0, 6.28))), scl * 0.72))
+                instanced_nodes.append((base_i + (loc_i % n_mod), pos, rot, scl * bough_boost))
+                # Directional top-only snow tufts resting delicately along upper conifer boughs in winter!
+                if snow_cap_proto_idx is not None and ind.species in ("ponderosa_pine", "incense_cedar", "coast_redwood") and pos[1] > ind.y_ground + ind.height_m * 0.52 and rng.random() < 0.36:
+                    instanced_nodes.append((snow_cap_proto_idx, [pos[0], pos[1] + 0.09 * scl * bough_boost, pos[2]], _yaw_quat(float(rng.uniform(0.0, 6.28))), scl * 0.56))
 
     # Optional tropical catenary hanging lianas strung between neighboring rainforest canopy trees!
     if spec.has_lianas and len(living_tall_trees) >= 6:
@@ -636,10 +688,12 @@ def assemble_and_render_biome_world(
     # 6. Hardware-Instanced Biophysical Understory Flora (Cacti, Agave, Tropicals, Ferns, Grass, Fungi, Wildflowers!)
     legacy_protos = build_understory_flora_prototypes(seed=710) if active_legacy_under else {}
     under_proto_groups: dict[str, list[list[int]]] = {}  # species -> list of variant proto-index-lists
+    under_native_h: dict[str, float] = {}                # exact measured native prototype Y-height (m) for true 1:1 m scaling!
 
     for sp in active_legacy_under:
         p_idx = len(proto_builders)
         P, N, U, C, I = legacy_protos[sp]
+        under_native_h[sp] = max(0.12, float(P[:, 1].max() - min(0.0, float(P[:, 1].min()))))
         mb_u = MeshBuilder(f"Under_{sp}", mat_under_legacy)
         mb_u.add_chunk(P, N, U, I, C)
         proto_builders.append(mb_u)
@@ -649,17 +703,20 @@ def assemble_and_render_biome_world(
         if sp in ("saguaro_cactus", "banana_plant", "hanging_lianas"):
             continue
         variants = []
+        max_y_sp = 0.35
         for vi in range(3):
             pm = build_botanical_plant(sp, scale=1.0, seed=5500 + abs(hash(sp)) % 400 + vi * 23)
             part_ids = []
             for mkey, P, N, U, C, I in pm.parts:
                 if len(I) == 0 or mkey not in plant_mats:
                     continue
+                max_y_sp = max(max_y_sp, float(P[:, 1].max()))
                 part_ids.append(len(proto_builders))
                 mb_p = MeshBuilder(f"PlantProto_{sp}_{vi}_{mkey}", plant_mats[mkey])
                 mb_p.add_chunk(P, N, U, I, C)
                 proto_builders.append(mb_p)
             variants.append(part_ids)
+        under_native_h[sp] = max(0.08, max_y_sp)
         under_proto_groups[sp] = variants
 
     for ind in state.individuals:
@@ -669,14 +726,16 @@ def assemble_and_render_biome_world(
         p_ids = vars_list[ind.seed % len(vars_list)]
         yaw = float(rng.uniform(0.0, 2.0 * math.pi))
         rot = _yaw_quat(yaw)
-        y_pos = water_y_ref + 0.015 if ind.species == "water_lily_pads" else (ind.y_ground - 0.02)
-        base_scl = float(np.clip(ind.height_m / max(0.35, 1.0 if ind.species not in ("toadstool_mushrooms", "wildflower_clusters", "bunchgrass") else 0.45), 0.55, 1.85))
-        if ind.species == "bracken_fern":
-            base_scl *= 1.55
-        elif ind.species == "bunchgrass":
-            base_scl *= 1.75
-        elif ind.species == "toadstool_mushrooms":
-            base_scl *= 1.35
+        y_pos = water_y_ref + 0.015 if ind.species == "water_lily_pads" else (ind.y_ground - 0.04)
+        nat_h = under_native_h.get(ind.species, 0.50)
+        if ind.species == "water_lily_pads":
+            base_scl = float(rng.uniform(0.95, 1.45))
+        elif ind.species in ("bracken_fern", "bunchgrass"):
+            # Keep faceted fern & grass clumps natural knee-height (0.38..0.64 m) so ground macro looks crisp & delicate!
+            base_scl = float(np.clip(min(ind.height_m, 0.62) / nat_h, 0.75, 1.85))
+        else:
+            # Exact 1:1 m physical height scaling against each prototype's measured native mesh height!
+            base_scl = float(np.clip(ind.height_m / nat_h, 0.55, 2.4))
         for pid in p_ids:
             instanced_nodes.append((pid, [ind.x, y_pos, ind.z], rot, base_scl))
 
@@ -716,6 +775,12 @@ def assemble_and_render_biome_world(
         banner=f"Simulature 1:1m Living Biome - {title_full} | {state.metrics['n_canopy_alive']} Trees, {state.metrics['n_understory']} Plants (Vulkan 1.3 RT)",
     )
     aud = audit_3d_lookdev_render(sheet_path)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
     print(
         f"  [Biome '{tag}'] {time.perf_counter()-t0:.1f}s | {glb_info['effective_tris']:,} tris | "
         f"blown={aud['clip_hi_pct']:.2f}% crush={aud['crush_lo_pct']:.2f}% passed={aud['passed']}"

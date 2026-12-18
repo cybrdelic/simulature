@@ -708,28 +708,30 @@ def build_terrain_water_mesh(
         fl_n = _smooth2d(FL / fl_q, passes=3)
         wd_q = max(float(np.quantile(WD, 0.96)), 1e-4)
         wd_n = _smooth2d(WD / wd_q, passes=3)
-        # Identify continuous incised valley creek thalwegs
+        # Identify continuous incised valley creek thalwegs strictly inside valley floor (never flooding hilltops!)
         dy_t, dx_t = np.gradient(Y_ter, width_m / max(ny - 1, 1), width_m / max(nx - 1, 1))
         sl_deg = np.degrees(np.arctan(np.hypot(dx_t, dy_t)))
-        is_chan = ((fl_n > 0.58) | (wd_n > 0.65)) & (Z_norm < 0.68) & (sl_deg < 24.0)
+        is_chan = ((fl_n > 0.72) | (wd_n > 0.76)) & (Z_norm < 0.46) & (sl_deg < 20.0)
         if bool(is_chan.any()):
             # Expand thalweg slightly so water edge tucks smoothly into sloped riverbanks
-            ch_dil = _smooth2d(is_chan.astype(np.float32), passes=5) > 0.12
-            # Smooth downhill water surface riding cleanly above creek bed
-            y_bed_smooth = _smooth2d(Y_ter, passes=10)
-            y_creek = y_bed_smooth + float(creek_depth_m) * (0.65 + 0.55 * np.clip(fl_n, 0.0, 1.5))
+            ch_dil = _smooth2d(is_chan.astype(np.float32), passes=3) > 0.18
+            # Smooth downhill water surface riding cleanly inside recessed riverbed
+            y_bed_smooth = _smooth2d(Y_ter, passes=5)
+            y_creek = np.minimum(y_bed_smooth, Y_ter + float(creek_depth_m) * 0.55) + float(creek_depth_m) * (0.28 + 0.26 * np.clip(fl_n, 0.0, 1.3))
             Y_wat = np.where(ch_dil, np.maximum(Y_wat, y_creek), Y_wat)
-            active |= ch_dil & (Y_wat > Y_ter - 0.006)
+            active |= ch_dil & (Y_wat > Y_ter + 0.012)
 
     if not bool(active.any()):
         return None
 
-    # Smooth final water elevation gently across transition between sloped creek & flat basin
-    Y_wat_sm = _smooth2d(np.where(active, Y_wat, Y_ter - 0.025), passes=4)
+    # Smooth final water elevation gently across transition between sloped creek & flat basin;
+    # tuck inactive bank perimeter vertices cleanly beneath terrain so zero shadow-gap seams appear!
+    Y_wat_sm = _smooth2d(np.where(active, Y_wat, Y_ter - 0.08), passes=3)
     # Keep flat basins strictly level where basin dominates
     if basin_frac is not None and basin_frac > 0.0:
         basin_y = base_y + float(basin_frac) * height_scale_m
         Y_wat_sm = np.maximum(Y_wat_sm, basin_y)
+    Y_wat_sm = np.where(active, Y_wat_sm, np.minimum(Y_wat_sm, Y_ter - 0.05))
 
     depth_vis = np.maximum(0.0, Y_wat_sm - Y_ter)
     # Mask quads that have genuine visible water (at least 1 corner submerged or immediately touching bank)

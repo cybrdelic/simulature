@@ -148,7 +148,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         light_preset="golden_afternoon",
         ground_mat="forest_duff_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=105, target_understory_cap=240,
+        target_canopy_cap=105, target_understory_cap=680,
     ),
     "red_rock_desert": BiomeSpec(
         name="red_rock_desert", title="Red Rock Sonoran-Navajo Canyon",
@@ -161,7 +161,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         light_preset="desert_sun",
         ground_mat="coastal_sand_2k", rock_mat="red_slickrock_2k", talus_mat="red_slickrock_2k",
         riparian_mat="coastal_sand_2k", bed_mat="red_slickrock_2k", boulder_mat="red_slickrock_2k",
-        target_canopy_cap=46, target_understory_cap=190,
+        target_canopy_cap=48, target_understory_cap=320,
     ),
     "tropical_rainforest": BiomeSpec(
         name="tropical_rainforest", title="Tropical Basalt Waterfall Rainforest",
@@ -175,7 +175,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.30, 0.72, 0.66), water_attenuation_dist=1.35,
         ground_mat="broadleaf_litter_2k", rock_mat="columnar_basalt_2k", talus_mat="columnar_basalt_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="columnar_basalt_2k",
-        target_canopy_cap=120, target_understory_cap=280, has_lianas=True,
+        target_canopy_cap=120, target_understory_cap=720, has_lianas=True,
     ),
     "pnw_temperate_rainforest": BiomeSpec(
         name="pnw_temperate_rainforest", title="Pacific Northwest Old-Growth Redwood Gorge",
@@ -189,7 +189,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.36, 0.74, 0.78), water_attenuation_dist=1.65,
         ground_mat="broadleaf_litter_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=115, target_understory_cap=290,
+        target_canopy_cap=115, target_understory_cap=760,
     ),
     # --- WAVE 2 BIOMES ---
     "coastal_bluff": BiomeSpec(
@@ -204,7 +204,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.24, 0.68, 0.80), water_attenuation_dist=1.9,
         ground_mat="coastal_sand_2k", rock_mat="coastal_sandstone_2k", talus_mat="coastal_sandstone_2k",
         riparian_mat="coastal_sand_2k", bed_mat="coastal_sand_2k", boulder_mat="coastal_sandstone_2k",
-        target_canopy_cap=52, target_understory_cap=200,
+        target_canopy_cap=52, target_understory_cap=380,
     ),
     "arctic_tundra_fjord": BiomeSpec(
         name="arctic_tundra_fjord", title="Arctic Permafrost Headland & Calving Glacier Fjord",
@@ -218,7 +218,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.18, 0.46, 0.68), water_attenuation_dist=2.4,
         ground_mat="alpine_snow_crust_2k", rock_mat="columnar_basalt_2k", talus_mat="glacial_blue_ice_2k",
         riparian_mat="alpine_snow_crust_2k", bed_mat="river_cobbles_2k", boulder_mat="glacial_blue_ice_2k",
-        target_canopy_cap=28, target_understory_cap=110,
+        target_canopy_cap=28, target_understory_cap=180,
     ),
     "savanna_steppe": BiomeSpec(
         name="savanna_steppe", title="East African Acacia Savanna & Granite Kopje",
@@ -232,7 +232,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.55, 0.52, 0.36), water_attenuation_dist=0.95,
         ground_mat="mudflat_clay_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="mudflat_clay_2k", bed_mat="mudflat_clay_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=38, target_understory_cap=260,
+        target_canopy_cap=42, target_understory_cap=620,
     ),
     "mangrove_karst_wetland": BiomeSpec(
         name="mangrove_karst_wetland", title="Intertidal Mangrove & Karst Travertine Lagoon",
@@ -246,7 +246,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.34, 0.64, 0.52), water_attenuation_dist=1.25,
         ground_mat="mudflat_clay_2k", rock_mat="karst_travertine_2k", talus_mat="karst_travertine_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="coastal_sand_2k", boulder_mat="karst_travertine_2k",
-        target_canopy_cap=68, target_understory_cap=200,
+        target_canopy_cap=72, target_understory_cap=440,
     ),
     # --- WAVE 3 BIOMES ---
     "volcanic_basalt_field": BiomeSpec(
@@ -261,7 +261,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.30, 0.66, 0.72), water_attenuation_dist=1.5,
         ground_mat="pahoehoe_lava_2k", rock_mat="columnar_basalt_2k", talus_mat="columnar_basalt_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="columnar_basalt_2k", boulder_mat="columnar_basalt_2k",
-        target_canopy_cap=30, target_understory_cap=140,
+        target_canopy_cap=32, target_understory_cap=260,
     ),
     "alpine_cirque": BiomeSpec(
         name="alpine_cirque", title="High-Sierra Glacial Cirque & Turquoise Tarn",
@@ -275,7 +275,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.24, 0.72, 0.88), water_attenuation_dist=2.2,
         ground_mat="alpine_snow_crust_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=42, target_understory_cap=150,
+        target_canopy_cap=46, target_understory_cap=320,
     ),
     "alluvial_meander": BiomeSpec(
         name="alluvial_meander", title="Alluvial Meandering Floodplain & Willow Oxbow",
@@ -289,7 +289,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.44, 0.66, 0.56), water_attenuation_dist=1.3,
         ground_mat="broadleaf_litter_2k", rock_mat="coastal_sandstone_2k", talus_mat="river_cobbles_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="river_cobbles_2k",
-        target_canopy_cap=72, target_understory_cap=240,
+        target_canopy_cap=76, target_understory_cap=580,
     ),
     "urban_street_courtyard": BiomeSpec(
         name="urban_street_courtyard", title="Urban Asphalt Street, Courtyard & Street Trees",
@@ -383,7 +383,13 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
 
     b = spec.name
     if b == "yosemite_valley":
-        H0 = terrain_height_no_roots_vec(X, Z + 12.0) + 0.55 * fbm
+        # Glaciated Sierra granite valley flanks framing an incised sinuous snowmelt Merced creek!
+        creek_c = 0.16 * np.sin(v * 2.5 + 0.3) - 0.05 * np.cos(v * 4.8)
+        d_cr = np.abs(u - creek_c)
+        valley_w = 11.2 * (np.clip((d_cr - 0.14) / 0.78, 0.0, 1.0) ** 1.40)
+        creek_cut = -2.1 * np.exp(-((d_cr / 0.105) ** 2.3))
+        pool = -0.85 * np.exp(-(((u - creek_c) / 0.22) ** 2 + ((v - 0.38) / 0.24) ** 2))
+        H0 = valley_w + creek_cut + pool + 2.2 * (-v) + 0.85 * fbm
     elif b == "red_rock_desert":
         # Monumental stepped Navajo sandstone canyon mesas flanking a sinuous dry sandy arroyo & dune benches!
         arroyo_c = 0.16 * np.sin(v * 2.8 + 0.4) - 0.08 * np.cos(v * 5.2)
@@ -587,7 +593,7 @@ def simulate_biome_ecology(
     if spec.creek_mode:
         fl_q = max(float(np.quantile(flow_accum, 0.94)), 1e-4)
         wd_q = max(float(np.quantile(water_depth, 0.96)), 1e-4)
-        chan = ((flow_accum / fl_q > 0.62) | (water_depth / wd_q > 0.68)) & (h_norm < 0.66) & (slope_deg < 24.0)
+        chan = ((flow_accum / fl_q > 0.72) | (water_depth / wd_q > 0.76)) & (h_norm < 0.46) & (slope_deg < 20.0)
         water_mask = np.maximum(water_mask, chan.astype(np.float32))
 
     # Couple groundwater capillary fringe from open water into `soil_moisture_base`!
@@ -615,10 +621,11 @@ def simulate_biome_ecology(
     # Optional coupled winter / arctic / alpine snowpack
     snow_mask = None
     if season == "winter" or biome_name in ("arctic_tundra_fjord", "alpine_cirque"):
-        snow_depth = 0.85 if biome_name == "arctic_tundra_fjord" else (0.72 if season == "winter" else 0.42)
+        snow_depth = 1.45 if biome_name == "arctic_tundra_fjord" else (1.15 if season == "winter" else 0.75)
+        frz_frac = 0.04 if (biome_name == "arctic_tundra_fjord" or season == "winter") else 0.36
         sn_out = simulate_snowpack_accumulation(
-            H, wind_dir_deg=spec.climate.wind_dir_deg, wind_speed_ms=spec.climate.wind_speed_ms,
-            snowfall_m=snow_depth, cell_size_m=dx,
+            H, clim, snow_depth_m=snow_depth, freezing_frac=frz_frac,
+            wind_drift=0.72, solar_melt=(0.14 if season == "winter" else 0.36), cell_size_m=dx,
         )
         snow_mask = sn_out["snow_mask"].detach().cpu().numpy().astype(np.float32)
 
@@ -898,13 +905,21 @@ def simulate_biome_ecology(
         ))
 
     # 4. Ecologically Coupled Understory Recruitment (strictly driven by final Beer-Lambert PAR, root-depleted moist_eff, water & nurse logs!)
+    # Includes clonal rhizome patch propagation (65% of spawns bud organically near thriving neighbors -> real fern beds & wildflower carpets!)
     under_pool = [SPECIES_TRAITS[s] for s in spec.understory_species]
     under_xy: list[tuple[float, float]] = []
-    for _ in range(spec.target_understory_cap * 10):
+    for _ in range(spec.target_understory_cap * 12):
         if len(under_xy) >= spec.target_understory_cap:
             break
-        x = float(rng.uniform(-half * 0.92, half * 0.92))
-        z = float(rng.uniform(-half * 0.92, half * 0.92))
+        if len(under_xy) >= 8 and rng.random() < 0.58:
+            ax, az = under_xy[int(rng.integers(0, len(under_xy)))]
+            ang_c = float(rng.uniform(0.0, 2.0 * math.pi))
+            rad_c = float(rng.uniform(0.65, 3.2))
+            x = float(np.clip(ax + math.cos(ang_c) * rad_c, -half * 0.92, half * 0.92))
+            z = float(np.clip(az + math.sin(ang_c) * rad_c, -half * 0.92, half * 0.92))
+        else:
+            x = float(rng.uniform(-half * 0.92, half * 0.92))
+            z = float(rng.uniform(-half * 0.92, half * 0.92))
         pv = _samp(par_np, x, z)
         mv = _samp(moist_eff_np, x, z)
         sv = _samp(soil_depth, x, z)
@@ -923,8 +938,8 @@ def simulate_biome_ecology(
         if rng.random() > min(0.92, fit_w * 1.10):
             continue
         # Competitive micro-spacing against same-stratum understory neighbors (stronger in arid deserts!)
-        min_sp = 1.45 if utr.moist_opt < 0.25 else 0.72
-        if any((ux - x) ** 2 + (uz - z) ** 2 < min_sp * min_sp for ux, uz in under_xy[-60:]):
+        min_sp = 1.35 if utr.moist_opt < 0.25 else 0.58
+        if any((ux - x) ** 2 + (uz - z) ** 2 < min_sp * min_sp for ux, uz in under_xy[-120:]):
             continue
         under_xy.append((x, z))
         yg = _samp(H, x, z)
