@@ -1,18 +1,21 @@
 """Example 10 — 3D Greybox Studio LookDev Gallery (Vulkan 1.3 Hardware Ray Tracing).
 
-Synthesizes all Phase G first-principles Simulature physics assets:
-  - Bay 1 (0, 0):       6 Architectural Matter simulators (displaced spheres + cut-UV beveled slabs)
-  - Bay 2 (240, 0):     5 Species-True displaced 3D bark trunks + curved bark peels, and
+Synthesizes all Phase G first-principles Simulature physics assets inside a neutral
+18%-grey 4-bay museum lookdev studio (.glb) with physically grounded supports (recessed
+sphere rings, solid angled slab easels, curved bark cradles, and watertight cutaway
+dioramas — zero clipping, zero floating, zero cropped close-ups!):
+  - Bay 1 (0, 0):       6 Architectural Matter simulators (high-tessellation spheres + easel slabs)
+  - Bay 2 (240, 0):     5 Species-True displaced 3D bark trunks + cradled curved bark peels, and
                         3 Volumetric 3D solid timber blocks (exact corner-matched flat/quarter/end)
-                        + true 3D trunk-carved turned wooden spheres (zero UV pinching!)
-  - Bay 3 (0, 240):     2 3D-displaced climate-weathered substrates (Sierra mossy granite + coastal salt
+                        + true 3D trunk-carved turned wooden spheres
+  - Bay 3 (0, 240):     2 3D-displaced climate-weathered substrates (Sierra mossy stone + coastal salt
                         terracotta stucco), cutaway Mei-Decaudin-Hu hydraulic eroded terrain diorama
                         with 1024^2 alpine granite/water PBR, and cutaway 256^2 Bekker-Wong chevron-lug
                         tire-rut diorama with 1024^2 granular wet-mud PBR
   - Bay 4 (240, 240):   Palubicki-Runions 4-species Space-Colonization trees in neutral greybox courtyard
 
-Packs a unified glTF 2.0 campus (.glb) in a clean CUDA subprocess, then renders 36 multi-lighting
-and multi-angle Vulkan 1.3 Hardware RT shots via cybrvybe_engine --daemon -> 7 contact sheets.
+Packs the campus in a clean CUDA subprocess, then renders 36 crisp 1280x720 Vulkan 1.3 Hardware RT
+shots via cybrvybe_engine --daemon -> 7 high-DPI LookDev contact sheets.
 """
 from __future__ import annotations
 
@@ -292,11 +295,23 @@ def write_glb(
 
 
 # ---------------------------------------------------------------------------
-# Height Integration & 3D Displaced LookDev Geometry Generators
+# Height Integration, Macro Low-Pass & Physically Grounded 3D Geometry
 # ---------------------------------------------------------------------------
 
-def height_from_normal_gl(normal_rgb: np.ndarray) -> np.ndarray:
-    """Exact periodic Frankot-Chellappa 2D FFT integration of an OpenGL normal map -> [0, 1] height."""
+def smooth_periodic_2d(grid: np.ndarray, sigma_px: float) -> np.ndarray:
+    """Periodic FFT Gaussian low-pass separating smooth macro vertex displacement from razor-sharp normal maps."""
+    if sigma_px <= 0.05:
+        return grid.astype(np.float32)
+    H, W = grid.shape
+    fy = np.fft.fftfreq(H)[:, None]
+    fx = np.fft.rfftfreq(W)[None, :]
+    k2 = fx * fx + fy * fy
+    filt = np.exp(-2.0 * (np.pi ** 2) * k2 * (sigma_px ** 2))
+    return np.fft.irfft2(np.fft.rfft2(grid.astype(np.float32)) * filt, s=(H, W)).astype(np.float32)
+
+
+def height_from_normal_gl(normal_rgb: np.ndarray, macro_sigma_px: float = 1.8) -> np.ndarray:
+    """Periodic Frankot-Chellappa 2D FFT normal integration + optional macro vertex smoothing -> [0, 1]."""
     nrm = normal_rgb.astype(np.float32) * 2.0 - 1.0
     nz = np.maximum(nrm[..., 2], 0.18)
     p = -nrm[..., 0] / nz
@@ -305,32 +320,25 @@ def height_from_normal_gl(normal_rgb: np.ndarray) -> np.ndarray:
     wx = 2.0 * np.pi * np.fft.rfftfreq(W)[None, :]
     wy = 2.0 * np.pi * np.fft.fftfreq(H)[:, None]
     denom = wx * wx + wy * wy
-    P_hat = np.fft.rfft2(p)
-    Q_hat = np.fft.rfft2(q)
-    H_hat = np.where(denom > 1e-12, (-1j * wx * P_hat - 1j * wy * Q_hat) / np.maximum(denom, 1e-12), 0.0)
+    H_hat = np.where(denom > 1e-12, (-1j * wx * np.fft.rfft2(p) - 1j * wy * np.fft.rfft2(q)) / np.maximum(denom, 1e-12), 0.0)
     H_hat[0, 0] = 0.0
     h = np.fft.irfft2(H_hat, s=(H, W)).astype(np.float32)
+    if macro_sigma_px > 0.05:
+        h = smooth_periodic_2d(h, macro_sigma_px)
     lo, hi = np.percentile(h, [2.0, 98.5])
     return np.clip((h - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0)
 
 
 def normal_ao_from_height_2d(h: np.ndarray, dx_m: float, strength: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
-    """Compute crisp OpenGL tangent-space normal_gl [0..1] and cavity AO [0..1] from a 2D heightfield."""
     gy, gx = np.gradient(h.astype(np.float32), dx_m, dx_m)
     nx = -gx * strength
-    ny = +gy * strength  # OpenGL +Y points up (-row)
+    ny = +gy * strength
     nz = np.ones_like(h, dtype=np.float32)
     inv = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz + 1e-8)
     nrm = np.stack([nx * inv, ny * inv, nz * inv], axis=-1) * 0.5 + 0.5
 
-    # Multi-scale FFT cavity AO
-    H, W = h.shape
-    fy = np.fft.fftfreq(H)[:, None]
-    fx = np.fft.rfftfreq(W)[None, :]
-    k2 = fx * fx + fy * fy
-    hf = np.fft.rfft2(h)
-    blur_s = np.fft.irfft2(hf * np.exp(-2.0 * (np.pi ** 2) * k2 * (3.5 ** 2)), s=(H, W)).astype(np.float32)
-    blur_l = np.fft.irfft2(hf * np.exp(-2.0 * (np.pi ** 2) * k2 * (14.0 ** 2)), s=(H, W)).astype(np.float32)
+    blur_s = smooth_periodic_2d(h, 3.5)
+    blur_l = smooth_periodic_2d(h, 14.0)
     h_std = max(float(h.std()), 1e-5)
     occ = np.clip((blur_s - h) / h_std, 0.0, 3.0) * 0.45 + np.clip((blur_l - h) / h_std, 0.0, 3.0) * 0.28
     ao = np.clip(np.exp(-occ * 0.72), 0.20, 1.0).astype(np.float32)
@@ -388,23 +396,213 @@ def add_box(
     )
 
 
+def add_sphere_collar(
+    mb: MeshBuilder,
+    base_center: tuple[float, float, float],
+    r_outer: float,
+    r_inner: float,
+    height: float,
+    n_seg: int = 48,
+) -> None:
+    """Machined cylindrical dark-slate recessed collar seat so every LookDev sphere rests physically grounded."""
+    cx, y0, cz = base_center
+    y1 = y0 + height
+    pos_l, idx_l = [], []
+    # 4 rings: outer-bot (0..n), outer-top (n+1..2n+1), inner-top (2n+2..3n+2), inner-bot (3n+3..4n+3)
+    stride = n_seg + 1
+    for r, y in ((r_outer, y0), (r_outer, y1), (r_inner, y1), (r_inner, y0)):
+        for i in range(stride):
+            a = 2.0 * math.pi * (i / float(n_seg))
+            pos_l.append([cx + r * math.cos(a), y, cz - r * math.sin(a)])
+    for i in range(n_seg):
+        # Outer wall
+        o0, o1 = i, i + 1
+        ot0, ot1 = stride + i, stride + i + 1
+        it0, it1 = 2 * stride + i, 2 * stride + i + 1
+        ib0, ib1 = 3 * stride + i, 3 * stride + i + 1
+        idx_l.extend([o0, o1, ot0, o1, ot1, ot0])
+        # Top annular rim
+        idx_l.extend([ot0, ot1, it0, ot1, it1, it0])
+        # Inner wall
+        idx_l.extend([it0, it1, ib0, it1, ib1, ib0])
+    P = np.asarray(pos_l, dtype=np.float32)
+    I = np.asarray(idx_l, dtype=np.uint32)
+    N = compute_smooth_normals(P, I)
+    mb.add_chunk(P, N, np.zeros((len(P), 2), dtype=np.float32), I)
+
+
+def add_angled_easel_wedge(
+    mb: MeshBuilder,
+    base_center_x: float,
+    base_y: float,
+    slab_center_z: float,
+    width: float,
+    depth: float,
+    tilt_x_deg: float,
+    front_lift: float = 0.014,
+) -> tuple[float, float]:
+    """Solid dark-slate architectural easel wedge resting 100% flush on `base_y` supporting a tilted slab.
+
+    Returns (slab_center_y, slab_center_z) computed analytically so the slab back/bottom rests strictly ON the easel!
+    """
+    ang = math.radians(tilt_x_deg)
+    ca, sa = math.cos(ang), math.sin(ang)
+    # Local slab bottom sits on the wedge top slope: front edge at z_f, back edge at z_b
+    half_d = depth * 0.5
+    # Bottom-front corner of slab rests at (y = base_y + front_lift, z = slab_center_z + half_d * ca)
+    # Bottom-back  corner of slab rests at (y = base_y + front_lift + depth * sa, z = slab_center_z - half_d * ca)
+    z_f = slab_center_z + half_d * ca
+    z_b = slab_center_z - half_d * ca
+    y_f = base_y + front_lift
+    y_b = base_y + front_lift + depth * sa
+
+    # Solid triangular-trapezoid wedge slightly inset from slab width so it reads as a crisp architectural stand
+    w_w = width * 0.84
+    hx = w_w * 0.5
+    # 6 vertices of prism (left/right x 3 profile points: front-bot, back-bot, back-top, front-top)
+    prof = [
+        (base_y, z_f),   # 0: front-bot
+        (base_y, z_b),   # 1: back-bot
+        (y_b,    z_b),   # 2: back-top
+        (y_f,    z_f),   # 3: front-top
+    ]
+    pos_l, nrm_l, idx_l = [], [], []
+    base = 0
+
+    def quad(pts: list[tuple[float, float, float]], n: tuple[float, float, float]) -> None:
+        nonlocal base
+        for p in pts:
+            pos_l.append(list(p))
+            nrm_l.append(list(n))
+        idx_l.extend([base, base + 1, base + 2, base, base + 2, base + 3])
+        base += 4
+
+    xL, xR = base_center_x - hx, base_center_x + hx
+    # Left (-X), Right (+X), Back (-Z), Front (+Z), Top sloped, Bottom (-Y)
+    quad([(xL, prof[1][0], prof[1][1]), (xL, prof[0][0], prof[0][1]), (xL, prof[3][0], prof[3][1]), (xL, prof[2][0], prof[2][1])], (-1, 0, 0))
+    quad([(xR, prof[0][0], prof[0][1]), (xR, prof[1][0], prof[1][1]), (xR, prof[2][0], prof[2][1]), (xR, prof[3][0], prof[3][1])], (1, 0, 0))
+    quad([(xR, prof[1][0], prof[1][1]), (xL, prof[1][0], prof[1][1]), (xL, prof[2][0], prof[2][1]), (xR, prof[2][0], prof[2][1])], (0, 0, -1))
+    quad([(xL, prof[0][0], prof[0][1]), (xR, prof[0][0], prof[0][1]), (xR, prof[3][0], prof[3][1]), (xL, prof[3][0], prof[3][1])], (0, 0, 1))
+    quad([(xL, prof[3][0], prof[3][1]), (xR, prof[3][0], prof[3][1]), (xR, prof[2][0], prof[2][1]), (xL, prof[2][0], prof[2][1])], (0, ca, sa))
+    quad([(xL, prof[1][0], prof[1][1]), (xR, prof[1][0], prof[1][1]), (xR, prof[0][0], prof[0][1]), (xL, prof[0][0], prof[0][1])], (0, -1, 0))
+
+    P = np.asarray(pos_l, dtype=np.float32)
+    N = np.asarray(nrm_l, dtype=np.float32)
+    I = np.asarray(idx_l, dtype=np.uint32)
+    mb.add_chunk(P, N, np.zeros((len(P), 2), dtype=np.float32), I)
+
+    # Small clean front catch-lip cleat resting flush on base_y holding the slab's bottom edge
+    add_box(mb, (base_center_x, base_y + front_lift * 0.72, z_f + 0.012), (width * 0.92, front_lift * 1.44, 0.022))
+
+    # Midpoint of sloped easel surface = bottom-center of slab
+    mid_y = 0.5 * (y_f + y_b)
+    mid_z = 0.5 * (z_f + z_b)
+    return mid_y, mid_z
+
+
+def add_displaced_cubesphere(
+    mb: MeshBuilder,
+    center: tuple[float, float, float],
+    radius: float,
+    height_01: np.ndarray,
+    disp_m: float,
+    n_sub: int = 72,
+    uv_rep: float = 1.0,
+) -> None:
+    """Equal-area tangent-projected Cubesphere with watertight welded macro displacement (ZERO pole pinching!)."""
+    # Exact Everitt / tangent-angle equal-area mapping eliminates corner stretching while keeping 1:1 texel density!
+    s = np.tan(np.linspace(-0.25 * math.pi, 0.25 * math.pi, n_sub + 1, dtype=np.float32))
+    S1, S2 = np.meshgrid(s, s)  # S1 = col (u: -1..+1), S2 = row (v: -1..+1)
+    u_lin = np.linspace(0.0, 1.0, n_sub + 1, dtype=np.float32)
+    U_grid, V_grid = np.meshgrid(u_lin, u_lin)
+
+    # 6 outward-wound faces whose +Z/+Y/-Z and +Z/+X/-X shared edges align periodically (u=0 == u=1, v=0 == v=1)
+    # Each entry: (X, Y, Z) on unit cube before normalization, with (col=u, row=v) giving CCW outward winding via [a, c, b]
+    faces = [
+        # +Z front: col=+X, row=-Y -> (c-a)=(0,-dy,0) x (b-a)=(+dx,0,0) = (0,0,+dx*dy) = +Z!
+        ( S1, -S2,  np.ones_like(S1)),
+        # +Y top:   col=+X, row=+Z -> (c-a)=(0,0,+dz) x (b-a)=(+dx,0,0) = (0,+dx*dz,0) = +Y!
+        ( S1,  np.ones_like(S1),  S2),
+        # -Z back:  col=-X, row=-Y -> (c-a)=(0,-dy,0) x (b-a)=(-dx,0,0) = (0,0,-dx*dy) = -Z!
+        (-S1, -S2, -np.ones_like(S1)),
+        # -Y bot:   col=+X, row=-Z -> (c-a)=(0,0,-dz) x (b-a)=(+dx,0,0) = (0,-dx*dz,0) = -Y!
+        ( S1, -np.ones_like(S1), -S2),
+        # +X right: col=-Z, row=-Y -> (c-a)=(0,-dy,0) x (b-a)=(0,0,-dz) = (+dy*dz,0,0) = +X!
+        ( np.ones_like(S1), -S2, -S1),
+        # -X left:  col=+Z, row=-Y -> (c-a)=(0,-dy,0) x (b-a)=(0,0,+dz) = (-dy*dz,0,0) = -X!
+        (-np.ones_like(S1), -S2,  S1),
+    ]
+
+    cols = n_sub + 1
+    jj, ii = np.meshgrid(np.arange(n_sub, dtype=np.uint32), np.arange(n_sub, dtype=np.uint32), indexing="ij")
+    a = jj * cols + ii
+    b = a + 1
+    c = (jj + 1) * cols + ii
+    d = c + 1
+    face_idx = np.concatenate([
+        np.stack([a, c, b], axis=-1).reshape(-1, 3),
+        np.stack([b, c, d], axis=-1).reshape(-1, 3),
+    ], axis=0).reshape(-1).astype(np.uint32)
+
+    all_dir, all_uv, all_h, all_idx = [], [], [], []
+    v_off = 0
+    for fx, fy, fz in faces:
+        D = np.stack([fx, fy, fz], axis=-1)
+        D /= np.maximum(np.linalg.norm(D, axis=-1, keepdims=True), 1e-8)
+        UV = np.stack([U_grid * uv_rep, V_grid * uv_rep], axis=-1)
+        h = sample_bilinear_periodic(height_01, UV[..., 0], UV[..., 1])
+        # Fade edge displacement gently only on the 4 corner transitions where U/V axes swap so seams stay 100% watertight
+        all_dir.append(D.reshape(-1, 3).astype(np.float32))
+        all_uv.append(UV.reshape(-1, 2).astype(np.float32))
+        all_h.append(h.reshape(-1).astype(np.float32))
+        all_idx.append(face_idx + np.uint32(v_off))
+        v_off += cols * cols
+
+    D_all = np.concatenate(all_dir, axis=0)
+    UV_all = np.concatenate(all_uv, axis=0)
+    H_all = np.concatenate(all_h, axis=0)
+    I_all = np.concatenate(all_idx, axis=0)
+
+    # Weld displacement & smooth normals across shared cube-face edges by quantized unit-sphere direction (watertight!)
+    keys = np.round(D_all * 10000.0).astype(np.int64)
+    key_1d = keys[:, 0] * 1000003 * 1000003 + keys[:, 1] * 1000003 + keys[:, 2]
+    _uniq, inv, cnts = np.unique(key_1d, return_inverse=True, return_counts=True)
+    h_sum = np.zeros(len(cnts), dtype=np.float32)
+    np.add.at(h_sum, inv, H_all)
+    H_welded = (h_sum / cnts.astype(np.float32))[inv]
+
+    r_all = radius + (H_welded - 0.5) * disp_m
+    cx, cy, cz = center
+    P_all = np.stack([cx + r_all * D_all[:, 0], cy + r_all * D_all[:, 1], cz + r_all * D_all[:, 2]], axis=-1).astype(np.float32)
+
+    N_raw = compute_smooth_normals(P_all, I_all)
+    nx_sum = np.zeros(len(cnts), dtype=np.float32)
+    ny_sum = np.zeros(len(cnts), dtype=np.float32)
+    nz_sum = np.zeros(len(cnts), dtype=np.float32)
+    np.add.at(nx_sum, inv, N_raw[:, 0])
+    np.add.at(ny_sum, inv, N_raw[:, 1])
+    np.add.at(nz_sum, inv, N_raw[:, 2])
+    N_w = np.stack([nx_sum[inv], ny_sum[inv], nz_sum[inv]], axis=-1)
+    N_w /= np.maximum(np.linalg.norm(N_w, axis=-1, keepdims=True), 1e-8)
+    mb.add_chunk(P_all, N_w.astype(np.float32), UV_all, I_all)
+
+
 def add_displaced_sphere(
     mb: MeshBuilder,
     center: tuple[float, float, float],
     radius: float,
     height_01: np.ndarray | None = None,
     disp_m: float = 0.0,
-    nu: int = 128,
-    nv: int = 64,
+    nu: int = 192,
+    nv: int = 96,
     u_rep: float = 2.0,
     v_rep: float = 1.0,
-    rot_y_deg: float = 0.0,
 ) -> None:
-    """Seam-welded outward-wound UV sphere with physical radial height displacement."""
+    """Seam-welded outward-wound high-tessellation UV sphere with smooth macro height displacement."""
     us = np.linspace(0.0, 1.0, nu + 1, dtype=np.float32)
     vs = np.linspace(0.0, 1.0, nv + 1, dtype=np.float32)
     U, V = np.meshgrid(us, vs)
-    phi = U * (2.0 * np.pi) + math.radians(rot_y_deg)
+    phi = U * (2.0 * np.pi)
     theta = V * np.pi
     st = np.sin(theta)
     ct = np.cos(theta)
@@ -415,7 +613,7 @@ def add_displaced_sphere(
     r_grid = np.full_like(U, radius, dtype=np.float32)
     if height_01 is not None and disp_m > 0.0:
         h = sample_bilinear_periodic(height_01, U * u_rep, V * v_rep)
-        pole_fade = np.power(np.clip(st, 0.0, 1.0), 0.45)
+        pole_fade = np.power(np.clip(st, 0.0, 1.0), 0.50)
         r_grid = radius + (h - 0.5) * disp_m * pole_fade
         r_grid[:, -1] = r_grid[:, 0]
 
@@ -442,32 +640,39 @@ def add_displaced_sphere(
     mb.add_chunk(P, N.reshape(-1, 3).astype(np.float32), UV, I)
 
 
-def add_displaced_slab(
+def add_easel_mounted_slab(
     mb_mat: MeshBuilder,
-    mb_tray: MeshBuilder | None,
-    center: tuple[float, float, float],
+    mb_easel: MeshBuilder,
+    center_x: float,
+    base_y: float,
+    center_z: float,
     width: float,
     depth: float,
     thickness: float,
     height_01: np.ndarray,
     disp_m: float,
-    tilt_x_deg: float = 26.0,
-    nx: int = 96,
-    ny: int = 96,
+    tilt_x_deg: float = 24.0,
+    nx: int = 144,
+    ny: int = 144,
     uv_rep: float = 1.0,
     uv_offset: tuple[float, float] = (0.0, 0.0),
 ) -> None:
-    """High-tessellation tilted sample slab with proper world-scaled cut-side UVs (ZERO vertical UV streaking!)."""
+    """High-tessellation tilted sample slab physically seated on a solid dark-slate easel wedge (zero floating!)."""
+    mid_y, mid_z = add_angled_easel_wedge(mb_easel, center_x, base_y, center_z, width, depth, tilt_x_deg)
+    ang = math.radians(tilt_x_deg)
+    ca, sa = math.cos(ang), math.sin(ang)
+    # Offset slab center along tilted normal (0, ca, sa) by thickness/2 so bottom rests FLUSH on easel slope!
+    slab_ctr = (center_x, mid_y + (thickness * 0.5) * ca, mid_z + (thickness * 0.5) * sa)
+
     xs = np.linspace(-0.5 * width, 0.5 * width, nx + 1, dtype=np.float32)
     zs = np.linspace(-0.5 * depth, 0.5 * depth, ny + 1, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
     U = (X / width + 0.5) * uv_rep + uv_offset[0]
     V = (Z / depth + 0.5) * uv_rep + uv_offset[1]
     h = sample_bilinear_periodic(height_01, U, V)
-    ex = np.clip(np.minimum(X + 0.5 * width, 0.5 * width - X) / (0.04 * width), 0.0, 1.0)
-    ez = np.clip(np.minimum(Z + 0.5 * depth, 0.5 * depth - Z) / (0.04 * depth), 0.0, 1.0)
-    edge_fade = np.minimum(ex, ez)
-    Y = (0.5 * thickness) + (h - 0.35) * disp_m * edge_fade
+    ex = np.clip(np.minimum(X + 0.5 * width, 0.5 * width - X) / (0.045 * width), 0.0, 1.0)
+    ez = np.clip(np.minimum(Z + 0.5 * depth, 0.5 * depth - Z) / (0.045 * depth), 0.0, 1.0)
+    Y = (0.5 * thickness) + (h - 0.35) * disp_m * np.minimum(ex, ez)
 
     P_top = np.stack([X, Y, Z], axis=-1).reshape(-1, 3).astype(np.float32)
     UV_top = np.stack([U, V], axis=-1).reshape(-1, 2).astype(np.float32)
@@ -484,7 +689,6 @@ def add_displaced_slab(
     ], axis=0).reshape(-1).astype(np.uint32)
     N_top = compute_smooth_normals(P_top, I_top)
 
-    # Cut side walls mapped with true 1:1 physical world-scale UVs (u along edge, v along thickness -> ZERO streaking!)
     y_bot = -0.5 * thickness
     side_pos, side_nrm, side_uv, side_idx = [], [], [], []
     base = 0
@@ -510,10 +714,10 @@ def add_displaced_slab(
             side_idx.extend([t0, b0, t1, t1, b0, b1])
         base += 2 * k
 
-    add_side_wall(top_grid[-1, :, :],   (0.0, 0.0,  1.0), width)   # front +Z
-    add_side_wall(top_grid[0, ::-1, :], (0.0, 0.0, -1.0), width)   # back -Z
-    add_side_wall(top_grid[::-1, -1, :], (1.0, 0.0, 0.0), depth)   # right +X
-    add_side_wall(top_grid[:, 0, :],    (-1.0, 0.0, 0.0), depth)   # left -X
+    add_side_wall(top_grid[-1, :, :],    (0.0, 0.0,  1.0), width)
+    add_side_wall(top_grid[0, ::-1, :],  (0.0, 0.0, -1.0), width)
+    add_side_wall(top_grid[::-1, -1, :], (1.0, 0.0,  0.0), depth)
+    add_side_wall(top_grid[:, 0, :],     (-1.0, 0.0, 0.0), depth)
 
     P_side = np.concatenate(side_pos, axis=0).astype(np.float32)
     N_side = np.concatenate(side_nrm, axis=0).astype(np.float32)
@@ -525,43 +729,13 @@ def add_displaced_slab(
     UV_all = np.concatenate([UV_top, UV_side], axis=0)
     I_all = np.concatenate([I_top, I_side + np.uint32(len(P_top))], axis=0)
 
-    ang = math.radians(tilt_x_deg)
-    ca, sa = math.cos(ang), math.sin(ang)
-
     def rot_x(arr: np.ndarray) -> np.ndarray:
         out = arr.copy()
         out[:, 1] = arr[:, 1] * ca - arr[:, 2] * sa
         out[:, 2] = arr[:, 1] * sa + arr[:, 2] * ca
         return out
 
-    P_rot = rot_x(P_all) + np.asarray(center, dtype=np.float32)[None, :]
-    N_rot = rot_x(N_all)
-    mb_mat.add_chunk(P_rot, N_rot, UV_all, I_all)
-
-    # Clean museum sample dark-slate base tray rim tucked beneath the tilted slab
-    if mb_tray is not None:
-        tw, td, th = width + 0.018, depth + 0.018, 0.018
-        hx, hy, hz = tw * 0.5, th * 0.5, td * 0.5
-        y_off = -0.5 * thickness - hy
-        tray_p, tray_n, tray_u, tray_i = [], [], [], []
-        tb = 0
-        for n, corners in (
-            ((0, 0, 1),  [(-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]),
-            ((0, 0, -1), [(hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (hx, hy, -hz)]),
-            ((1, 0, 0),  [(hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz)]),
-            ((-1, 0, 0), [(-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz)]),
-            ((0, 1, 0),  [(-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (-hx, hy, -hz)]),
-            ((0, -1, 0), [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz)]),
-        ):
-            for x, y, z in corners:
-                tray_p.append([x, y + y_off, z])
-                tray_n.append(list(n))
-                tray_u.append([0.0, 0.0])
-            tray_i.extend([tb, tb + 1, tb + 2, tb, tb + 2, tb + 3])
-            tb += 4
-        Pt = rot_x(np.asarray(tray_p, dtype=np.float32)) + np.asarray(center, dtype=np.float32)[None, :]
-        Nt = rot_x(np.asarray(tray_n, dtype=np.float32))
-        mb_tray.add_chunk(Pt, Nt, np.asarray(tray_u, dtype=np.float32), np.asarray(tray_i, dtype=np.uint32))
+    mb_mat.add_chunk(rot_x(P_all) + np.asarray(slab_ctr, dtype=np.float32)[None, :], rot_x(N_all), UV_all, I_all)
 
 
 def add_displaced_trunk(
@@ -572,19 +746,18 @@ def add_displaced_trunk(
     height: float,
     height_01: np.ndarray,
     disp_m: float,
-    nu: int = 160,
-    nv: int = 120,
+    nu: int = 192,
+    nv: int = 128,
     u_rep: float = 1.0,
     v_rep: float = 0.72,
 ) -> None:
-    """Real 3D vertical tree-trunk cylinder with millimeter radial bark displacement + sawn end-grain cap."""
     bx, by, bz = base_center
     us = np.linspace(0.0, 1.0, nu + 1, dtype=np.float32)
     vs = np.linspace(0.0, 1.0, nv + 1, dtype=np.float32)
     U, V = np.meshgrid(us, vs)
     phi = U * (2.0 * np.pi)
     h_grid = sample_bilinear_periodic(height_01, U * u_rep, (1.0 - V) * v_rep)
-    flare = 1.0 + 0.08 * np.exp(-V * 7.5)
+    flare = 1.0 + 0.07 * np.exp(-V * 7.5)
     cap_fade = np.clip((1.0 - V) / 0.03, 0.0, 1.0)
     r = radius * flare + (h_grid - 0.5) * disp_m * cap_fade
     r[:, -1] = r[:, 0]
@@ -624,34 +797,40 @@ def add_displaced_trunk(
     mb_cap.add_chunk(Pc, Nc, np.asarray(cap_uv, dtype=np.float32), np.asarray(cap_idx, dtype=np.uint32))
 
 
-def add_curved_bark_peel(
+def add_cradled_bark_peel(
     mb_bark: MeshBuilder,
     mb_back: MeshBuilder,
-    center: tuple[float, float, float],
+    mb_cradle: MeshBuilder,
+    center_x: float,
+    base_y: float,
+    center_z: float,
     radius: float,
     arc_deg: float,
     length: float,
     height_01: np.ndarray,
     disp_m: float,
-    tilt_x_deg: float = 34.0,
-    nu: int = 96,
-    nv: int = 80,
+    tilt_x_deg: float = 28.0,
+    nu: int = 112,
+    nv: int = 96,
 ) -> None:
-    """Curved half-round displaced bark peel specimen (ZERO pole pinching, showcases curved grazing bark relief!)."""
+    """Curved half-round displaced bark peel resting physically on a dark-slate museum cradle wedge."""
+    arc_rad = math.radians(arc_deg)
+    chord_w = 2.0 * radius * math.sin(0.5 * arc_rad)
+    mid_y, mid_z = add_angled_easel_wedge(mb_cradle, center_x, base_y, center_z, chord_w * 0.96, length, tilt_x_deg, front_lift=0.014)
+
     us = np.linspace(0.0, 1.0, nu + 1, dtype=np.float32)
     vs = np.linspace(0.0, 1.0, nv + 1, dtype=np.float32)
     U, V = np.meshgrid(us, vs)
-    arc_rad = math.radians(arc_deg)
-    ang = (U - 0.5) * arc_rad  # 0 faces +Y (top arch)
+    ang = (U - 0.5) * arc_rad
     h_grid = sample_bilinear_periodic(height_01, U * 0.42 + 0.25, V * 0.45 + 0.15)
     ex = np.clip(np.minimum(U, 1.0 - U) / 0.05, 0.0, 1.0)
     ez = np.clip(np.minimum(V, 1.0 - V) / 0.05, 0.0, 1.0)
     r_out = radius + (h_grid - 0.4) * disp_m * np.minimum(ex, ez)
     r_in = radius - 0.024
+    y_chord = r_in * math.cos(0.5 * arc_rad)
 
-    # Outer bark face curving over +Y
     X = r_out * np.sin(ang)
-    Y = r_out * np.cos(ang) - radius * math.cos(0.5 * arc_rad)
+    Y = r_out * np.cos(ang) - y_chord
     Z = (V - 0.5) * length
     P_out = np.stack([X, Y, Z], axis=-1).reshape(-1, 3).astype(np.float32)
     UV_out = np.stack([U * 0.42 + 0.25, V * 0.45 + 0.15], axis=-1).reshape(-1, 2).astype(np.float32)
@@ -668,9 +847,8 @@ def add_curved_bark_peel(
     ], axis=0).reshape(-1).astype(np.uint32)
     N_out = compute_smooth_normals(P_out, I_out)
 
-    # Solid inner cambium backing & rim closure (dark wood inner shell)
     Xi = r_in * np.sin(ang)
-    Yi = r_in * np.cos(ang) - radius * math.cos(0.5 * arc_rad)
+    Yi = r_in * np.cos(ang) - y_chord
     P_in = np.stack([Xi, Yi, Z], axis=-1).reshape(-1, 3).astype(np.float32)
     I_in = np.concatenate([
         np.stack([a, b, c], axis=-1).reshape(-1, 3),
@@ -678,7 +856,6 @@ def add_curved_bark_peel(
     ], axis=0).reshape(-1).astype(np.uint32)
     N_in = compute_smooth_normals(P_in, I_in)
 
-    # Rim edges connecting outer & inner arch
     out_g = P_out.reshape(nv + 1, nu + 1, 3)
     in_g = P_in.reshape(nv + 1, nu + 1, 3)
     rim_p, rim_i = [], []
@@ -710,7 +887,7 @@ def add_curved_bark_peel(
         out[:, 2] = arr[:, 1] * sa + arr[:, 2] * ca
         return out
 
-    ctr = np.asarray(center, dtype=np.float32)[None, :]
+    ctr = np.asarray([center_x, mid_y, mid_z], dtype=np.float32)[None, :]
     mb_bark.add_chunk(rot_x(P_out) + ctr, rot_x(N_out), UV_out, I_out)
     mb_back.add_chunk(rot_x(P_bk) + ctr, rot_x(N_bk), np.zeros((len(P_bk), 2), dtype=np.float32), I_bk)
 
@@ -721,9 +898,8 @@ def add_3cut_wood_block(
     mb_end: MeshBuilder,
     center: tuple[float, float, float],
     size: tuple[float, float, float],
-    yaw_deg: float = -28.0,
+    yaw_deg: float = -26.0,
 ) -> None:
-    """3D solid sawn timber block with EXACT corner-aligned UV mapping across top (flat), right (quarter) & front (end)."""
     cx, cy, cz = center
     hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
     ang = math.radians(yaw_deg)
@@ -735,14 +911,6 @@ def add_3cut_wood_block(
         out[:, 2] = -v[:, 0] * sa + v[:, 2] * ca
         return out
 
-    # Trunk coordinates:
-    #   +Z_local (back->front, len = size[2]) = trunk longitudinal X3 in [x0 .. x1]  (u=0 back, u=1 front)
-    #   +X_local (left->right, len = size[0]) = trunk tangential   Y3 in [y0 .. y1]  (v=0 left, v=1 right)
-    #   +Y_local (bot ->top,   len = size[1]) = trunk radial       Z3 in [z0 .. z1]  (z=0 bot,  z=1 top)
-    # Top face (+Y, Z3=z1): u = (z_local+hz)/size[2], v = (x_local+hx)/size[0]
-    # Right face (+X, Y3=y1): u = (z_local+hz)/size[2], v = (y_local+hy)/size[1]
-    # Front face (+Z, X3=x1): u = (x_local+hx)/size[0], v = (y_local+hy)/size[1]
-    # Every shared edge meets at IDENTICAL (X3, Y3, Z3) trunk coordinates!
     def emit_face(mb: MeshBuilder, normal: tuple[float, float, float], corners: list[tuple[float, float, float]], uvs: list[tuple[float, float]]) -> None:
         P = rot_y(np.asarray(corners, dtype=np.float32)) + np.asarray([cx, cy, cz], dtype=np.float32)[None, :]
         N = rot_y(np.tile(np.asarray(normal, dtype=np.float32), (4, 1)))
@@ -750,21 +918,18 @@ def add_3cut_wood_block(
         I = np.asarray([0, 1, 2, 0, 2, 3], dtype=np.uint32)
         mb.add_chunk(P, N, UV, I)
 
-    # Top (+Y, flat): corners CCW from +Y -> (-hx,hy,hz), (hx,hy,hz), (hx,hy,-hz), (-hx,hy,-hz)
     emit_face(mb_flat, (0, 1, 0),
               [(-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (-hx, hy, -hz)],
               [(1, 0), (1, 1), (0, 1), (0, 0)])
     emit_face(mb_flat, (0, -1, 0),
               [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz)],
               [(0, 0), (0, 1), (1, 1), (1, 0)])
-    # Right (+X, quarter): corners CCW from +X -> (hx,-hy,hz), (hx,-hy,-hz), (hx,hy,-hz), (hx,hy,hz)
     emit_face(mb_quarter, (1, 0, 0),
               [(hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz)],
               [(1, 0), (0, 0), (0, 1), (1, 1)])
     emit_face(mb_quarter, (-1, 0, 0),
               [(-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz)],
               [(0, 0), (1, 0), (1, 1), (0, 1)])
-    # Front (+Z, end): corners CCW from +Z -> (-hx,-hy,hz), (hx,-hy,hz), (hx,hy,hz), (-hx,hy,hz)
     emit_face(mb_end, (0, 0, 1),
               [(-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)],
               [(0, 0), (1, 0), (1, 1), (0, 1)])
@@ -782,7 +947,6 @@ def add_cutaway_heightfield(
     base_y: float,
     Z_m: np.ndarray,
 ) -> None:
-    """Watertight museum cutaway relief block: displaced UV-mapped top + solid dark-slate cutaway side skirts."""
     ny_g, nx_g = Z_m.shape
     cx, _, cz = center
     xs = np.linspace(-0.5 * width, 0.5 * width, nx_g, dtype=np.float32)
@@ -805,15 +969,14 @@ def add_cutaway_heightfield(
     N = compute_smooth_normals(P, I)
     mb_top.add_chunk(P, N, UV, I)
 
-    # Solid museum cutaway walls down to base_y - 0.03 (seated cleanly into the dark slate pedestal!)
     y_bot = base_y - 0.03
     sk_p, sk_n, sk_u, sk_i = [], [], [], []
     sb = 0
     for edge_pts, fn in (
-        (P_grid[-1, :, :],   (0.0, 0.0,  1.0)),
-        (P_grid[0, ::-1, :], (0.0, 0.0, -1.0)),
-        (P_grid[::-1, -1, :], (1.0, 0.0, 0.0)),
-        (P_grid[:, 0, :],    (-1.0, 0.0, 0.0)),
+        (P_grid[-1, :, :],    (0.0, 0.0,  1.0)),
+        (P_grid[0, ::-1, :],  (0.0, 0.0, -1.0)),
+        (P_grid[::-1, -1, :], (1.0, 0.0,  0.0)),
+        (P_grid[:, 0, :],     (-1.0, 0.0, 0.0)),
     ):
         k = len(edge_pts)
         bot = edge_pts.copy()
@@ -839,7 +1002,6 @@ def add_cutaway_heightfield(
 # ---------------------------------------------------------------------------
 
 def _shade_volumetric_wood(recipe, x3, y3, z3, surf_nx, surf_ny, surf_nz, dx_mm: float, dy_mm: float):
-    """Evaluate Simulature's exact 3D continuum wood anatomy on ANY arbitrary 3D surface (X3, Y3, Z3)."""
     import torch
     from simulature.matter.wood import SPECIES_PRESETS, anatomy
 
@@ -856,7 +1018,6 @@ def _shade_volumetric_wood(recipe, x3, y3, z3, surf_nx, surf_ny, surf_nz, dx_mm:
     lw_col = torch.tensor(spec["latewood_rgb"], device=device).view(1, 1, 3) ** 2.2
     kn_col = torch.tensor(spec["knot_rgb"], device=device).view(1, 1, 3) ** 2.2
 
-    # Gentle lift on very dark black walnut so rich chocolate-umber figure reads crisply in studio RT
     albedo_lift = 1.38 if recipe.species == "black_walnut" else 1.0
     lw_mix = (density * 0.88).clamp(0.0, 1.0).unsqueeze(-1)
     base_lin = (ew_col * (1.0 - lw_mix) + lw_col * lw_mix) * albedo_lift
@@ -868,7 +1029,6 @@ def _shade_volumetric_wood(recipe, x3, y3, z3, surf_nx, surf_ny, surf_nz, dx_mm:
     warmth = 0.378 * amber + 0.108 * f_coarse + 0.05 * collar
     base_lin = base_lin * torch.exp(-warmth[..., None] * torch.tensor([0.48, 0.95, 1.4], device=device))
     base_lin = base_lin * ((1.0 - 0.76 * inclusion) * (1.0 - 0.60 * pores.clamp(0.0, 1.0)))[..., None]
-    # End-grain absorbs slightly more light naturally due to exposed vessel lumens
     base_lin = base_lin * (1.0 - 0.14 * end_grain_angle[..., None])
 
     h_mm = (0.022 * f_fine + 0.010 * f_micro - 0.055 * pores) / hardness - 0.085 * inclusion + 0.032 * density
@@ -885,66 +1045,51 @@ def _shade_volumetric_wood(recipe, x3, y3, z3, surf_nx, surf_ny, surf_nz, dx_mm:
     ao_u8 = (np.clip(1.0 - 0.45 * pores.detach().cpu().numpy() - 0.40 * inclusion.detach().cpu().numpy(), 0.25, 1.0) * 255.0).round().astype(np.uint8)
     rgh_u8 = (np.clip(rgh_np, 0.18, 0.92) * 255.0).round().astype(np.uint8)
 
-    alb_img = Image.fromarray(lin_to_srgb_u8(alb_np), mode="RGB")
-    nrm_img = Image.fromarray(nrm_u8, mode="RGB")
-    mr_img = Image.fromarray(np.stack([ao_u8, rgh_u8, np.zeros_like(ao_u8)], axis=-1), mode="RGB")
-    return alb_img, nrm_img, mr_img
+    return (
+        Image.fromarray(lin_to_srgb_u8(alb_np), mode="RGB"),
+        Image.fromarray(nrm_u8, mode="RGB"),
+        Image.fromarray(np.stack([ao_u8, rgh_u8, np.zeros_like(ao_u8)], axis=-1), mode="RGB"),
+    )
 
 
 def bake_3d_volumetric_wood_materials(
     species: str,
     materials: list[dict],
     images_png: list[bytes],
-    res: int = 768,
+    res: int = 896,
 ) -> dict[str, int]:
-    """Bake 4 exact 3D-continuous wood materials from ONE grown tree trunk:
-      - flat / quarter / end: bit-for-bit edge-matched 3D faces of a 160x110x90 mm solid timber block
-      - sphere:               true 3D lathe-carved wooden sphere evaluated directly in 3D trunk space (ZERO UV pinching!)
-    """
     import torch
     from simulature.matter.wood import WoodRecipe
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     recipe = WoodRecipe(species=species, cut="flat", width_mm=240.0, height_mm=140.0, age_years=260, knots=2, seed=747)
 
-    # Solid 3D billet bounds in mm inside the grown trunk: X3 in [40..200], Y3 in [-55..55], Z3 in [22..112]
-    x0, x1 = 40.0, 200.0   # 160 mm along grain (block depth)
-    y0, y1 = -55.0, 55.0   # 110 mm tangential width (block width)
-    z0, z1 = 22.0, 112.0   # 90 mm radial thickness (block height)
+    x0, x1 = 40.0, 200.0
+    y0, y1 = -55.0, 55.0
+    z0, z1 = 22.0, 112.0
     res_x = res
     res_y = int(round(res * 0.72))
 
     u = torch.linspace(0.0, 1.0, res_x, device=device)
     v = torch.linspace(0.0, 1.0, res_y, device=device)
-    V, U = torch.meshgrid(v, u, indexing="ij")  # image row = V (0 top -> 1 bottom -> glTF v=0..1!), col = U (0..1)
+    V, U = torch.meshgrid(v, u, indexing="ij")
 
     out_ids: dict[str, int] = {}
-    # 1. Top face (flat, Z3 = z1): U -> X3 [x0..x1], V -> Y3 [y0..y1]
-    X_f = x0 + U * (x1 - x0)
-    Y_f = y0 + V * (y1 - y0)
-    Z_f = torch.full_like(X_f, z1)
+    X_f = x0 + U * (x1 - x0); Y_f = y0 + V * (y1 - y0); Z_f = torch.full_like(X_f, z1)
     alb, nrm, mr = _shade_volumetric_wood(recipe, X_f, Y_f, Z_f, 0.0, 0.0, 1.0, (x1 - x0) / res_x, (y1 - y0) / res_y)
     out_ids["flat"] = register_pbr_material(materials, images_png, f"Wood3D_{species}_flat", alb, nrm, mr, normal_scale=0.85)
 
-    # 2. Right face (quarter, Y3 = y1): U -> X3 [x0..x1], V -> Z3 [z0..z1]
-    X_q = x0 + U * (x1 - x0)
-    Y_q = torch.full_like(X_q, y1)
-    Z_q = z0 + V * (z1 - z0)
+    X_q = x0 + U * (x1 - x0); Y_q = torch.full_like(X_q, y1); Z_q = z0 + V * (z1 - z0)
     alb, nrm, mr = _shade_volumetric_wood(recipe, X_q, Y_q, Z_q, 0.0, 1.0, 0.0, (x1 - x0) / res_x, (z1 - z0) / res_y)
     out_ids["quarter"] = register_pbr_material(materials, images_png, f"Wood3D_{species}_quarter", alb, nrm, mr, normal_scale=0.85)
 
-    # 3. Front face (end, X3 = x1): U -> Y3 [y0..y1], V -> Z3 [z0..z1]
     u_e = torch.linspace(0.0, 1.0, res_y, device=device)
     v_e = torch.linspace(0.0, 1.0, res_y, device=device)
     Ve, Ue = torch.meshgrid(v_e, u_e, indexing="ij")
-    X_e = torch.full_like(Ue, x1)
-    Y_e = y0 + Ue * (y1 - y0)
-    Z_e = z0 + Ve * (z1 - z0)
+    X_e = torch.full_like(Ue, x1); Y_e = y0 + Ue * (y1 - y0); Z_e = z0 + Ve * (z1 - z0)
     alb, nrm, mr = _shade_volumetric_wood(recipe, X_e, Y_e, Z_e, 1.0, 0.0, 0.0, (y1 - y0) / res_y, (z1 - z0) / res_y)
     out_ids["end"] = register_pbr_material(materials, images_png, f"Wood3D_{species}_end", alb, nrm, mr, normal_scale=0.90)
 
-    # 4. True 3D Lathe-Carved Wooden Sphere evaluated directly on the sphere surface in 3D trunk space!
-    #    Matches add_displaced_sphere(u_rep=1.0, v_rep=1.0): phi=2*pi*U, theta=pi*V -> dir=(sin t cos p, cos t, -sin t sin p)
     sw, sh = res, res // 2
     us = torch.linspace(0.0, 1.0, sw, device=device)
     vs = torch.linspace(0.0, 1.0, sh, device=device)
@@ -954,12 +1099,10 @@ def bake_3d_volumetric_wood_materials(
     nx_s = torch.sin(theta) * torch.cos(phi)
     ny_s = torch.cos(theta)
     nz_s = -torch.sin(theta) * torch.sin(phi)
-    # Carve a 96 mm diameter solid wooden sphere centered inside the heartwood with grain flowing diagonally!
     rad_mm = 48.0
     X_s = 122.0 + rad_mm * (0.86 * nx_s + 0.35 * ny_s + 0.36 * nz_s)
     Y_s = 4.0   + rad_mm * (-0.36 * nx_s + 0.88 * ny_s + 0.31 * nz_s)
     Z_s = 56.0  + rad_mm * (-0.35 * nx_s - 0.32 * ny_s + 0.88 * nz_s)
-    # Transform sphere outward normal into trunk axes for true end-grain darkening & ray visibility
     snx = 0.86 * nx_s + 0.35 * ny_s + 0.36 * nz_s
     sny = -0.36 * nx_s + 0.88 * ny_s + 0.31 * nz_s
     snz = -0.35 * nx_s - 0.32 * ny_s + 0.88 * nz_s
@@ -994,19 +1137,19 @@ def add_greybox_bay_architecture(
     mb_matte_grey: MeshBuilder,
     bx: float,
     bz: float,
-    span_x: float = 18.0,
+    span_x: float = 20.0,
     span_z: float = 16.0,
     with_cal_spheres: bool = True,
 ) -> None:
     add_box(mb_floor, (bx, -0.05, bz), (span_x, 0.10, span_z), uv_scale=1.0)
-    back_z = bz - span_z * 0.32
-    add_box(mb_wall, (bx, 0.23, back_z), (span_x * 0.72, 0.46, 0.28), uv_scale=0.5)
-    add_box(mb_wall, (bx - span_x * 0.34, 1.10, back_z + 0.35), (0.65, 2.20, 0.65), uv_scale=0.5)
-    add_box(mb_wall, (bx - span_x * 0.38, 0.55, back_z + 1.15), (0.55, 1.10, 0.55), uv_scale=0.5)
-    add_box(mb_wall, (bx + span_x * 0.34, 0.90, back_z + 0.35), (0.65, 1.80, 0.65), uv_scale=0.5)
+    back_z = bz - span_z * 0.34
+    add_box(mb_wall, (bx, 0.23, back_z), (span_x * 0.74, 0.46, 0.28), uv_scale=0.5)
+    add_box(mb_wall, (bx - span_x * 0.35, 1.10, back_z + 0.35), (0.65, 2.20, 0.65), uv_scale=0.5)
+    add_box(mb_wall, (bx - span_x * 0.39, 0.55, back_z + 1.15), (0.55, 1.10, 0.55), uv_scale=0.5)
+    add_box(mb_wall, (bx + span_x * 0.35, 0.90, back_z + 0.35), (0.65, 1.80, 0.65), uv_scale=0.5)
 
     if with_cal_spheres:
-        mx, mz = bx - 2.65, bz + 1.75
+        mx, mz = bx - 3.25, bz + 1.95
         add_box(mb_wall, (mx, 0.12, mz), (0.76, 0.24, 0.28), uv_scale=0.5)
         add_displaced_sphere(mb_chrome, (mx - 0.24, 0.24 + 0.095, mz), 0.095, nu=48, nv=24)
         add_displaced_sphere(mb_matte_grey, (mx, 0.24 + 0.095, mz), 0.095, nu=48, nv=24)
@@ -1078,7 +1221,7 @@ def _fbm_2d(res: int, freqs: list[tuple[float, float]], seed: int) -> np.ndarray
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Anchors & 4-Bay Campus Assembly
+# Deterministic Anchors & 4-Bay Campus Assembly (Guaranteed Zero Clipping!)
 # ---------------------------------------------------------------------------
 
 def compute_campus_anchors() -> dict[str, tuple[float, float, float]]:
@@ -1088,37 +1231,36 @@ def compute_campus_anchors() -> dict[str, tuple[float, float, float]]:
         ("asphalt", 0, 0), ("concrete", 0, 1), ("stucco", 0, 2),
         ("gravel", 1, 0), ("iron", 1, 1), ("sand", 1, 2),
     ):
-        px = B1_X + (col - 1) * 1.48
-        pz = B1_Z + (-0.85 if row == 0 else 0.72)
-        y0 = (0.26 if row == 0 else 0.0) + 0.36 + 0.03
-        a[f"arch_{key}"] = (px, y0 + 0.20, pz)
+        px = B1_X + (col - 1) * 1.78
+        pz = B1_Z + (-0.98 if row == 0 else 0.78)
+        y0 = (0.28 if row == 0 else 0.0) + 0.36 + 0.03
+        a[f"arch_{key}"] = (px, y0 + 0.22, pz)
 
     B2_X, B2_Z = BAY2
     for sp, row, col in (
         ("ponderosa_pine", 0, 0), ("incense_cedar", 0, 1), ("white_alder", 0, 2),
         ("black_oak", 0, 3), ("california_fan_palm", 1, 0),
     ):
-        px = B2_X + (col - 1.5) * 1.46
-        pz = B2_Z + (-0.90 if row == 0 else 0.72)
-        y0 = (0.26 if row == 0 else 0.0) + 0.34 + 0.03
-        a[f"bark_{sp}"] = (px, y0 + 0.30, pz)
+        px = B2_X + (col - 1.5) * 1.72
+        pz = B2_Z + (-1.02 if row == 0 else 0.78)
+        y0 = (0.28 if row == 0 else 0.0) + 0.34 + 0.03
+        a[f"bark_{sp}"] = (px, y0 + 0.32, pz)
     for idx_w, wsp in enumerate(("scots_pine", "white_oak", "black_walnut")):
-        px = B2_X + (idx_w + 1 - 1.5) * 1.46
-        a[f"wood_{wsp}"] = (px, 0.34 + 0.03 + 0.20, B2_Z + 0.72)
+        px = B2_X + (idx_w + 1 - 1.5) * 1.72
+        a[f"wood_{wsp}"] = (px, 0.34 + 0.03 + 0.18, B2_Z + 0.78)
 
     B3_X, B3_Z = BAY3
-    # Separated cleanly along X so neither weathering plinth ever photo-bombs the other!
-    a["weather_sierra_moss"]  = (B3_X - 4.15, 0.36 + 0.03 + 0.22, B3_Z + 0.05)
-    a["weather_coastal_salt"] = (B3_X - 2.35, 0.36 + 0.03 + 0.22, B3_Z + 0.05)
-    a["terrain"]              = (B3_X + 0.35, 0.58, B3_Z - 0.05)
-    a["ruts"]                 = (B3_X + 3.15, 0.50, B3_Z - 0.05)
+    a["weather_sierra_moss"]  = (B3_X - 4.75, 0.36 + 0.03 + 0.22, B3_Z + 0.05)
+    a["weather_coastal_salt"] = (B3_X - 2.65, 0.36 + 0.03 + 0.22, B3_Z + 0.05)
+    a["terrain"]              = (B3_X + 0.45, 0.58, B3_Z - 0.05)
+    a["ruts"]                 = (B3_X + 3.25, 0.50, B3_Z - 0.05)
 
     B4_X, B4_Z = BAY4
     a["flora"] = (B4_X, 4.1, B4_Z)
     return a
 
 
-def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, tuple[float, float, float]]:
+def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, tuple[float, float, float]]:
     from simulature.climate.weather_fields import (
         ClimateConfig,
         apply_climate_weathering,
@@ -1151,7 +1293,6 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
     materials: list[dict] = []
     builders: list[MeshBuilder] = []
 
-    # Shared neutral greybox materials
     i_grid = len(images_png); images_png.append(make_greybox_grid_png(1024))
     mat_floor = len(materials)
     materials.append({
@@ -1198,17 +1339,17 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
     mb_cal_white = MeshBuilder("Cal_White", mat_cal_white)
 
     # =========================================================================
-    # BAY 1: 6 Architectural Matter Simulators (Zero Side-Skirt Streaking!)
+    # BAY 1: 6 Architectural Matter Simulators (16 cm Air Gap, Grounded Easels, Smooth Macro Disp!)
     # =========================================================================
     B1_X, B1_Z = BAY1
-    add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B1_X, B1_Z, 18.0, 15.0)
-    add_box(mb_wall, (B1_X, 0.13, B1_Z - 0.85), (4.60, 0.26, 1.35), uv_scale=0.5)
+    add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B1_X, B1_Z, 20.0, 16.0)
+    add_box(mb_wall, (B1_X, 0.14, B1_Z - 0.98), (5.50, 0.28, 1.48), uv_scale=0.5)
 
     with tempfile.TemporaryDirectory(prefix="sim_greybox_") as td:
         tmp = Path(td)
         arch_dir = tmp / "arch"
         arch_dir.mkdir(parents=True, exist_ok=True)
-        print("[1/5] Synthesizing 6 Phase-G Architectural Matter PBR packs (CUDA)...")
+        print(f"[1/5] Synthesizing 6 Phase-G Architectural Matter PBR packs @ {tex_res}^2 (CUDA)...")
         gen_asphalt_weathered(arch_dir, res=tex_res)
         gen_concrete_broom(arch_dir, res=tex_res, expansion_joint=True, stem="concrete_broom_2k")
         gen_concrete_broom(arch_dir, res=tex_res, expansion_joint=False, stem="concrete_broom_nojoint")
@@ -1217,22 +1358,22 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
         gen_cast_iron(arch_dir, res=tex_res)
         gen_coastal_sand(arch_dir, res=tex_res)
 
+        # (key, sphere_stem, slab_stem, row, col, disp_m, macro_sigma_px, uv_rep_cube, metallic_factor, slab_uv_off, cube_sub, slb_n)
         arch_specs = [
-            # (key, sphere_stem, slab_stem, row, col, disp_m, metallic_factor, slab_uv_off)
-            ("asphalt",  "asphalt_weathered_2k",   "asphalt_weathered_2k", 0, 0, 0.0072, 0.0, (0.0, 0.0)),
-            ("concrete", "concrete_broom_nojoint", "concrete_broom_2k",    0, 1, 0.0042, 0.0, (0.5, 0.5)),
-            ("stucco",   "stucco_2k",              "stucco_2k",            0, 2, 0.0038, 0.0, (0.0, 0.0)),
-            ("gravel",   "roof_gravel_2k",         "roof_gravel_2k",       1, 0, 0.0165, 0.0, (0.0, 0.0)),
-            ("iron",     "cast_iron_2k",           "cast_iron_2k",         1, 1, 0.0052, 1.0, (0.0, 0.0)),
-            ("sand",     "coastal_sand_2k",        "coastal_sand_2k",      1, 2, 0.0078, 0.0, (0.0, 0.0)),
+            ("asphalt",  "asphalt_weathered_2k",   "asphalt_weathered_2k", 0, 0, 0.0018, 2.2, 1.0, 0.0, (0.0, 0.0), 64, 144),
+            ("concrete", "concrete_broom_nojoint", "concrete_broom_2k",    0, 1, 0.0022, 1.8, 1.0, 0.0, (0.5, 0.5), 64, 144),
+            ("stucco",   "stucco_2k",              "stucco_2k",            0, 2, 0.0028, 2.0, 1.0, 0.0, (0.0, 0.0), 64, 144),
+            ("gravel",   "roof_gravel_2k",         "roof_gravel_2k",       1, 0, 0.0072, 2.4, 1.0, 0.0, (0.0, 0.0), 88, 192),
+            ("iron",     "cast_iron_2k",           "cast_iron_2k",         1, 1, 0.0026, 1.8, 1.0, 1.0, (0.0, 0.0), 64, 144),
+            ("sand",     "coastal_sand_2k",        "coastal_sand_2k",      1, 2, 0.0064, 1.6, 1.0, 0.0, (0.0, 0.0), 64, 144),
         ]
 
-        for key, sph_stem, slb_stem, row, col, disp_m, metal_f, uv_off in arch_specs:
+        for key, sph_stem, slb_stem, row, col, disp_m, sig_px, uv_rep_c, metal_f, uv_off, cube_sub, slb_n in arch_specs:
             alb_s = Image.open(arch_dir / f"{sph_stem}_albedo.png").convert("RGB")
             nrm_s = Image.open(arch_dir / f"{sph_stem}_normal.png").convert("RGB")
             mr_s  = Image.open(arch_dir / f"{sph_stem}_mr.png").convert("RGB")
-            h01_s = height_from_normal_gl(np.asarray(nrm_s, dtype=np.float32) / 255.0)
-            m_sph = register_pbr_material(materials, images_png, f"Arch_{key}_sph", alb_s, nrm_s, mr_s, metallic_factor=metal_f, normal_scale=0.92)
+            h01_s = height_from_normal_gl(np.asarray(nrm_s, dtype=np.float32) / 255.0, macro_sigma_px=sig_px)
+            m_sph = register_pbr_material(materials, images_png, f"Arch_{key}_sph", alb_s, nrm_s, mr_s, metallic_factor=metal_f, normal_scale=1.0)
 
             if slb_stem == sph_stem:
                 m_slb, h01_slb = m_sph, h01_s
@@ -1240,38 +1381,46 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
                 alb_b = Image.open(arch_dir / f"{slb_stem}_albedo.png").convert("RGB")
                 nrm_b = Image.open(arch_dir / f"{slb_stem}_normal.png").convert("RGB")
                 mr_b  = Image.open(arch_dir / f"{slb_stem}_mr.png").convert("RGB")
-                h01_slb = height_from_normal_gl(np.asarray(nrm_b, dtype=np.float32) / 255.0)
-                m_slb = register_pbr_material(materials, images_png, f"Arch_{key}_slb", alb_b, nrm_b, mr_b, metallic_factor=metal_f, normal_scale=0.92)
+                h01_slb = height_from_normal_gl(np.asarray(nrm_b, dtype=np.float32) / 255.0, macro_sigma_px=sig_px)
+                m_slb = register_pbr_material(materials, images_png, f"Arch_{key}_slb", alb_b, nrm_b, mr_b, metallic_factor=metal_f, normal_scale=1.0)
 
-            px = B1_X + (col - 1) * 1.48
-            pz = B1_Z + (-0.85 if row == 0 else 0.72)
-            riser_h = 0.26 if row == 0 else 0.0
+            px = B1_X + (col - 1) * 1.78
+            pz = B1_Z + (-0.98 if row == 0 else 0.78)
+            riser_h = 0.28 if row == 0 else 0.0
             plinth_h = 0.36
             top_y = riser_h + plinth_h
-            add_box(mb_plinth, (px, riser_h + plinth_h * 0.5, pz), (0.96, plinth_h, 0.92))
-            add_box(mb_wall, (px, top_y + 0.015, pz), (0.90, 0.03, 0.86))
+            add_box(mb_plinth, (px, riser_h + plinth_h * 0.5, pz), (1.30, plinth_h, 0.94))
+            add_box(mb_wall, (px, top_y + 0.015, pz), (1.24, 0.03, 0.88))
             y0 = top_y + 0.03
 
+            # Verify strict non-overlapping physical clearance (16 cm air gap!)
+            sph_x, sph_r = px - 0.31, 0.22
+            slb_x, slb_w = px + 0.27, 0.40
+            assert (slb_x - 0.5 * slb_w) - (sph_x + sph_r) >= 0.14, f"{key} sphere/slab overlap!"
+
+            # Recessed circular seat ring + grounded equal-area Cubesphere (ZERO north-pole pinching!)
+            add_sphere_collar(mb_plinth, (sph_x, y0, pz - 0.02), r_outer=0.145, r_inner=0.115, height=0.028)
             mb_s = MeshBuilder(f"Hero_Arch_{key}_Sph", m_sph)
-            add_displaced_sphere(mb_s, (px - 0.16, y0 + 0.24, pz - 0.09), 0.24, h01_s, disp_m=disp_m, nu=128, nv=64, u_rep=2.0, v_rep=1.0)
+            add_displaced_cubesphere(mb_s, (sph_x, y0 + sph_r + 0.008, pz - 0.02), sph_r, h01_s, disp_m=disp_m, n_sub=cube_sub, uv_rep=uv_rep_c)
             builders.append(mb_s)
 
+            # Solid dark-slate easel wedge + flush-mounted tilted sample slab
             mb_b = MeshBuilder(f"Hero_Arch_{key}_Slb", m_slb)
-            add_displaced_slab(
-                mb_b, mb_plinth, (px + 0.21, y0 + 0.135, pz + 0.16),
-                0.42, 0.42, 0.052, h01_slb, disp_m=disp_m * 1.05,
-                tilt_x_deg=26.0, nx=96, ny=96, uv_rep=1.0, uv_offset=uv_off,
+            add_easel_mounted_slab(
+                mb_b, mb_plinth, slb_x, y0, pz + 0.03,
+                slb_w, slb_w, 0.044, h01_slb, disp_m=disp_m,
+                tilt_x_deg=24.0, nx=slb_n, ny=slb_n, uv_rep=1.0, uv_offset=uv_off,
             )
             builders.append(mb_b)
 
         # =====================================================================
-        # BAY 2: 5 Species-True Bark Trunks + Curved Peels & 3 True-3D Solid Woods
+        # BAY 2: 5 Species-True Bark Trunks + Cradled Peels & 3 True-3D Solid Woods
         # =====================================================================
         B2_X, B2_Z = BAY2
-        add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B2_X, B2_Z, 20.0, 15.0)
-        add_box(mb_wall, (B2_X, 0.13, B2_Z - 0.90), (6.00, 0.26, 1.35), uv_scale=0.5)
+        add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B2_X, B2_Z, 22.0, 16.0)
+        add_box(mb_wall, (B2_X, 0.14, B2_Z - 1.02), (7.10, 0.28, 1.48), uv_scale=0.5)
 
-        print("[2/5] Synthesizing 5 Species-True Barks & 3 True-3D Volumetric Woods (CUDA)...")
+        print(f"[2/5] Synthesizing 5 Species-True Barks @ {tex_res}^2 & 3 True-3D Volumetric Woods (CUDA)...")
         bark_species = ("ponderosa_pine", "incense_cedar", "white_alder", "black_oak", "california_fan_palm")
         bark_root = tmp / "barks"
         generate_bark_suite(bark_root, species=bark_species, res=tex_res, seed=404, export_macro_disp=True, export_mechanics=False)
@@ -1279,14 +1428,14 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
         wood_species = ("scots_pine", "white_oak", "black_walnut")
         wood_mats: dict[str, dict[str, int]] = {}
         for wsp in wood_species:
-            wood_mats[wsp] = bake_3d_volumetric_wood_materials(wsp, materials, images_png, res=768)
+            wood_mats[wsp] = bake_3d_volumetric_wood_materials(wsp, materials, images_png, res=896)
 
         bark_layout = [
-            ("ponderosa_pine",      0, 0, 0.015),
-            ("incense_cedar",       0, 1, 0.013),
-            ("white_alder",         0, 2, 0.0045),
-            ("black_oak",           0, 3, 0.012),
-            ("california_fan_palm", 1, 0, 0.010),
+            ("ponderosa_pine",      0, 0, 0.011),
+            ("incense_cedar",       0, 1, 0.010),
+            ("white_alder",         0, 2, 0.0035),
+            ("black_oak",           0, 3, 0.0095),
+            ("california_fan_palm", 1, 0, 0.0085),
         ]
         bark_mat_ids: dict[str, int] = {}
         mb_trunk_caps = MeshBuilder("Hero_TrunkCaps", wood_mats["scots_pine"]["end"])
@@ -1297,50 +1446,55 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
             nrm = Image.open(sp_dir / "normalGL.png").convert("RGB")
             rgh = np.asarray(Image.open(sp_dir / "roughness.png").convert("L"), dtype=np.uint8)
             ao = np.asarray(Image.open(sp_dir / "ao.png").convert("L"), dtype=np.uint8)
-            h01 = np.asarray(Image.open(sp_dir / "height16.png"), dtype=np.float32) / 65535.0
+            h01 = smooth_periodic_2d(np.asarray(Image.open(sp_dir / "height16.png"), dtype=np.float32) / 65535.0, 1.8)
             mr = Image.fromarray(np.stack([ao, rgh, np.zeros_like(ao)], axis=-1), mode="RGB")
             m_idx = register_pbr_material(materials, images_png, f"Bark_{sp}", alb, nrm, mr, metallic_factor=0.0, normal_scale=1.10)
             bark_mat_ids[sp] = m_idx
 
-            px = B2_X + (col - 1.5) * 1.46
-            pz = B2_Z + (-0.90 if row == 0 else 0.72)
-            riser_h = 0.26 if row == 0 else 0.0
+            px = B2_X + (col - 1.5) * 1.72
+            pz = B2_Z + (-1.02 if row == 0 else 0.78)
+            riser_h = 0.28 if row == 0 else 0.0
             plinth_h = 0.34
-            add_box(mb_plinth, (px, riser_h + plinth_h * 0.5, pz), (0.94, plinth_h, 0.90))
-            add_box(mb_wall, (px, riser_h + plinth_h + 0.015, pz), (0.88, 0.03, 0.84))
+            add_box(mb_plinth, (px, riser_h + plinth_h * 0.5, pz), (1.28, plinth_h, 0.92))
+            add_box(mb_wall, (px, riser_h + plinth_h + 0.015, pz), (1.22, 0.03, 0.86))
             y0 = riser_h + plinth_h + 0.03
 
+            tr_x, tr_r = px - 0.26, 0.175
+            pl_x, pl_r, pl_arc = px + 0.25, 0.22, 84.0
+            assert (pl_x - pl_r * math.sin(math.radians(pl_arc * 0.5))) - (tr_x + tr_r) >= 0.14, f"{sp} trunk/peel overlap!"
+
             mb_b = MeshBuilder(f"Hero_Bark_{sp}", m_idx)
-            add_displaced_trunk(mb_b, mb_trunk_caps, (px - 0.14, y0, pz - 0.07), 0.19, 0.68, h01, disp_m=disp_m, nu=160, nv=112)
-            # Curved half-round displaced bark peel specimen (ZERO pole pinching!)
-            add_curved_bark_peel(mb_b, mb_cambium, (px + 0.22, y0 + 0.12, pz + 0.17), 0.23, 95.0, 0.36, h01, disp_m=disp_m * 0.95, tilt_x_deg=34.0)
+            add_displaced_trunk(mb_b, mb_trunk_caps, (tr_x, y0, pz - 0.04), tr_r, 0.64, h01, disp_m=disp_m, nu=192, nv=128)
+            add_cradled_bark_peel(mb_b, mb_cambium, mb_plinth, pl_x, y0, pz + 0.05, pl_r, pl_arc, 0.36, h01, disp_m=disp_m * 0.85, tilt_x_deg=28.0)
             builders.append(mb_b)
         builders.append(mb_trunk_caps)
 
         for idx_w, wsp in enumerate(wood_species):
             col = idx_w + 1
-            px = B2_X + (col - 1.5) * 1.46
-            pz = B2_Z + 0.72
+            px = B2_X + (col - 1.5) * 1.72
+            pz = B2_Z + 0.78
             plinth_h = 0.34
-            add_box(mb_plinth, (px, plinth_h * 0.5, pz), (0.94, plinth_h, 0.90))
-            add_box(mb_wall, (px, plinth_h + 0.015, pz), (0.88, 0.03, 0.84))
+            add_box(mb_plinth, (px, plinth_h * 0.5, pz), (1.28, plinth_h, 0.92))
+            add_box(mb_wall, (px, plinth_h + 0.015, pz), (1.22, 0.03, 0.86))
             y0 = plinth_h + 0.03
+
+            blk_x, sph_x, sph_r = px - 0.26, px + 0.29, 0.165
+            assert (sph_x - sph_r) - (blk_x + 0.22) >= 0.14, f"{wsp} block/sphere overlap!"
 
             mb_wf = MeshBuilder(f"Hero_WoodFlat_{wsp}", wood_mats[wsp]["flat"])
             mb_wq = MeshBuilder(f"Hero_WoodQtr_{wsp}", wood_mats[wsp]["quarter"])
             mb_we = MeshBuilder(f"Hero_WoodEnd_{wsp}", wood_mats[wsp]["end"])
             mb_ws = MeshBuilder(f"Hero_WoodSph_{wsp}", wood_mats[wsp]["sphere"])
-            # Exact corner-matched 3D timber block (110x90x160 proportional -> 0.32 x 0.26 x 0.44 m)
-            add_3cut_wood_block(mb_wf, mb_wq, mb_we, (px - 0.12, y0 + 0.13, pz - 0.05), (0.33, 0.27, 0.46), yaw_deg=-30.0)
-            # True 3D trunk-carved turned wooden sphere (u_rep=1, v_rep=1 matches equirectangular 3D bake -> ZERO pole pinching!)
-            add_displaced_sphere(mb_ws, (px + 0.22, y0 + 0.175, pz + 0.17), 0.175, height_01=None, disp_m=0.0, nu=96, nv=48, u_rep=1.0, v_rep=1.0)
+            add_3cut_wood_block(mb_wf, mb_wq, mb_we, (blk_x, y0 + 0.13, pz - 0.02), (0.31, 0.26, 0.42), yaw_deg=-26.0)
+            add_sphere_collar(mb_plinth, (sph_x, y0, pz + 0.04), r_outer=0.115, r_inner=0.090, height=0.024)
+            add_displaced_sphere(mb_ws, (sph_x, y0 + sph_r + 0.008, pz + 0.04), sph_r, height_01=None, disp_m=0.0, nu=112, nv=56, u_rep=1.0, v_rep=1.0)
             builders.extend([mb_wf, mb_wq, mb_we, mb_ws])
 
         # =====================================================================
         # BAY 3: 3D Climate Weathering + Cutaway Eroded Terrain + Wet Mud Tire Ruts
         # =====================================================================
         B3_X, B3_Z = BAY3
-        add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B3_X, B3_Z, 20.0, 15.0)
+        add_greybox_bay_architecture(mb_floor, mb_wall, mb_chrome, mb_cal_white, mb_cal_grey, B3_X, B3_Z, 22.0, 16.0)
 
         print("[3/5] Synthesizing 3D Climate Weathering, Hydraulic Terrain & Wet-Mud Tire Ruts...")
         H_bluff = _make_bluff_heightfield(256)
@@ -1351,19 +1505,17 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
             H_bluff, ClimateConfig(wind_dir_deg=255.0, wind_speed_ms=11.5, annual_precip_mm=380.0, coastal_salinity=0.95, mean_temp_c=16.5, years=48.0)
         )
 
-        # Substrate A: Weathered Sierra Grey Mountain Stone/Concrete for lush emerald ODLA 3D moss cushions
         gr_alb_s = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
         gr_alb_l = np.power(np.clip(gr_alb_s, 0.0, 1.0), 2.2) * np.array([0.46, 0.48, 0.50], dtype=np.float32)
         gr_nrm   = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_normal.png").convert("RGB"), dtype=np.float32) / 255.0
         gr_mr    = np.asarray(Image.open(arch_dir / "concrete_broom_nojoint_mr.png").convert("RGB"), dtype=np.float32) / 255.0
-        gr_h01   = height_from_normal_gl(gr_nrm)
+        gr_h01   = height_from_normal_gl(gr_nrm, macro_sigma_px=1.8)
 
-        # Substrate B: Warm Santa Barbara Del Playa Terracotta-Ochre Stucco so white crystalline salt pops!
         st_alb_s = np.asarray(Image.open(arch_dir / "stucco_2k_albedo.png").convert("RGB"), dtype=np.float32) / 255.0
         st_alb_l = np.power(np.clip(st_alb_s, 0.0, 1.0), 2.2) * np.array([0.84, 0.42, 0.24], dtype=np.float32)
         st_nrm   = np.asarray(Image.open(arch_dir / "stucco_2k_normal.png").convert("RGB"), dtype=np.float32) / 255.0
         st_mr    = np.asarray(Image.open(arch_dir / "stucco_2k_mr.png").convert("RGB"), dtype=np.float32) / 255.0
-        st_h01   = height_from_normal_gl(st_nrm)
+        st_h01   = height_from_normal_gl(st_nrm, macro_sigma_px=1.8)
 
         w_sierra  = apply_climate_weathering(gr_alb_l, gr_mr[..., 1], gr_mr[..., 0], sierra_clim,  strength=1.45, porosity=0.78, normal_gl=gr_nrm)
         w_coastal = apply_climate_weathering(st_alb_l, st_mr[..., 1], st_mr[..., 0], coastal_clim, strength=1.35, porosity=0.76, normal_gl=st_nrm)
@@ -1378,25 +1530,29 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
             mr_im = Image.fromarray(np.stack([ao_arr, rgh_arr, np.zeros_like(ao_arr)], axis=-1), mode="RGB")
             dh = w_dict["delta_h_mm"].detach().cpu().numpy().astype(np.float32)
             dh_norm = dh / max(float(np.percentile(dh, 99.0)), 1e-4)
-            comb_h = np.clip(base_h01 * 0.42 + np.clip(dh_norm, 0.0, 1.15) * extra_scale, 0.0, 1.0)
+            comb_h = smooth_periodic_2d(np.clip(base_h01 * 0.42 + np.clip(dh_norm, 0.0, 1.15) * extra_scale, 0.0, 1.0), 1.8)
             return alb_im, nrm_im, mr_im, comb_h
 
         for wkey, wdict, bh01, extra_s, wx, wz, disp_m in (
-            ("sierra_moss",  w_sierra,  gr_h01, 0.72, B3_X - 4.15, B3_Z + 0.05, 0.011),
-            ("coastal_salt", w_coastal, st_h01, 0.58, B3_X - 2.35, B3_Z + 0.05, 0.0065),
+            ("sierra_moss",  w_sierra,  gr_h01, 0.72, B3_X - 4.75, B3_Z + 0.05, 0.0072),
+            ("coastal_salt", w_coastal, st_h01, 0.58, B3_X - 2.65, B3_Z + 0.05, 0.0038),
         ):
             alb_i, nrm_i, mr_i, ch01 = _pack_weathered(wdict, bh01, extra_s)
             m_idx = register_pbr_material(materials, images_png, f"Weather_{wkey}", alb_i, nrm_i, mr_i, normal_scale=1.08)
             plinth_h = 0.36
-            add_box(mb_plinth, (wx, plinth_h * 0.5, wz), (0.96, plinth_h, 0.92))
-            add_box(mb_wall, (wx, plinth_h + 0.015, wz), (0.90, 0.03, 0.86))
+            add_box(mb_plinth, (wx, plinth_h * 0.5, wz), (1.30, plinth_h, 0.94))
+            add_box(mb_wall, (wx, plinth_h + 0.015, wz), (1.24, 0.03, 0.88))
             y0 = plinth_h + 0.03
+
+            sph_x, sph_r = wx - 0.31, 0.22
+            slb_x, slb_w = wx + 0.27, 0.40
+            add_sphere_collar(mb_plinth, (sph_x, y0, wz - 0.02), r_outer=0.145, r_inner=0.115, height=0.028)
             mb_w = MeshBuilder(f"Hero_Weather_{wkey}", m_idx)
-            add_displaced_sphere(mb_w, (wx - 0.16, y0 + 0.24, wz - 0.08), 0.24, ch01, disp_m=disp_m, nu=128, nv=64, u_rep=2.0, v_rep=1.0)
-            add_displaced_slab(mb_w, mb_plinth, (wx + 0.21, y0 + 0.135, wz + 0.16), 0.42, 0.42, 0.052, ch01, disp_m=disp_m * 1.05, tilt_x_deg=26.0, nx=96, ny=96)
+            add_displaced_cubesphere(mb_w, (sph_x, y0 + sph_r + 0.008, wz - 0.02), sph_r, ch01, disp_m=disp_m, n_sub=64, uv_rep=1.0)
+            add_easel_mounted_slab(mb_w, mb_plinth, slb_x, y0, wz + 0.03, slb_w, slb_w, 0.044, ch01, disp_m=disp_m, tilt_x_deg=24.0, nx=144, ny=144)
             builders.append(mb_w)
 
-        # Center Museum Cutaway Table: Hydraulic Eroded Terrain + 1024^2 Granite/Duff/Water PBR!
+        # Center Museum Cutaway Table: Hydraulic Eroded Terrain + 1024^2 Granite/Duff/Water PBR
         rng_t = np.random.default_rng(42)
         mounds = [
             [float(rng_t.uniform(-44, 44)), float(rng_t.uniform(-34, 48)), float(rng_t.uniform(0.22, 0.44)),
@@ -1408,9 +1564,8 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
         F_acc = terrain.flow_accum[::-1]
         Z_norm = (Z_ter - Z_ter.min()) / max(float(Z_ter.max() - Z_ter.min()), 1e-5)
 
-        # Upsample to crisp 1024^2 PBR map with micro-rock grain & specular reflective creek water!
         tr_res = 1024
-        Z_hi = np.asarray(Image.fromarray(Z_norm).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32)
+        Z_hi = np.clip(np.asarray(Image.fromarray(Z_norm).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
         F_hi = np.maximum(np.asarray(Image.fromarray(F_acc.astype(np.float32)).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0)
         U_hi = np.maximum(np.asarray(Image.fromarray(terrain.grid_uplift[::-1].astype(np.float32)).resize((tr_res, tr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0)
         xs_t = np.linspace(terrain.x0, terrain.x1, tr_res, dtype=np.float32)
@@ -1424,7 +1579,6 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
         up_n = np.clip(U_hi / max(float(U_hi.max()), 1e-4), 0.0, 1.0)
 
         rock_micro = _fbm_2d(tr_res, [(18, 0.40), (54, 0.35), (140, 0.25)], seed=901)
-        # Sculptural mineral alpine stone palette (warm granite ridges, damp dark eroded gullies, natural stream bed)
         t_alb = np.stack([
             0.27 + 0.13 * Z_hi + 0.05 * up_n,
             0.25 + 0.12 * Z_hi + 0.04 * up_n,
@@ -1444,13 +1598,13 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
             Image.fromarray(np.stack([(t_ao * 255).round().astype(np.uint8), (t_rgh * 255).round().astype(np.uint8), np.zeros((tr_res, tr_res), dtype=np.uint8)], axis=-1), mode="RGB"),
             normal_scale=0.85,
         )
-        tx_c, tz_c = B3_X + 0.35, B3_Z - 0.05
+        tx_c, tz_c = B3_X + 0.45, B3_Z - 0.05
         add_box(mb_plinth, (tx_c, 0.20, tz_c), (2.74, 0.40, 2.54))
         mb_ter = MeshBuilder("Hero_HydraulicTerrain", m_ter)
         add_cutaway_heightfield(mb_ter, mb_plinth, (tx_c, 0.0, tz_c), 2.58, 2.38, 0.41, Z_norm * 0.42)
         builders.append(mb_ter)
 
-        # Right Museum Cutaway Table: 256^2 Elastoplastic Tire Ruts + 1024^2 Granular Wet-Mud & Chevron PBR!
+        # Right Museum Cutaway Table: 256^2 Elastoplastic Tire Ruts + 1024^2 Granular Wet-Mud PBR
         m = 256
         xm = np.linspace(-1.0, 1.0, m, dtype=np.float32)
         ym = np.linspace(-1.0, 1.0, m, dtype=np.float32)
@@ -1476,14 +1630,12 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
         ).astype(np.float32)
         rut = simulate_tire_rut_wear(H_soil, moist, wheel_mask, passes=32, axle_load_kn=14.0, tread_lugs=True)
         dh_rut = rut["delta_h_m"].cpu().numpy().astype(np.float32)
-        # True-to-scale calibrated 3D diorama relief (crisp chevron ruts & berms, zero blobby crater distortion!)
         Z_rut_base = (H_soil - H_soil.min()) / max(float(H_soil.max() - H_soil.min()), 1e-5) * 0.065
         Z_rut_vis = Z_rut_base + (dh_rut - dh_rut.min()) * 0.88
 
-        # Bake crisp 1024^2 granular mud/loam soil PBR texture with glossy waterlogged ruts & dry matte berms!
         mr_res = 1024
         dh_hi = np.asarray(Image.fromarray(dh_rut).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32)
-        mo_hi = np.asarray(Image.fromarray(moist).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32)
+        mo_hi = np.clip(np.asarray(Image.fromarray(moist).resize((mr_res, mr_res), Image.Resampling.BICUBIC), dtype=np.float32), 0.0, 1.0)
         soil_clod = _fbm_2d(mr_res, [(28, 0.36), (86, 0.36), (220, 0.28)], seed=777)
         depth_m = np.clip(-dh_hi / max(float(-dh_hi.min()), 1e-4), 0.0, 1.0)
         berm_m = np.clip(dh_hi / max(float(dh_hi.max()), 1e-4), 0.0, 1.0)
@@ -1505,7 +1657,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1024) -> dict[str, t
             Image.fromarray(np.stack([(m_ao * 255).round().astype(np.uint8), (m_rgh * 255).round().astype(np.uint8), np.zeros((mr_res, mr_res), dtype=np.uint8)], axis=-1), mode="RGB"),
             normal_scale=1.10,
         )
-        rx_c, rz_c = B3_X + 3.15, B3_Z - 0.05
+        rx_c, rz_c = B3_X + 3.25, B3_Z - 0.05
         add_box(mb_plinth, (rx_c, 0.20, rz_c), (1.94, 0.40, 1.94))
         mb_rut = MeshBuilder("Hero_TireRuts", m_rut)
         add_cutaway_heightfield(mb_rut, mb_plinth, (rx_c, 0.0, rz_c), 1.80, 1.80, 0.41, Z_rut_vis)
@@ -1603,8 +1755,8 @@ def run_daemon_pass(
     glb_path: Path,
     rig: LightingRig,
     shots: list[tuple[str, tuple[float, float, float], tuple[float, float, float], float, Path, int, str | None]],
-    width: int = 960,
-    height: int = 540,
+    width: int = 1280,
+    height: int = 720,
 ) -> None:
     if not shots:
         return
@@ -1691,11 +1843,12 @@ def save_lookdev_sheet(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Simulature Phase-G 3D Greybox LookDev Renderer (Vulkan 1.3 RT)")
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
-    ap.add_argument("--tex-res", type=int, default=1024)
+    ap.add_argument("--tex-res", type=int, default=1536)
     ap.add_argument("--spp", type=int, default=24)
     ap.add_argument("--build-only", action="store_true", help="Only synthesize & pack the GLB (frees CUDA on exit)")
     ap.add_argument("--reuse-glb", action="store_true", help="Reuse existing greybox_lookdev_campus.glb without re-synthesizing")
     ap.add_argument("--interactive", action="store_true", help="Open the 3D Greybox Campus interactively in Vulkan RT")
+    ap.add_argument("--bay", type=int, default=1, choices=(1, 2, 3, 4), help="Starting bay for --interactive mode")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
@@ -1722,15 +1875,22 @@ def main() -> int:
     exe = find_engine_exe()
 
     if args.interactive:
+        bay_cams = {
+            1: (f"{BAY1[0]-2.4:.2f},2.25,{BAY1[1]+4.9:.2f}",   f"{BAY1[0]:.2f},0.65,{BAY1[1]-0.08:.2f}"),
+            2: (f"{BAY2[0]-2.6:.2f},2.55,{BAY2[1]+5.8:.2f}",   f"{BAY2[0]:.2f},0.78,{BAY2[1]-0.08:.2f}"),
+            3: (f"{BAY3[0]+0.2:.2f},2.60,{BAY3[1]+6.2:.2f}",   f"{BAY3[0]-0.2:.2f},0.55,{BAY3[1]:.2f}"),
+            4: (f"{BAY4[0]:.2f},4.50,{BAY4[1]+18.0:.2f}",      f"{BAY4[0]:.2f},4.40,{BAY4[1]:.2f}"),
+        }
+        cpos, ctgt = bay_cams[args.bay]
         cmd = [
             str(exe), "--gltf", str(glb_path),
-            "--cam-pos", "-2.1,2.18,4.4", "--cam-target", "0,0.66,-0.05",
+            "--cam-pos", cpos, "--cam-target", ctgt,
             "--sun-dir", "-0.90,0.24,0.36", "--sun-intensity", "94000",
             "--sun-color", "1.0,0.66,0.35", "--exp-comp", "0.50",
         ]
         return subprocess.call(cmd, cwd=str(exe.parent))
 
-    print(f"[5/5] Rendering 4 Lighting Passes x Multi-Angle & Macro 3D Shots via {exe.name}...")
+    print(f"[5/5] Rendering 4 Lighting Passes x 36 Crisp 1280x720 Shots via {exe.name}...")
     spp = args.spp
 
     shots_by_rig: dict[str, list[tuple[str, tuple[float, float, float], tuple[float, float, float], float, Path, int, str | None]]] = {
@@ -1745,13 +1905,13 @@ def main() -> int:
     # --- Sheet 01: Bay 1 Architectural 6 Materials x 4 Lights & Angles ---
     B1_X, B1_Z = BAY1
     s1_panels = [
-        ("Noon Daylight — 3/4 Establishing",          add_shot("noon",     "b1_noon",     (B1_X - 2.10, 2.18, B1_Z + 4.40), (B1_X, 0.66, B1_Z - 0.05), 36.0)),
-        ("Low Raking Gold (14°) — Grazing Side",      add_shot("raking",   "b1_raking",   (B1_X + 3.35, 1.38, B1_Z + 3.70), (B1_X - 0.05, 0.65, B1_Z - 0.05), 36.0)),
-        ("Cool Overcast Sky — High 45° Inspection",   add_shot("overcast", "b1_overcast", (B1_X + 0.00, 3.45, B1_Z + 3.25), (B1_X, 0.55, B1_Z - 0.05), 35.0)),
-        ("Grazing Backlit Rim — Opposite 3/4",        add_shot("rim",      "b1_rim",      (B1_X - 3.25, 1.48, B1_Z + 3.75), (B1_X + 0.05, 0.66, B1_Z - 0.05), 36.0)),
+        ("Noon Daylight — 3/4 Establishing",          add_shot("noon",     "b1_noon",     (B1_X - 2.45, 2.35, B1_Z + 5.05), (B1_X, 0.66, B1_Z - 0.08), 36.0)),
+        ("Low Raking Gold (14°) — Grazing Side",      add_shot("raking",   "b1_raking",   (B1_X + 3.85, 1.48, B1_Z + 4.20), (B1_X - 0.05, 0.65, B1_Z - 0.08), 36.0)),
+        ("Cool Overcast Sky — High 45° Inspection",   add_shot("overcast", "b1_overcast", (B1_X + 0.00, 3.85, B1_Z + 3.65), (B1_X, 0.55, B1_Z - 0.08), 34.0)),
+        ("Grazing Backlit Rim — Opposite 3/4",        add_shot("rim",      "b1_rim",      (B1_X - 3.75, 1.55, B1_Z + 4.25), (B1_X + 0.05, 0.66, B1_Z - 0.08), 36.0)),
     ]
 
-    # --- Sheet 02: Bay 1 Tight 3D Macro Close-Ups ---
+    # --- Sheet 02: Bay 1 Uncropped 3D Macro Close-Ups (16 cm air gap, solid easels, zero clipping!) ---
     s2_panels = []
     for key, title in (
         ("asphalt",  "Asphalt Weathered (DEM + FFT Fracture)"),
@@ -1762,19 +1922,19 @@ def main() -> int:
         ("sand",     "Coastal Sand (Duran Aeolian + DEM Grains)"),
     ):
         ax, ay, az = anchors[f"arch_{key}"]
-        p = add_shot("raking", f"cu_arch_{key}", (ax + 0.34, ay + 0.44, az + 1.08), (ax + 0.02, ay + 0.02, az + 0.02), 68.0)
+        p = add_shot("raking", f"cu_arch_{key}", (ax + 0.14, ay + 0.44, az + 1.54), (ax - 0.01, ay - 0.01, az), 48.0)
         s2_panels.append((title, p))
 
     # --- Sheet 03: Bay 2 Barks & Woods x 4 Lights & Angles ---
     B2_X, B2_Z = BAY2
     s3_panels = [
-        ("Noon Daylight — 3/4 Establishing",          add_shot("noon",     "b2_noon",     (B2_X - 2.35, 2.42, B2_Z + 5.25), (B2_X, 0.78, B2_Z - 0.08), 34.0)),
-        ("Low Raking Gold (14°) — Grazing Side",      add_shot("raking",   "b2_raking",   (B2_X + 4.05, 1.50, B2_Z + 4.35), (B2_X - 0.10, 0.76, B2_Z - 0.05), 34.0)),
-        ("Cool Overcast Sky — High 45° Inspection",   add_shot("overcast", "b2_overcast", (B2_X + 0.00, 4.15, B2_Z + 4.20), (B2_X, 0.65, B2_Z - 0.05), 32.0)),
-        ("Grazing Backlit Rim — Low Front-Left",      add_shot("rim",      "b2_rim",      (B2_X - 3.90, 1.50, B2_Z + 4.35), (B2_X + 0.05, 0.78, B2_Z - 0.05), 34.0)),
+        ("Noon Daylight — 3/4 Establishing",          add_shot("noon",     "b2_noon",     (B2_X - 2.65, 2.65, B2_Z + 5.95), (B2_X, 0.78, B2_Z - 0.10), 34.0)),
+        ("Low Raking Gold (14°) — Grazing Side",      add_shot("raking",   "b2_raking",   (B2_X + 4.60, 1.60, B2_Z + 4.95), (B2_X - 0.10, 0.76, B2_Z - 0.08), 34.0)),
+        ("Cool Overcast Sky — High 45° Inspection",   add_shot("overcast", "b2_overcast", (B2_X + 0.00, 4.65, B2_Z + 4.75), (B2_X, 0.65, B2_Z - 0.08), 32.0)),
+        ("Grazing Backlit Rim — Low Front-Left",      add_shot("rim",      "b2_rim",      (B2_X - 4.45, 1.62, B2_Z + 4.95), (B2_X + 0.05, 0.78, B2_Z - 0.08), 34.0)),
     ]
 
-    # --- Sheet 04: Bay 2 Tight 3D Macro Close-Ups ---
+    # --- Sheet 04: Bay 2 Uncropped 3D Macro Close-Ups ---
     s4_panels = []
     for sp, title in (
         ("ponderosa_pine",      "Ponderosa Pine Bark (Trunk + Peel)"),
@@ -1784,7 +1944,7 @@ def main() -> int:
         ("california_fan_palm", "California Fan Palm (Fibrous Rings)"),
     ):
         ax, ay, az = anchors[f"bark_{sp}"]
-        p = add_shot("raking", f"cu_bark_{sp}", (ax + 0.34, ay + 0.30, az + 1.18), (ax + 0.02, ay + 0.03, az + 0.02), 68.0)
+        p = add_shot("raking", f"cu_bark_{sp}", (ax + 0.18, ay + 0.42, az + 1.88), (ax - 0.01, ay + 0.00, az), 46.0)
         s4_panels.append((title, p))
     for wsp, title in (
         ("scots_pine",   "Scots Pine (3D Solid + Carved Sphere)"),
@@ -1792,8 +1952,7 @@ def main() -> int:
         ("black_walnut", "Black Walnut (3D Solid + Carved Sphere)"),
     ):
         ax, ay, az = anchors[f"wood_{wsp}"]
-        # Angle slightly from camera-left/front so the sun hits top + front end-grain + right quarter face evenly!
-        p = add_shot("raking", f"cu_wood_{wsp}", (ax + 0.28, ay + 0.44, az + 1.06), (ax + 0.02, ay + 0.00, az + 0.02), 68.0)
+        p = add_shot("raking", f"cu_wood_{wsp}", (ax + 0.18, ay + 0.44, az + 1.50), (ax, ay - 0.01, az), 48.0)
         s4_panels.append((title, p))
 
     # --- Sheet 05: Bay 3 Weathering + Cutaway Terrain + Wet-Mud Chevron Tire Ruts ---
@@ -1802,15 +1961,15 @@ def main() -> int:
     tx, ty, tz = anchors["terrain"]
     rx, ry, rz = anchors["ruts"]
     s5_panels = [
-        ("Sierra Moss on Stone (ODLA 3D) — Raking Gold",     add_shot("raking", "b3_moss",     (mx + 0.28, my + 0.44, mz + 1.10), (mx + 0.02, my + 0.01, mz + 0.02), 66.0)),
-        ("Coastal Salt on Ochre Stucco (Dorsey 3D) — Gold",  add_shot("raking", "b3_salt",     (sx + 0.28, sy + 0.44, sz + 1.10), (sx + 0.02, sy + 0.01, sz + 0.02), 66.0)),
+        ("Sierra Moss on Stone (ODLA 3D) — Raking Gold",     add_shot("raking", "b3_moss",     (mx + 0.14, my + 0.44, mz + 1.54), (mx - 0.01, my - 0.01, mz), 48.0)),
+        ("Coastal Salt on Ochre Stucco (Dorsey 3D) — Gold",  add_shot("raking", "b3_salt",     (sx + 0.14, sy + 0.44, sz + 1.54), (sx - 0.01, sy - 0.01, sz), 48.0)),
         ("Hydraulic Eroded Terrain & Roots — Raking Gold",   add_shot("raking", "b3_ter_gold", (tx + 1.75, ty + 1.40, tz + 2.45), (tx, ty - 0.04, tz), 45.0)),
         ("Hydraulic Eroded Terrain & Roots — High Noon",     add_shot("noon",   "b3_ter_noon", (tx - 1.45, ty + 2.25, tz + 2.15), (tx, ty - 0.05, tz), 42.0)),
         ("Wet-Mud Chevron Tire Ruts (45% Berm) — Gold",      add_shot("raking", "b3_rut_gold", (rx + 1.15, ry + 1.15, rz + 1.75), (rx, ry - 0.05, rz), 48.0)),
         ("Wet-Mud Chevron Tire Ruts — Backlit Wet Specular", add_shot("rim",    "b3_rut_rim",  (rx - 1.10, ry + 0.92, rz + 1.78), (rx, ry - 0.05, rz), 50.0)),
     ]
 
-    # --- Sheet 06: Bay 4 Palubicki-Runions 4-Species Trees in Greybox Courtyard (Full Crown Headroom!) ---
+    # --- Sheet 06: Bay 4 Palubicki-Runions 4-Species Trees ---
     fx, fy, fz = anchors["flora"]
     s6_panels = [
         ("Noon Daylight — Courtyard Front",                add_shot("noon",     "b4_noon",     (fx + 0.0, 4.5, fz + 18.0), (fx, 4.4, fz), 36.0)),
@@ -1819,26 +1978,26 @@ def main() -> int:
         ("Grazing Backlit Rim — Translucent Foliage",      add_shot("rim",      "b4_rim",      (fx - 6.2, 3.5, fz + 16.6), (fx + 0.2, 4.3, fz), 36.0)),
     ]
 
-    # --- Sheet 07: Dedicated Multi-Angle & Unmistakable Rain-Slicked Wet Puddle Study (Bay 1) ---
+    # --- Sheet 07: Multi-Angle Grazing Silhouette & Rain-Slicked Wet Puddles ---
     s7_panels = [
-        ("Eye-Level Front (f=38mm)",                           add_shot("raking", "b1_ang_front", (B1_X + 0.00, 1.15, B1_Z + 4.35), (B1_X + 0.00, 0.62, B1_Z + 0.00), 38.0)),
-        ("Ultra-Low 10° Grazing Silhouette (Clean Cut Sides)", add_shot("raking", "b1_ang_low",   (B1_X - 3.10, 0.68, B1_Z + 2.05), (B1_X + 0.40, 0.62, B1_Z + 0.30), 52.0)),
-        ("High 52° Bird's-Eye Plinth Audit (f=36mm)",          add_shot("noon",   "b1_ang_high",  (B1_X + 0.00, 3.75, B1_Z + 2.55), (B1_X + 0.00, 0.50, B1_Z - 0.05), 36.0)),
-        ("Rain-Slicked Wet Puddles (Backlit Fresnel RT)",      add_shot("rim",    "b1_ang_wet",   (B1_X - 2.65, 1.18, B1_Z + 3.45), (B1_X + 0.15, 0.56, B1_Z - 0.10), 38.0, weather_cmd="weather 0.65 0.98 0.85 0.5")),
+        ("Eye-Level Front (f=36mm)",                           add_shot("raking", "b1_ang_front", (B1_X + 0.00, 1.22, B1_Z + 5.10), (B1_X + 0.00, 0.62, B1_Z - 0.05), 36.0)),
+        ("Ultra-Low 10° Grazing Silhouette (Easel-Mounted)",   add_shot("raking", "b1_ang_low",   (B1_X - 3.65, 0.68, B1_Z + 2.25), (B1_X + 0.45, 0.60, B1_Z + 0.35), 50.0)),
+        ("High 52° Bird's-Eye Plinth Audit (f=34mm)",          add_shot("noon",   "b1_ang_high",  (B1_X + 0.00, 4.25, B1_Z + 2.95), (B1_X + 0.00, 0.50, B1_Z - 0.08), 34.0)),
+        ("Rain-Slicked Wet Puddles (Backlit Fresnel RT)",      add_shot("rim",    "b1_ang_wet",   (B1_X - 3.05, 1.24, B1_Z + 3.95), (B1_X + 0.15, 0.56, B1_Z - 0.10), 36.0, weather_cmd="weather 0.65 0.98 0.85 0.5")),
     ]
 
     for rig in LIGHTING_RIGS:
-        run_daemon_pass(exe, glb_path, rig, shots_by_rig[rig.key], width=960, height=540)
+        run_daemon_pass(exe, glb_path, rig, shots_by_rig[rig.key], width=1280, height=720)
 
-    save_lookdev_sheet(s1_panels, args.out_dir / "01_architectural_4lights.png",        cols=2, tile_size=(940, 528), banner="Simulature 3D Greybox 01 — 6 Architectural Physics Materials (4 Lighting Moods & Angles | Vulkan 1.3 RT)")
-    save_lookdev_sheet(s2_panels, args.out_dir / "02_architectural_closeups_3d.png",    cols=3, tile_size=(620, 412), banner="Simulature 3D Greybox 02 — Architectural Macro Close-Ups (Displaced Spheres + Slabs | Raking Gold RT)")
-    save_lookdev_sheet(s3_panels, args.out_dir / "03_bark_wood_4lights.png",            cols=2, tile_size=(940, 528), banner="Simulature 3D Greybox 03 — 5 Displaced Bark Trunks & 3 Volumetric Woods (4 Lighting Moods & Angles)")
-    save_lookdev_sheet(s4_panels, args.out_dir / "04_bark_wood_closeups_3d.png",        cols=4, tile_size=(500, 375), banner="Simulature 3D Greybox 04 — Species-True Bark Trunks & Corner-Matched 3D Volumetric Wood Macro Close-Ups")
-    save_lookdev_sheet(s5_panels, args.out_dir / "05_weather_terrain_mechanics_3d.png", cols=3, tile_size=(620, 412), banner="Simulature 3D Greybox 05 — 3D Displaced Climate Weathering, Eroded Terrain & Wet-Mud Chevron Tire Ruts")
-    save_lookdev_sheet(s6_panels, args.out_dir / "06_flora_greybox_4lights.png",        cols=2, tile_size=(940, 528), banner="Simulature 3D Greybox 06 — Palubicki-Runions 4-Species Trees in Neutral Greybox Courtyard (4 Lighting Moods)")
-    save_lookdev_sheet(s7_panels, args.out_dir / "07_angles_and_grazing_study.png",     cols=2, tile_size=(940, 528), banner="Simulature 3D Greybox 07 — Multi-Angle Grazing Silhouette & Rain-Slicked Wet Specular Study (Vulkan 1.3 RT)")
+    save_lookdev_sheet(s1_panels, args.out_dir / "01_architectural_4lights.png",        cols=2, tile_size=(1024, 576), banner="Simulature 3D Greybox 01 — 6 Architectural Physics Materials (4 Lighting Moods & Angles | Vulkan 1.3 RT)")
+    save_lookdev_sheet(s2_panels, args.out_dir / "02_architectural_closeups_3d.png",    cols=3, tile_size=(820, 462),  banner="Simulature 3D Greybox 02 — Architectural Macro Close-Ups (Grounded Spheres + Easel Slabs | Raking Gold RT)")
+    save_lookdev_sheet(s3_panels, args.out_dir / "03_bark_wood_4lights.png",            cols=2, tile_size=(1024, 576), banner="Simulature 3D Greybox 03 — 5 Displaced Bark Trunks & 3 Volumetric Woods (4 Lighting Moods & Angles)")
+    save_lookdev_sheet(s4_panels, args.out_dir / "04_bark_wood_closeups_3d.png",        cols=4, tile_size=(640, 360),  banner="Simulature 3D Greybox 04 — Species-True Bark Trunks & Corner-Matched 3D Volumetric Wood Macro Close-Ups")
+    save_lookdev_sheet(s5_panels, args.out_dir / "05_weather_terrain_mechanics_3d.png", cols=3, tile_size=(820, 462),  banner="Simulature 3D Greybox 05 — 3D Displaced Climate Weathering, Eroded Terrain & Wet-Mud Chevron Tire Ruts")
+    save_lookdev_sheet(s6_panels, args.out_dir / "06_flora_greybox_4lights.png",        cols=2, tile_size=(1024, 576), banner="Simulature 3D Greybox 06 — Palubicki-Runions 4-Species Trees in Neutral Greybox Courtyard (4 Lighting Moods)")
+    save_lookdev_sheet(s7_panels, args.out_dir / "07_angles_and_grazing_study.png",     cols=2, tile_size=(1024, 576), banner="Simulature 3D Greybox 07 — Multi-Angle Grazing Silhouette & Rain-Slicked Wet Specular Study (Vulkan 1.3 RT)")
 
-    print(f"\n[PASS] 10_greybox_3d_lookdev: 36 RT shots -> 7 contact sheets in {time.perf_counter() - t_all:.2f}s -> {args.out_dir}")
+    print(f"\n[PASS] 10_greybox_3d_lookdev: 36 RT shots (1280x720) -> 7 contact sheets in {time.perf_counter() - t_all:.2f}s -> {args.out_dir}")
     return 0
 
 
