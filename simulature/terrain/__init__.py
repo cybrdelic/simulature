@@ -1,4 +1,5 @@
-"""Geomorphology, root-uplift heightfields & watershed creek hydrology."""
+"""Geomorphology, root-uplift heightfields, watershed creek hydrology & cleaved rockfall talus."""
+from simulature.terrain.rockfall import build_cleaved_rock_proto, simulate_rockfall_talus
 from simulature.terrain.uplift_hydrology import (
     UnifiedRootUpliftTerrain,
     build_terrain_water_mesh,
@@ -7,8 +8,13 @@ from simulature.terrain.uplift_hydrology import (
     creek_half_width,
     creek_half_width_vec,
     generate_biome_terrain,
+    generate_tectonic_crust_gpu,
     load_material_tile_pack,
+    simulate_coastal_wave_cut_pde_gpu,
+    simulate_glacial_uvalley_pde_gpu,
     simulate_hydraulic_erosion_gpu,
+    simulate_outer_watershed_terrain,
+    simulate_stratified_cliff_retreat_gpu,
     synthesize_terrain_splat_pbr,
     terrain_height_no_roots,
     terrain_height_no_roots_vec,
@@ -18,14 +24,21 @@ from simulature.terrain.uplift_hydrology import (
 
 __all__ = [
     "UnifiedRootUpliftTerrain",
+    "build_cleaved_rock_proto",
     "build_terrain_water_mesh",
     "creek_center_y",
     "creek_center_y_vec",
     "creek_half_width",
     "creek_half_width_vec",
     "generate_biome_terrain",
+    "generate_tectonic_crust_gpu",
     "load_material_tile_pack",
+    "simulate_coastal_wave_cut_pde_gpu",
+    "simulate_glacial_uvalley_pde_gpu",
     "simulate_hydraulic_erosion_gpu",
+    "simulate_outer_watershed_terrain",
+    "simulate_rockfall_talus",
+    "simulate_stratified_cliff_retreat_gpu",
     "synthesize_terrain_splat_pbr",
     "terrain_height_no_roots",
     "terrain_height_no_roots_vec",

@@ -4,6 +4,8 @@ from simulature.validate.realism_gate import (
     RealismAuditReport,
     audit_3d_lookdev_render,
     audit_surface_realism,
+    audit_terrain_pbr_physics,
+    audit_world_glb_integrity,
     render_validation_scorecard,
 )
 
@@ -15,5 +17,7 @@ __all__ = [
     "RealismAuditReport",
     "audit_3d_lookdev_render",
     "audit_surface_realism",
+    "audit_terrain_pbr_physics",
+    "audit_world_glb_integrity",
     "render_validation_scorecard",
 ]

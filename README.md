@@ -8,28 +8,37 @@ Simulature synthesizes engine-agnostic 2K/4K PBR materials, botanical flora, geo
 
 | Module | Domain | Key Capabilities |
 |---|---|---|
-| `simulature.matter` | Bulk & Surface Material Physics | 3D volumetric wood (`scots_pine`, `white_oak`, `black_walnut`, `sugar_maple` + 3D fungal `spalt_field_3d`), 5 multi-species fracture barks (`ponderosa_pine`, `incense_cedar`, `black_oak`, `white_alder`, `california_fan_palm`), 9 architectural/terrain surfaces, 6 geology & soil simulators (`geology_soils`), 6 masonry/coating/metal/fabric simulators (`masonry_metals`), and zero-dependency OpenUSD (`.usda`) & MaterialX 1.38 (`.mtlx`) export (`export_interop`) |
-| `simulature.flora` | Botanical Morphogenesis | Palubicki-Runions space-colonization + Borchert-Honda pipe-model trees with 3D buttress root flares (`tree_builder`), procedural 4-species botanical foliage atlases & 3D needle/bough prototypes + 3D understory ferns, bunchgrass & shelf-fungi (`foliage`) |
-| `simulature.terrain` | Geomorphology & Hydrology | 8-direction isotropic shallow-water hydraulic & thermal talus GPU erosion, pit-and-mound root uplift, biome-agnostic terrain generators (`yosemite_valley`, `coastal_bluff`, `alpine_cirque`, `alluvial_meander`) & seasonal/snow/wildfire multi-lithology splat PBR (`uplift_hydrology`) |
-| `simulature.ecology` | Coupled Multi-Species Ecology | Decoupled 200-yr 4-species succession + surface wildfire & snag dynamics, 3D GPU multi-hub source-sink Physarum mycelium transport, height-graded bark wildfire pyrolysis & canopy-coupled ground litter (`forest_ecology`, `mycelium`) |
-| `simulature.climate` | Coupled Climate & Weathering | GPU terrain-deflected wind, hydraulic runoff & concave puddle pooling, freeze-thaw/frost rime, wind-drifted snowpack & solar-aspect ablation (`simulate_snowpack_accumulation`), Beer-Lambert optical water PBR (`synthesize_water_pbr`), ODLA 3D moss cushions & coastal salt-spray subflorescence (`weather_fields`) |
-| `simulature.mechanics` | Continuum Fracture & Progressive Wear | Orthotropic Hankinson toughness (`solve_fracture_mechanics`), Bekker-Wong tire ruts with 45% mass-conserving mud berms (`simulate_tire_rut_wear`), 4 continuum fracture modes (`wood_split`, `concrete_spall`, `mud_desiccation`, `rock_exfoliation`), and 4 progressive wear modes (`paint_peel`, `traffic_polish`, `metal_scratch`, `fungal_rot`) |
+| `simulature.matter` | Bulk & Surface Material Physics | Shared GPU continuum/PDE/DEM/ODLA/pyrolysis solvers (`_physics_kernels`), **coupled Zeman FFT-CG + Miehe AT1 Diagonal-PCG phase-field fracture** (`_viscoplastic`), **3-pt DEM contact & Bloore-Domokos curvature-flow abrasion** (`_dem_clasts`), **vectorized ODLA moss & 3D thin-shell PBD leaf litter**, 3D volumetric wood (+ 3D Lotka-Volterra `spalt_field_3d`), **11 multi-species fracture barks** (`bark`), 9 architectural/terrain surfaces, 6 geology/soil + 6 masonry/metal simulators, **18 physics materials** (`geology_physics` [7] + `arch_physics` [11], including gamma-corrected `sierra_granite_2k`), and OpenUSD/MaterialX export (`export_interop`) |
+| `simulature.flora` | Unified Biophysical Flora | **14 unified Hallé-Oldeman architectural tree species** (`tree_builder`: space colonization + Borchert-Honda pipe model + Euler-Bernoulli `E_L` elastica wind bending + antisymmetric crown shyness + phototropic light-gap lean + buttress roots + 18-ray palm skirt + weeping willow top-to-bottom UVs), **12 biophysical non-woody plants** (`botanical_plants`: ribbed/spined saguaro, cladode prickly pear, 137.5° golden-angle agave, 4-variant wind-torn banana & fenestrated monstera, radial-gill toadstools, lianas, cattails, lilies), and **zero-solid-material real-UV biological PBR maps + 4-variant understory** (`foliage`, `botanical_atlases`) |
+| `simulature.terrain` | Geomorphology & Hydrology | **GPU tectonic crust (2D FFT `1/f^(beta+1)` + hillslope roll-off)**, **Glen's Flow Law (`n=3`) glacial U-valley PDE with FFT rock-spur buttresses**, **differential caprock/mudstone scarp retreat PDE**, **wave-energy coastal notching PDE**, **outer watershed surround** (`uplift_hydrology`), **Sutherland-Hodgman cleaved polyhedral rockfall & ballistic talus simulator** (`rockfall`), 8-dir hydraulic erosion, watertight optical water meshes & multi-lithology splat PBR |
+| `simulature.ecology` | Coupled Ecological Biome Engine | **Unified 3D biophysical ecology engine** (`_biophysics.py`, `biome_engine`: Heimsath-Roering creep PDE, 3D voxel Beer-Lambert PAR, conservative Rothermel wildfire, 3D Kirchhoff mycelium, hydrotropic roots, wind-advected dispersal & nurse logs; retired 4 duplicate legacy ecology modules) |
+| `simulature.world` | Real-Scale (`1:1 m`) World Engine | Engine-agnostic `1:1 m` glTF 2.0 (`.glb`) world assembler (`scene_assembler`, `gltf_io`) with `1536²` height-blended ground + **indexed world-space triplanar aperiodic macro-cliffs** (zero Z-fighting overlap band & vertical mineral seepage), `1400 m` horizon ocean ring, cleaved rockfall talus, **100% winter deciduous drop + understory dormancy**, lazy active-only real-UV PBR registration & collision-free 6-perspective cameras (`cameras`, incl. IEEE-754 sky-cloud hash cliff workaround) |
+| `simulature.climate` | Coupled Climate & Weathering | GPU terrain-deflected wind, hydraulic runoff & concave puddle pooling, freeze-thaw/frost rime, **mass-conserving upwind wind-drift + D8 avalanche snowpack** (`simulate_snowpack_accumulation`), Beer-Lambert optical water PBR (`synthesize_water_pbr`), anisotropic downward salt-drip & ODLA moss (`weather_fields`) |
+| `simulature.mechanics` | Continuum Fracture & Progressive Wear | Orthotropic Hankinson toughness (`solve_fracture_mechanics`), Bekker-Wong tire ruts with 45% mass-conserving mud berms (`simulate_tire_rut_wear`), 4 continuum fracture modes (`mud_desiccation` with Kirchhoff edge curl, `rock_exfoliation`, `wood_split`, `concrete_spall`), and 4 progressive wear modes (`paint_peel`, `traffic_polish`, `metal_scratch`, `fungal_rot`) |
 | `simulature.inverse` | Differentiable Photo-to-Physics | PyTorch CUDA inverse continuum + fast Monte-Carlo bicubic steerable Gabor/patch SWD optimizer with Retinex delighting, 2D FFT masonry lattice locking, GGX specular-tail roughness & metallic recovery, phase-coherent upsampling & causal wetness/aging/char counterfactuals (`photo_to_physics`) |
-| `simulature.sensing` | Multi-Modal Robotics/AV Sim-to-Real | 18-class physical sensor synthesizer: static/kinetic friction & hydroplaning, 905 nm & 1550 nm LiDAR (Fresnel puddle dropouts), 77 GHz automotive radar RCS, diurnal day/night LWIR thermal-inertia inversion & 16-bit PCM contact audio `.wav` (`multimodal`) |
-| `simulature.validate` | Quantitative Photorealism Gate | Zero-seam toroidal shift-equivariance, 0.0 3D cut-plane continuity, 2D autocorrelation anti-tiling, 1/f^beta PSD scaling, linear PBR albedo conservation, gradient kurtosis, 3D LookDev audit & diagnostic scorecard PNGs (`realism_gate`, `verify`) |
+| `simulature.sensing` | Multi-Modal Robotics/AV Sim-to-Real | 23-class physical sensor synthesizer: static/kinetic friction & hydroplaning, 905 nm & 1550 nm LiDAR (Fresnel puddle dropouts), 77 GHz automotive radar RCS, diurnal day/night LWIR thermal-inertia inversion & 16-bit PCM contact audio `.wav` (`multimodal`) |
+| `simulature.validate` | Quantitative Photorealism & GLB Gates | Zero-seam toroidal shift-equivariance, 2D autocorrelation anti-tiling, 1/f^beta PSD scaling, linear PBR albedo conservation, **`audit_terrain_pbr_physics`**, **`audit_world_glb_integrity`** (zero-UV primitives, flat solid materials, unused images, size/image MB budgets), and **per-panel `audit_3d_lookdev_render(grid_rc=(2,3))`** (exposure, crush, lower-60% black gash & upper-35% sky seam detectors) |
 
-> **Clean Separation Rule:** Simulature outputs engine-agnostic assets only (`.png`/`.npz`/`.json`/`.wav`/`.glb`).
+> **Clean Separation Rule:** Simulature outputs engine-agnostic assets only (`.png`/`.npz`/`.json`/`.wav`/`.glb`). Zero edits were made to `cybrvybe-engine` (upstream sky-cloud hash bug logged in [docs/engine_bug_reports.md](docs/engine_bug_reports.md)).
 
-## Verified Performance (NVIDIA GeForce RTX 4060 Laptop GPU)
+## Verified Performance & Audits (Phases A–C, NVIDIA GeForce RTX 4060 Laptop GPU)
 
 | Benchmark | Resolution / Size | Time | Quantitative Gate |
 |---|---|---:|---|
-| 15-Suite Multi-Physics GPU Test Suite | 256²–512² across all 9 modules | **~65 s** | **15/15 PASS** (incl. snowpack, water, FFT masonry, USD/MTLX & GGX) |
-| 12 Expanded Geology, Soil, Masonry & Metal Packs | 256² (test) / 1024² (3D LookDev) | **2.1 s / 18 s** | Toroidal `seam=0.67..1.21`, PSD `beta=1.03..2.09` |
-| `matter` 5-Species Native Bark + Mechanics Suite | 512²–1536² | **0.6–2.7 s / species** | `0` circular shift errors, `par > 2x perp` |
-| `climate` Wind + Runoff + Snowpack + Weathering | 256×256 | **0.2–0.4 s** | Concave puddles, wind-drifted snow & coastal salt |
-| `inverse` Photo-to-Physics (Fast Monte-Carlo SWD + FFT) | 160²–224² fit → 512²–1024² bake | **9–28 s** | **99.9%+ loss reduction** + GGX roughness, metallic & causal relighting |
-| Coupled 8-Modality Robotics/AV Digital Twin + RT RGB | 512² sensors + 1280×720 RT + 3 `.wav` | **21–28 s** | Day/night LWIR inversion + LiDAR puddle dropouts |
+| **24-Suite Multi-Physics GPU Test Bench** (`tests/test_multiphysics.py`) | 128²–512² across all 10 modules (incl. Suites 22–24) | **~143 s** (shared GPU) | **24/24 PASS** (Phase-C Suite 24: `4.93 s`, clean GPU) |
+| **Biophysical Flora Studio** (`examples/18_biophysical_flora_3d.py`) | 9 trees + 9 plants, 18 Vulkan 1.3 RT shots (`40.11 MB`) | **222.4 s** (cold atlas rebuild) | `297,728` tris, `0.00%` blown, `0.01%` crush (`passed=True`) |
+| **`yosemite_valley` (summer)** ([sheet](examples/out/living_biomes_6views_3d/yosemite_valley_6views_3d.png)) | 88 m glacial U-valley, `63.78 MB` GLB (`37.49 MB` imgs) | **40.3 s** (+`6.3 s` eco) | `4.07M` tris, `zero_uv=0 flat=0 unused=0`, `terr/glb/render=True`, `0.00%` blown, `0.02%` crush |
+| **`yosemite_valley` (winter)** ([sheet](examples/out/living_biomes_6views_3d/yosemite_valley_winter_6views_3d.png)) | 88 m glacial U-valley, `54.84 MB` GLB (`31.37 MB` imgs) | **43.4 s** (+`6.6 s` eco) | `3.76M` tris, `zero_uv=0 flat=0 unused=0`, `terr/glb/render=True`, `0.00%` blown, `0.00%` crush |
+| **`red_rock_desert` (summer)** ([sheet](examples/out/living_biomes_6views_3d/red_rock_desert_6views_3d.png)) | 88 m Navajo canyon, `43.17 MB` GLB (`24.75 MB` imgs) | **62.8 s** (+`7.6 s` eco) | `1.80M` tris, `zero_uv=0 flat=0 unused=0`, `terr/glb/render=True`, `0.00%` blown, `0.00%` crush |
+| **`coastal_bluff` (summer)** ([sheet](examples/out/living_biomes_6views_3d/coastal_bluff_6views_3d.png)) | 88 m sea bluff + `1400 m` ocean, `51.56 MB` GLB (`29.56 MB` imgs) | **34.6 s** (+`4.6 s` eco) | `3.43M` tris, `zero_uv=0 flat=0 unused=0`, `terr/glb/render=True`, `0.00%` blown, `0.03%` crush |
+| 18 Physics-Simulated Materials (`examples/17_materials_physics_3d.py`) | 1024² (3D RT LookDev, Phase B) | **49.6 s** | `0.00%` blown, `0.02–0.15%` crush (`passed=True`) |
+
+### Remaining Known Limitations
+- The **8 non-flagship biomes** outside `yosemite_valley`, `red_rock_desert`, and `coastal_bluff` still seed `generate_biome_geomorphology` analytically before hydraulic erosion and have not yet been re-rendered under the strict Phase C GLB/render gates.
+- `cybrvybe-engine/shaders/marine_atmosphere.glsl` `skyHash21` lacks `precise` (upstream read-only bug documented in [docs/engine_bug_reports.md](docs/engine_bug_reports.md)); Simulature works around it in `simulature/world/cameras.py` and `gltf_io.py`.
+- On `coastal_bluff` Panel 2 (`Mid-Slope Vista`), the periodic 3-sine `OceanHorizon_1to1` swell normal map produces a faint mid-ocean grazing-angle reflection band (the horizon edge itself is flush at `1400 m`).
+- In `red_rock_desert`, a couple of cleaved sandstone blocks stop partway up the canyon slope (deeply embedded, not floating) when reaching the 90-step rockfall integration cap.
+- Pre-existing periodic/smooth Stage 1 material designs (e.g. `cobblestone_pavers_2k`, `dry_stacked_stone_2k`, `polished_marble_2k`, `brushed_stainless_2k`, `architectural_glass_2k`) still trigger informational Gate 4 periodicity warnings.
 
 ## Quick Start
 
@@ -41,8 +50,15 @@ python -m pip install -e . --no-build-isolation --no-deps
 python -m simulature matter --material suite --out out
 python -m simulature matter --material wood --species sugar_maple --spalting 0.85 --out out/spalted_maple
 
-# Generate architectural, geology/soils, masonry/metals, or all 21 surface suites
+# Generate architectural, geology, masonry, geology_physics, arch_physics, or all 39 surface suites
 python -m simulature surfaces --suite all --res 1024 --out out/surface_suites
+
+# Inspect or synthesize any of the 14 trees & 12 biophysical plants
+python -m simulature flora --list
+python -m simulature flora --species saguaro_cactus
+
+# Run coupled GPU ecological biome simulation for any of the 12 global biomes
+python -m simulature biome --name red_rock_desert --season summer --out out/desert_biome
 
 # Differentiable Photo-to-Physics inverse fit with archetype prior & counterfactuals
 python -m simulature inverse --photo path/to/surface.png --archetype masonry --out out/fitted --wetness 0.25
@@ -50,7 +66,7 @@ python -m simulature inverse --photo path/to/surface.png --archetype masonry --o
 # Export any PBR pack to OpenUSD (.usda) & MaterialX 1.38 (.mtlx) for Unreal/Blender/Houdini/Isaac Sim
 python -m simulature export --pack out/surface_suites --stem copper_verdigris_2k --format all
 
-# Run the 15-suite GPU multi-physics test suite
+# Run the 24-suite GPU multi-physics test suite
 python tests/test_multiphysics.py
 ```
 
@@ -76,12 +92,15 @@ Every Simulature sub-package has self-contained, self-verifying example scripts 
 | 14 | `examples/14_inverse_real_photo_relighting.py` | `simulature.inverse` (3D RT) | 4-archetype lit-photo delighting, FFT masonry & metallic recovery + 3D RT wet/char relighting |
 | 15 | `examples/15_sensing_robotics_av_suite.py` | `simulature.sensing` + `terrain` + `climate` | Synchronized 8-modality Robotics/AV Digital Twin (Vulkan RT RGB + LiDAR + Radar + LWIR + 3 `.wav`) |
 | 16 | `examples/16_biomes_and_seasons_3d.py` | Full Ecosystem Coupling (3D RT) | 4 living 3D biome dioramas + 4 coupled physical seasons (25M effective RT tris: 641 trees/boulders, water & snow) |
+| 17 | `examples/17_materials_physics_3d.py` | `geology_physics` + `arch_physics` (3D RT) | 18 zero-procedural-art physics materials (Hookean basalt, pahoehoe PDE, ODLA moss, pyrolysis cedar, raindrop glass, etc.) |
+| 18 | `examples/18_biophysical_flora_3d.py` | Unified `simulature.flora` (3D RT) | Botanical Studio showcase of all 14 Hallé-Oldeman trees + 12 biophysical cacti, succulents, tropicals, wetlands & fungi |
+| 19 | `examples/19_living_biomes_6views_3d.py` | `ecology` + `world` (78 Vulkan RT views) | 12 global real-scale (`1:1 m`) coupled living biomes (+ winter Yosemite) from 6 views each incl. inside eye-level (`1.65 m`) & ground macro (`0.7 m`) |
 
 ```powershell
 # Run core standalone examples (01..09) and print a PASS/FAIL summary table
 python examples/run_all.py
 
-# Include all Vulkan 1.3 Hardware RT 3D LookDev suites (01..16)
+# Include all Vulkan 1.3 Hardware RT 3D LookDev suites (01..19)
 python examples/run_all.py --with-3d
 
 # Run any individual example and open its generated sheet

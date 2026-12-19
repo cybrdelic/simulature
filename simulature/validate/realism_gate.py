@@ -12,8 +12,11 @@ material purely against objective physical conservation, BRDF reflectance bounds
 """
 from __future__ import annotations
 
+import json
 import math
+import struct
 from dataclasses import dataclass, asdict
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -213,8 +216,200 @@ def audit_surface_realism(
     )
 
 
-def audit_3d_lookdev_render(image_path: Path) -> dict[str, Any]:
-    """3D Render-in-the-Loop LookDev Quality Gate (catches exposure clipping, flat silhouettes & crushed black voids)."""
+def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
+    """Detect straight vertical/horizontal bright-sky directional seams in the upper 35% of a render panel."""
+    ph, pw = panel_rgb.shape[:2]
+    top_h = max(8, int(0.35 * ph))
+    top = panel_rgb[:top_h]
+    luma = 0.2126 * top[..., 0] + 0.7152 * top[..., 1] + 0.0722 * top[..., 2]
+    sky = (luma > 0.45) & ((top[..., 2] - top[..., 0]) > -0.02)
+    if float(sky.mean()) < 0.20 or top_h < 12 or pw < 16:
+        return None
+    # Vertical column discontinuities where both sides are sky pixels
+    sky_v = sky[:, 1:] & sky[:, :-1]
+    dv = np.abs(luma[:, 1:] - luma[:, :-1])
+    for x in range(2, pw - 3):
+        m = sky_v[:, x]
+        n_m = int(m.sum())
+        if n_m < max(10, int(0.18 * top_h)):
+            continue
+        frac_hi = float((dv[m, x] > 0.12).mean())
+        if frac_hi >= 0.25:
+            nb_l = float(np.median(dv[m, x - 2 : x])) if x >= 2 else 0.0
+            nb_r = float(np.median(dv[m, x + 1 : x + 3])) if x + 3 <= pw - 1 else 0.0
+            if max(nb_l, nb_r) < 0.025:
+                return f"V@{x}"
+    # Horizontal row discontinuities where both sides are sky pixels
+    sky_h = sky[1:, :] & sky[:-1, :]
+    dh = np.abs(luma[1:, :] - luma[:-1, :])
+    for y in range(2, top_h - 3):
+        m = sky_h[y, :]
+        n_m = int(m.sum())
+        if n_m < max(16, int(0.20 * pw)):
+            continue
+        frac_hi = float((dh[y, m] > 0.12).mean())
+        if frac_hi >= 0.25:
+            nb_u = float(np.median(dh[y - 2 : y, m])) if y >= 2 else 0.0
+            nb_d = float(np.median(dh[y + 1 : y + 3, m])) if y + 3 <= top_h - 1 else 0.0
+            if max(nb_u, nb_d) < 0.025:
+                return f"H@{y}"
+    return None
+
+
+def audit_terrain_pbr_physics(splat: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Validate physical terrain splat normal direction, finiteness & dielectric linear albedo bounds."""
+    flags: list[str] = []
+    req = ("albedo_lin", "normal_gl", "roughness", "ao")
+    finite = all(np.isfinite(np.asarray(splat[k], dtype=np.float32)).all() for k in req if k in splat)
+    if not finite:
+        flags.append("NON_FINITE_TERRAIN_MAP")
+    nrm = np.asarray(splat["normal_gl"], dtype=np.float32)
+    min_nz = float((nrm[..., 2] * 2.0 - 1.0).min()) if finite and nrm.size > 0 else -1.0
+    alb = np.asarray(splat["albedo_lin"], dtype=np.float32)
+    luma = 0.2126 * alb[..., 0] + 0.7152 * alb[..., 1] + 0.0722 * alb[..., 2]
+    p02 = float(np.quantile(luma, 0.02)) if finite and luma.size > 0 else 0.0
+    p98 = float(np.quantile(luma, 0.98)) if finite and luma.size > 0 else 1.0
+    if min_nz < 0.35:
+        flags.append(f"LOW_NORMAL_Z({min_nz:.3f})")
+    if p02 < 0.012:
+        flags.append(f"ALBEDO_TOO_DARK({p02:.4f})")
+    if p98 > 0.88:
+        flags.append(f"ALBEDO_TOO_BRIGHT({p98:.4f})")
+    return {
+        "min_nz": round(min_nz, 4),
+        "albedo_p02": round(p02, 4),
+        "albedo_p98": round(p98, 4),
+        "finite": bool(finite),
+        "passed": len(flags) == 0,
+        "flags": flags,
+    }
+
+
+def audit_world_glb_integrity(
+    glb_path: Path | str,
+    *,
+    max_mb: float = 80.0,
+    max_images_mb: float = 42.0,
+) -> dict[str, Any]:
+    """Pure-stdlib GLB v2 integrity gate: UVs, flat solid materials, unused images & size budgets."""
+    p = Path(glb_path)
+    raw = p.read_bytes()
+    if len(raw) < 20:
+        return {"passed": False, "flags": ["TRUNCATED_GLB"]}
+    magic, version, _total = struct.unpack_from("<III", raw, 0)
+    if magic != 0x46546C67 or version != 2:
+        return {"passed": False, "flags": ["INVALID_GLB_HEADER"]}
+    j_len, j_type = struct.unpack_from("<II", raw, 12)
+    if j_type != 0x4E4F534A:
+        return {"passed": False, "flags": ["MISSING_JSON_CHUNK"]}
+    gltf = json.loads(raw[20 : 20 + j_len].decode("utf-8"))
+    b_hdr = 20 + j_len
+    bin_data = b""
+    if b_hdr + 8 <= len(raw):
+        b_len, b_type = struct.unpack_from("<II", raw, b_hdr)
+        if b_type == 0x004E4942:
+            bin_data = raw[b_hdr + 8 : b_hdr + 8 + b_len]
+
+    bvs = gltf.get("bufferViews", [])
+    accs = gltf.get("accessors", [])
+    meshes = gltf.get("meshes", [])
+    nodes = gltf.get("nodes", [])
+    materials = gltf.get("materials", [])
+    textures = gltf.get("textures", [])
+    images = gltf.get("images", [])
+
+    used_mesh_ids = sorted({nd["mesh"] for nd in nodes if "mesh" in nd and 0 <= nd["mesh"] < len(meshes)})
+    zero_uv_primitives = 0
+    used_mat_ids: set[int] = set()
+    for mi in used_mesh_ids:
+        for prim in meshes[mi].get("primitives", []):
+            if "material" in prim:
+                used_mat_ids.add(int(prim["material"]))
+            uv_acc_i = prim.get("attributes", {}).get("TEXCOORD_0")
+            if uv_acc_i is None:
+                zero_uv_primitives += 1
+                continue
+            acc = accs[uv_acc_i]
+            bv = bvs[acc["bufferView"]]
+            off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+            cnt = int(acc["count"])
+            if cnt == 0 or off + cnt * 8 > len(bin_data):
+                zero_uv_primitives += 1
+                continue
+            uvs = np.frombuffer(bin_data, dtype=np.float32, count=cnt * 2, offset=off).reshape(cnt, 2)
+            if not np.isfinite(uvs).all() or float(np.abs(uvs).max()) < 1e-6 or (float(np.ptp(uvs[:, 0])) < 1e-5 and float(np.ptp(uvs[:, 1])) < 1e-5):
+                zero_uv_primitives += 1
+
+    used_tex_ids: set[int] = set()
+    def _img_stats(tex_idx: int | None) -> tuple[int, int, float] | None:
+        if tex_idx is None or not (0 <= tex_idx < len(textures)):
+            return None
+        used_tex_ids.add(int(tex_idx))
+        img_idx = textures[tex_idx].get("source")
+        if img_idx is None or not (0 <= img_idx < len(images)):
+            return None
+        bv_i = images[img_idx].get("bufferView")
+        if bv_i is None or not (0 <= bv_i < len(bvs)):
+            return None
+        bv = bvs[bv_i]
+        off = int(bv.get("byteOffset", 0))
+        ln = int(bv["byteLength"])
+        with Image.open(BytesIO(bin_data[off : off + ln])) as im:
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+            return im.width, im.height, float(arr.std())
+
+    solid_flat_materials = 0
+    flat_names: list[str] = []
+    for mat_i in sorted(used_mat_ids):
+        if not (0 <= mat_i < len(materials)):
+            continue
+        mat = materials[mat_i]
+        pbr = mat.get("pbrMetallicRoughness", {})
+        bc = pbr.get("baseColorTexture", {}).get("index")
+        mr = pbr.get("metallicRoughnessTexture", {}).get("index")
+        nm = mat.get("normalTexture", {}).get("index")
+        oc = mat.get("occlusionTexture", {}).get("index")
+        alb_st = _img_stats(bc)
+        nrm_st = _img_stats(nm)
+        _img_stats(mr)
+        _img_stats(oc)
+        if alb_st is not None:
+            aw, ah, astd = alb_st
+            nstd = nrm_st[2] if nrm_st is not None else 0.0
+            if (aw <= 64 and ah <= 64 and astd < 0.5) or (astd < 0.5 and nstd < 0.5):
+                solid_flat_materials += 1
+                flat_names.append(mat.get("name", f"mat_{mat_i}"))
+
+    used_img_ids = {int(textures[ti]["source"]) for ti in used_tex_ids if "source" in textures[ti]}
+    unused_images = max(0, len(images) - len(used_img_ids))
+    size_mb = p.stat().st_size / 1e6
+    images_mb = sum(int(bvs[im["bufferView"]]["byteLength"]) for im in images if "bufferView" in im) / 1e6
+
+    flags: list[str] = []
+    if zero_uv_primitives > 0:
+        flags.append(f"ZERO_UV({zero_uv_primitives})")
+    if solid_flat_materials > 0:
+        flags.append(f"SOLID_FLAT({solid_flat_materials}:{','.join(flat_names[:3])})")
+    if unused_images > 0:
+        flags.append(f"UNUSED_IMAGES({unused_images})")
+    if size_mb > max_mb:
+        flags.append(f"GLB_TOO_LARGE({size_mb:.1f}>{max_mb:.1f}MB)")
+    if images_mb > max_images_mb:
+        flags.append(f"IMAGES_TOO_LARGE({images_mb:.1f}>{max_images_mb:.1f}MB)")
+    return {
+        "glb": p.name,
+        "size_mb": round(size_mb, 2),
+        "images_mb": round(images_mb, 2),
+        "zero_uv_primitives": zero_uv_primitives,
+        "solid_flat_materials": solid_flat_materials,
+        "unused_images": unused_images,
+        "passed": len(flags) == 0,
+        "flags": flags,
+    }
+
+
+def audit_3d_lookdev_render(image_path: Path, *, grid_rc: tuple[int, int] | None = None) -> dict[str, Any]:
+    """3D Render-in-the-Loop LookDev Quality Gate (exposure clipping, flat silhouettes, gashes & sky seams)."""
     im = Image.open(image_path).convert("RGB")
     arr = np.asarray(im, dtype=np.float32) / 255.0
     luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
@@ -224,12 +419,42 @@ def audit_3d_lookdev_render(image_path: Path) -> dict[str, Any]:
     gy = np.abs(luma[1:, :] - luma[:-1, :])
     sharpness = float(np.sqrt((gx * gx).mean() + (gy * gy).mean()))
     flags = []
-    if clip_hi > 0.08:
+    if clip_hi > 0.025:
         flags.append(f"BLOWN_HIGHLIGHTS({clip_hi*100:.1f}%)")
-    if crush_lo > 0.25:
+    if crush_lo > 0.05:
         flags.append(f"CRUSHED_BLACKS({crush_lo*100:.1f}%)")
     if sharpness < 0.012:
         flags.append(f"SOFT_RENDER({sharpness:.4f})")
+
+    if grid_rc is not None:
+        rows, cols = grid_rc
+        ban_h, pad, lbl_h = 42, 10, 28
+        H, W = arr.shape[:2]
+        tw = (W - (cols + 1) * pad) // max(cols, 1)
+        th = (H - ban_h - (rows + 1) * pad) // max(rows, 1) - lbl_h
+        inset = 6
+        for r in range(rows):
+            for c in range(cols):
+                x0 = pad + c * (tw + pad) + inset
+                y0 = ban_h + pad + r * (th + lbl_h + pad) + lbl_h + inset
+                x1 = min(W, pad + c * (tw + pad) + tw - inset)
+                y1 = min(H, ban_h + pad + r * (th + lbl_h + pad) + lbl_h + th - inset)
+                if x1 <= x0 + 8 or y1 <= y0 + 8:
+                    continue
+                crop = arr[y0:y1, x0:x1]
+                pluma = luma[y0:y1, x0:x1]
+                p_hi = float((pluma > 0.985).mean())
+                p_lo = float((pluma < 0.012).mean())
+                if p_hi > 0.025:
+                    flags.append(f"PANEL_{r}_{c}_BLOWN({p_hi*100:.1f}%)")
+                if p_lo > 0.05:
+                    flags.append(f"PANEL_{r}_{c}_CRUSH({p_lo*100:.1f}%)")
+                lo60 = float((pluma[int(0.40 * pluma.shape[0]) :, :] < 0.010).mean())
+                if lo60 > 0.025:
+                    flags.append(f"PANEL_{r}_{c}_BLACK_GASH({lo60*100:.1f}%)")
+                seam = _detect_sky_seam(crop)
+                if seam is not None:
+                    flags.append(f"PANEL_{r}_{c}_SKY_SEAM({seam})")
     return {
         "image": image_path.name,
         "mean_luma": round(float(luma.mean()), 4),

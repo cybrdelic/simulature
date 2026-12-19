@@ -1194,3 +1194,319 @@ def _synthesize_terrain_splat_pbr_impl(
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return out
+
+
+# ---------------------------------------------------------------------------
+# Phase C: Tectonic, Glacial, Stratified-Mesa, Coastal & Outer-Watershed PDEs
+# ---------------------------------------------------------------------------
+
+def generate_tectonic_crust_gpu(
+    nx: int,
+    ny: int,
+    extent_m: float,
+    *,
+    beta: float = 2.15,
+    relief_m: float = 14.0,
+    fault_throw_m: float = 0.0,
+    fault_az_deg: float = 0.0,
+    seed: int = 101,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize tectonic crustal elevation via FFT 1/f^beta spectrum + optional fault throw + lithological hardness."""
+    import torch
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=device).manual_seed(seed)
+    with torch.no_grad():
+        ky = torch.fft.fftfreq(ny, device=device)[:, None] * float(ny)
+        kx = torch.fft.rfftfreq(nx, device=device)[None, :] * float(nx)
+        kr = torch.sqrt(kx * kx + ky * ky).clamp_min(1.0)
+        k_cut = max(3.5, 0.06 * float(min(nx, ny)))
+        amp = kr.pow(-0.5 * (float(beta) + 1.0)) * torch.exp(-((kr / k_cut) ** 2))
+        amp[0, 0] = 0.0
+        phase_r = torch.randn((ny, kx.shape[1]), generator=gen, device=device)
+        phase_i = torch.randn((ny, kx.shape[1]), generator=gen, device=device)
+        spec = torch.complex(phase_r, phase_i) * amp
+        H = torch.fft.irfft2(spec, s=(ny, nx))
+        H = (H - H.mean()) / H.std().clamp_min(1e-4) * (float(relief_m) * 0.16)
+
+        ys = torch.linspace(-0.5 * extent_m, 0.5 * extent_m, ny, device=device)
+        xs = torch.linspace(-0.5 * extent_m, 0.5 * extent_m, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        if abs(fault_throw_m) > 1e-3:
+            az = math.radians(fault_az_deg)
+            dist = X * math.cos(az) + Y * math.sin(az)
+            H = H + float(fault_throw_m) * torch.sigmoid(dist / max(extent_m * 0.08, 2.0))
+
+        # 3D lithological hardness variations (dipping sedimentary/metamorphic resistance strata)
+        dip = 0.08 * X - 0.05 * Y
+        strata = 0.5 + 0.5 * torch.sin((H + dip) * 1.15 + 0.4 * torch.sin(X * 0.14))
+        hardness = (0.45 + 0.55 * strata).clamp(0.25, 1.0)
+        H = H - H.min()
+    return H.cpu().numpy().astype(np.float32), hardness.cpu().numpy().astype(np.float32)
+
+
+def simulate_glacial_uvalley_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    ice_flux: float = 1.0,
+    steps: int = 35,
+    channel_axis: str = "z",
+) -> np.ndarray:
+    """Glen's Flow Law (n=3) glacial valley ice-sheet abrasion carving parabolic U-valleys & steep granite walls."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        # Gently sinuous tectonic valley trunk line seeded by existing crustal lows
+        if channel_axis == "z":
+            c_line = 0.14 * torch.sin(Y * 2.4 + 0.35) - 0.06 * torch.cos(Y * 4.5 - 0.2)
+            d_axis = (X - c_line).abs()
+            slope_tilt = 0.08 * (-Y)
+        else:
+            c_line = 0.14 * torch.sin(X * 2.4 + 0.35)
+            d_axis = (Y - c_line).abs()
+            slope_tilt = 0.08 * (-X)
+
+        # Plane/smooth glaciated valley floor before carving so valley center is a broad lush meadow
+        H = H * (0.28 + 0.72 * torch.sigmoid((d_axis - 0.38) / 0.08))
+        # Deterministic FFT multi-scale rock-spur/buttress modulation field (k in [3..16], beta=2.4)
+        # so glacial walls carve into craggy 3D spurs, ribs & chutes instead of ruler-straight ramps!
+        b_gen = torch.Generator(device=device).manual_seed(4049)
+        ky_b = torch.fft.fftfreq(ny, device=device)[:, None] * float(ny)
+        kx_b = torch.fft.rfftfreq(nx, device=device)[None, :] * float(nx)
+        kr_b = torch.sqrt(kx_b * kx_b + ky_b * ky_b).clamp_min(1.0)
+        b_band = ((kr_b >= 3.0) & (kr_b <= 16.0)).float()
+        amp_b = kr_b.pow(-0.5 * (2.4 + 1.0)) * b_band
+        br = torch.randn((ny, kx_b.shape[1]), generator=b_gen, device=device)
+        bi = torch.randn((ny, kx_b.shape[1]), generator=b_gen, device=device)
+        b_fld = torch.fft.irfft2(torch.complex(br, bi) * amp_b, s=(ny, nx))
+        b_min, b_max = b_fld.min(), b_fld.max()
+        buttress = ((b_fld - b_min) / (b_max - b_min).clamp_min(1e-5)).clamp(0.0, 1.0)
+        # Accumulate glacier ice depth in trunk trough (Glen n=3 basal velocity u_b ~ h_ice^3 * |grad S|^2)
+        h_max_ice = 14.0 * float(ice_flux)
+        valley_well = torch.exp(-(d_axis / 0.36).pow(2.2))
+        for _ in range(max(1, int(steps))):
+            S_bed = H + slope_tilt * 22.0
+            h_ice = (h_max_ice * valley_well * (1.0 - 0.35 * (H - H.min()) / (H.max() - H.min()).clamp_min(1.0))).clamp_min(0.0)
+            S_surf = S_bed + h_ice
+            Sp = F.pad(S_surf[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            gx = (Sp[1:-1, 2:] - Sp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Sp[2:, 1:-1] - Sp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            gmag = torch.sqrt(gx * gx + gy * gy + 1e-6)
+            # Glen's flow law basal sliding abrasion ~ (rho g h_ice |grad S|)^3 * h_ice
+            abr = (0.0028 * (h_ice / max(h_max_ice, 1.0)).pow(1.6) * (0.35 + gmag.pow(1.15))).clamp(0.0, 0.22)
+            # Carve trough floor & steepen headwalls via lateral buttress abrasion + mild smoothing
+            H_sm = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            H = H - abr * (1.0 + 0.8 * valley_well) + 0.04 * (H_sm - H)
+            # Uplift granite flank shoulders sharply along glacial trimline with 3D rock-spur modulation
+            flank = torch.sigmoid((d_axis - 0.54) / 0.075)
+            H = H + 0.38 * flank * (0.78 + 0.44 * buttress) * float(ice_flux)
+
+        # Gentle incised glacial meltwater thalweg along valley center
+        thal = -1.35 * torch.exp(-(d_axis / 0.10).pow(2.2))
+        H = H + thal
+        H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
+def simulate_stratified_cliff_retreat_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    strata_period_m: float = 3.2,
+    caprock_ratio: float = 3.5,
+    steps: int = 45,
+) -> np.ndarray:
+    """Differential caprock/mudstone scarp retreat + talus apron deposition (stepped Navajo mesas/buttes)."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        # Seed central dry arroyo & opposing mesa plateaus from tectonic block + crustal dips
+        arroyo_c = 0.15 * torch.sin(Y * 2.7 + 0.3) - 0.07 * torch.cos(Y * 4.9)
+        d_arr = (X - arroyo_c).abs()
+        plateau = ((d_arr - 0.26) / 0.44).clamp(0.0, 1.0).pow(1.25)
+        H = H * (0.35 + 0.40 * plateau) + 14.5 * plateau - 1.2 * torch.exp(-(d_arr / 0.11).pow(2.2))
+
+        talus = torch.zeros_like(H)
+        period = max(1.0, float(strata_period_m))
+        tan_repose = math.tan(math.radians(33.0)) * dx
+        for _ in range(max(1, int(steps))):
+            # Horizontal-dipping sedimentary strata hardness: resistant sandstone caprock vs soft recessed mudstone
+            dip_z = 0.45 * X - 0.30 * Y
+            st_phase = torch.sin(((H + dip_z) * (2.0 * math.pi / period)))
+            is_cap = torch.sigmoid(st_phase * 4.0)
+            erodibility = 1.0 / (1.0 + (float(caprock_ratio) - 1.0) * is_cap)
+
+            Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            gx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            slope = torch.sqrt(gx * gx + gy * gy + 1e-6)
+            # Soft mudstone retreats rapidly on steep faces, undercutting resistant caprock ledges!
+            retreat = (0.095 * erodibility * slope.clamp(0.0, 2.5)).clamp(0.0, 0.28)
+            H = H - retreat
+            # Eroded debris sloughs downhill conservatively into smooth talus aprons below 33 deg repose
+            talus = talus + retreat * 0.45
+            S = H + talus
+            Sp = F.pad(S[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            nb_min = torch.minimum(
+                torch.minimum(Sp[1:-1, :-2], Sp[1:-1, 2:]),
+                torch.minimum(Sp[:-2, 1:-1], Sp[2:, 1:-1]),
+            )
+            excess = (S - nb_min - tan_repose).clamp_min(0.0)
+            shed = torch.minimum(talus * 0.45, excess * 0.22)
+            talus = talus - shed
+            shed_nb = F.avg_pool2d(F.pad(shed[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            talus = talus + shed_nb * 0.92
+        H_out = H + talus
+        H_out = (H_out - H_out.min()).clamp_min(0.0)
+    return H_out.cpu().numpy().astype(np.float32)
+
+
+def simulate_coastal_wave_cut_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    sea_level_m: float = 2.5,
+    wave_dir: tuple[float, float] = (0.0, 1.0),
+    steps: int = 40,
+) -> np.ndarray:
+    """Wave-energy refraction, headland cliff-toe notching & pocket-cove sand deposition PDE."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        # Gently curving headland coastline from tectonic crust + sea-level drop toward -Y ocean side
+        shore_curve = 0.08 + 0.14 * torch.sin(X * 2.5 + 0.4) - 0.06 * torch.cos(X * 5.2)
+        d_cl = Y - shore_curve
+        bluff = 11.8 * torch.sigmoid(d_cl / 0.085)
+        H = H * 0.42 + bluff + 2.4 * ((d_cl + 0.45) / 0.55).clamp(-0.6, 1.0) * (1.0 - torch.sigmoid(d_cl / 0.085))
+
+        # Wave energy focuses on seaward-facing headlands & deposits suspended sand in sheltered pocket coves
+        wl = max(math.hypot(wave_dir[0], wave_dir[1]), 1e-4)
+        wx, wy = float(wave_dir[0]) / wl, float(wave_dir[1]) / wl
+        for _ in range(max(1, int(steps))):
+            Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            gx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            # Wave-facing shore band around sea_level_m
+            near_sea = torch.exp(-((H - sea_level_m) / 2.2).pow(2))
+            face_wave = (-(gx * wx + gy * wy) / torch.sqrt(gx * gx + gy * gy + 0.15)).clamp(0.0, 1.0)
+            H_sm = F.avg_pool2d(F.pad(H[None, None], (3, 3, 3, 3), mode="replicate"), 7, stride=1)[0, 0]
+            headland = ((H - H_sm) / 1.8).clamp(0.0, 1.0)
+            cove = ((H_sm - H) / 1.8).clamp(0.0, 1.0)
+            notch = 0.065 * near_sea * (0.35 + 0.65 * face_wave) * (0.45 + 0.85 * headland)
+            dep = 0.042 * near_sea * cove
+            H = H - notch + dep
+            # Wave-cut submerged platform grading smoothly seaward
+            subm = torch.sigmoid((sea_level_m - H) * 0.9)
+            H_sub = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            H = H + 0.08 * subm * (H_sub - H)
+
+        H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
+def simulate_outer_watershed_terrain(
+    H_core: np.ndarray,
+    extent_m: float,
+    *,
+    outer_scale: float = 5.5,
+    outer_grid: int = 96,
+    tile_m: float = 6.5,
+    ocean_y: float | None = None,
+    seed: int = 101,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate a coarse outer watershed terrain ring stitched watertightly to `H_core` perimeter (ZERO sin/cos skirt!)."""
+    H_c = np.asarray(H_core, dtype=np.float32)
+    ny, nx = H_c.shape
+    h_med = float(np.median(H_c))
+    outer_ext = extent_m * float(outer_scale)
+    H_out_raw, _ = generate_tectonic_crust_gpu(outer_grid, outer_grid, outer_ext, beta=2.2, relief_m=max(6.0, float(H_c.max() - H_c.min()) * 0.85), seed=seed + 503)
+    H_out_raw = H_out_raw - float(np.median(H_out_raw))
+
+    # Build stitched radial perimeter skirt sampled directly from simulated outer watershed heightfield!
+    half = 0.5 * extent_m
+    xs = np.linspace(-half, half, nx, dtype=np.float32)
+    zs = np.linspace(-half, half, ny, dtype=np.float32)
+    perim_rc = (
+        [(0, i) for i in range(nx - 1)]
+        + [(j, nx - 1) for j in range(ny - 1)]
+        + [(ny - 1, i) for i in range(nx - 1, 0, -1)]
+        + [(j, 0) for j in range(ny - 1, 0, -1)]
+    )
+    M = len(perim_rc)
+    rings_dist = [0.0, 6.0, 16.0, 34.0, 68.0, 135.0, 290.0]
+    n_r = len(rings_dist)
+    P = np.empty((n_r * M, 3), np.float32)
+    U = np.empty((n_r * M, 2), np.float32)
+    C = np.ones((n_r * M, 4), np.float32)
+
+    def _samp_outer(px: float, pz: float) -> float:
+        uu = float(np.clip((px / outer_ext + 0.5) * (outer_grid - 1), 0.0, outer_grid - 1.001))
+        vv = float(np.clip((pz / outer_ext + 0.5) * (outer_grid - 1), 0.0, outer_grid - 1.001))
+        x0, y0 = int(uu), int(vv)
+        fx, fy = uu - x0, vv - y0
+        x1, y1 = min(outer_grid - 1, x0 + 1), min(outer_grid - 1, y0 + 1)
+        return float(
+            (1 - fx) * (1 - fy) * H_out_raw[y0, x0]
+            + fx * (1 - fy) * H_out_raw[y0, x1]
+            + (1 - fx) * fy * H_out_raw[y1, x0]
+            + fx * fy * H_out_raw[y1, x1]
+        )
+
+    for k, (rj, ri) in enumerate(perim_rc):
+        x0 = float(xs[ri]); z0 = float(zs[rj]); y0 = float(H_c[rj, ri])
+        rlen = max(math.hypot(x0, z0), 1e-4)
+        ux, uz = x0 / rlen, z0 / rlen
+        is_sea = (ocean_y is not None and y0 < ocean_y + 0.15)
+        for ri_k, dist in enumerate(rings_dist):
+            dist_use = dist * 5.2 if is_sea else dist
+            px = x0 + ux * dist_use
+            pz = z0 + uz * dist_use
+            if ri_k == 0:
+                py = y0 - 0.02
+            elif is_sea:
+                f = dist / rings_dist[-1]
+                py = min(y0, ocean_y - 0.25) - 18.0 * f
+            else:
+                f = dist / rings_dist[-1]
+                w_blend = min(1.0, dist / 75.0)
+                py_far = y0 * (1.0 - 0.28 * f) + h_med * (0.28 * f) + _samp_outer(px, pz) * (0.45 + 0.40 * f)
+                py = y0 * (1.0 - w_blend) + py_far * w_blend
+            idx = ri_k * M + k
+            P[idx] = [px, py, pz]
+            U[idx] = [px / max(float(tile_m), 0.1), pz / max(float(tile_m), 0.1)]
+            sh = 0.92 - 0.14 * (ri_k / float(n_r - 1))
+            C[idx] = [sh, sh, sh, 1.0]
+
+    tris = []
+    for ri_k in range(n_r - 1):
+        base0 = ri_k * M
+        base1 = (ri_k + 1) * M
+        for k in range(M):
+            kn = (k + 1) % M
+            a0, b0 = base0 + k, base0 + kn
+            c0, d0 = base1 + k, base1 + kn
+            tris.extend([a0, b0, c0, b0, d0, c0])
+    I = np.asarray(tris, np.uint32)
+    return P, U, I, C

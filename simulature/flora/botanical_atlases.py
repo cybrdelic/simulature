@@ -455,68 +455,113 @@ def make_cactus_and_plant_pbr_maps(res: int = 512) -> dict[str, tuple[Image.Imag
     rgh_ag = np.clip(0.52 + 0.16 * np.clip(bloom, 0.0, 1.0) - 0.18 * edge_b, 0.30, 0.82)
     out["agave_cuticle"] = _pack_surface_pbr(alb_ag, h_ag, rgh_ag, normal_strength=5.2)
 
-    # 4. WIND-TORN TROPICAL BANANA PADDLE LEAF ATLAS (RGBA + Normal: thick midrib, fine parallel veins & natural wind splits!)
-    u_c = (xx - 0.5) * 2.0
-    au = np.abs(u_c)
-    # Broad elongated paddle silhouette (v=0 base -> v=1 apex)
-    v_b = 1.0 - yy
-    half_w = 0.90 * (np.maximum(0.0, np.sin(np.clip(v_b, 0.0, 1.0) ** 0.76 * math.pi)) ** 0.58)
-    blade = np.clip((half_w - au) * 42.0, 0.0, 1.0) * np.clip(v_b * 35.0, 0.0, 1.0) * np.clip((1.0 - v_b) * 35.0, 0.0, 1.0)
-    # Anisotropic wind-shear tears slicing cleanly along parallel lateral veins from outer margin inward!
-    vein_coord = v_b * 26.0 - au * 4.5
-    tear_slots = np.zeros_like(blade)
-    for t_v, t_side, t_depth in ((0.28, 1.0, 0.36), (0.44, -1.0, 0.28), (0.58, 1.0, 0.24), (0.71, -1.0, 0.34), (0.83, 1.0, 0.42)):
-        in_side = ((u_c * t_side) > 0.0).astype(np.float32)
-        d_vein = np.abs((v_b - au * (4.5 / 26.0)) - t_v)
-        t_width = 0.012 + 0.018 * np.clip((au - t_depth) / 0.55, 0.0, 1.0)
-        tear = in_side * np.clip((t_width - d_vein) * 90.0, 0.0, 1.0) * np.clip((au - t_depth) * 18.0, 0.0, 1.0)
-        tear_slots = np.maximum(tear_slots, tear)
-    alpha_ban = np.clip(blade * (1.0 - tear_slots), 0.0, 1.0)
-    midrib = np.exp(-((au / np.maximum(0.055 * (1.0 - 0.65 * v_b), 0.015)) ** 2))
-    lat_ribs = (0.5 + 0.5 * np.cos(vein_coord * 2.0 * math.pi)) ** 4.0
-    h_ban = 0.40 + 0.38 * midrib + 0.14 * lat_ribs
-    c_b0 = np.array([0.042, 0.148, 0.026], np.float32)
-    c_b1 = np.array([0.115, 0.245, 0.042], np.float32)
-    c_mid = np.array([0.22, 0.32, 0.078], np.float32)
-    # Subtle dry brown wind-fray right along torn margins
-    tear_edge = np.clip(tear_slots * 2.5, 0.0, 1.0) * (1.0 - tear_slots)
-    alb_ban = c_b0 * (1.0 - v_b[..., None]) + c_b1 * v_b[..., None]
-    alb_ban = alb_ban * (0.90 + 0.16 * lat_ribs[..., None])
-    alb_ban = alb_ban * (1.0 - 0.65 * midrib[..., None]) + c_mid * (0.65 * midrib[..., None])
-    alb_ban = alb_ban * (1.0 - 0.55 * tear_edge[..., None]) + np.array([0.22, 0.14, 0.04], np.float32) * (0.55 * tear_edge[..., None])
-    rgh_ban = np.clip(0.32 + 0.14 * (1.0 - lat_ribs) + 0.25 * tear_edge, 0.24, 0.78)
-    out["banana_leaf"] = _pack_surface_pbr(alb_ban, h_ban, rgh_ban, alpha_01=alpha_ban, normal_strength=6.8)
+    # 4. WIND-TORN TROPICAL BANANA PADDLE LEAF 2x2 MULTI-VARIANT ATLAS (RGBA + Normal: 4 wind-tear variants!)
+    q_res = max(32, res // 2)
+    full_res = 2 * q_res
+    yq = np.linspace(0.0, 1.0, q_res, dtype=np.float32)[:, None]
+    xq = np.linspace(0.0, 1.0, q_res, dtype=np.float32)[None, :]
+    yq, xq = np.broadcast_arrays(yq, xq)
+    u_qc = (xq - 0.5) * 2.0
+    au_q = np.abs(u_qc)
+    v_qb = 1.0 - yq
+    alb_ban_full = np.zeros((full_res, full_res, 3), np.float32)
+    h_ban_full = np.zeros((full_res, full_res), np.float32)
+    rgh_ban_full = np.zeros((full_res, full_res), np.float32)
+    alpha_ban_full = np.zeros((full_res, full_res), np.float32)
+    ban_tear_sets = [
+        ((0.28, 1.0, 0.36), (0.44, -1.0, 0.28), (0.58, 1.0, 0.24), (0.71, -1.0, 0.34), (0.83, 1.0, 0.42)),
+        ((0.22, -1.0, 0.32), (0.38, 1.0, 0.26), (0.52, -1.0, 0.38), (0.67, 1.0, 0.22), (0.80, -1.0, 0.30)),
+        ((0.31, 1.0, 0.42), (0.49, 1.0, 0.28), (0.61, -1.0, 0.22), (0.76, -1.0, 0.35)),
+        ((0.25, -1.0, 0.26), (0.41, -1.0, 0.34), (0.55, 1.0, 0.30), (0.69, -1.0, 0.24), (0.84, 1.0, 0.36)),
+    ]
+    c_b0_base = np.array([0.042, 0.148, 0.026], np.float32)
+    c_b1_base = np.array([0.115, 0.245, 0.042], np.float32)
+    c_mid_base = np.array([0.22, 0.32, 0.078], np.float32)
+    for qi, tset in enumerate(ban_tear_sets):
+        tone = [0.94, 1.02, 1.08, 0.88][qi]
+        half_w_q = 0.88 * (np.maximum(0.0, np.sin(np.clip(v_qb, 0.0, 1.0) ** 0.76 * math.pi)) ** 0.58)
+        blade_q = np.clip((half_w_q - au_q) * 38.0, 0.0, 1.0) * np.clip(v_qb * 30.0, 0.0, 1.0) * np.clip((1.0 - v_qb) * 30.0, 0.0, 1.0)
+        vein_c_q = v_qb * (24.0 + qi * 1.5) - au_q * 4.5
+        tear_q = np.zeros_like(blade_q)
+        for t_v, t_side, t_depth in tset:
+            in_side = ((u_qc * t_side) > 0.0).astype(np.float32)
+            d_vein = np.abs((v_qb - au_q * (4.5 / (24.0 + qi * 1.5))) - t_v)
+            t_width = 0.015 + 0.020 * np.clip((au_q - t_depth) / 0.55, 0.0, 1.0)
+            tear = in_side * np.clip((t_width - d_vein) * 80.0, 0.0, 1.0) * np.clip((au_q - t_depth) * 16.0, 0.0, 1.0)
+            tear_q = np.maximum(tear_q, tear)
+        a_q = np.clip(blade_q * (1.0 - tear_q), 0.0, 1.0)
+        mid_q = np.exp(-((au_q / np.maximum(0.055 * (1.0 - 0.65 * v_qb), 0.015)) ** 2))
+        lat_q = (0.5 + 0.5 * np.cos(vein_c_q * 2.0 * math.pi)) ** 4.0
+        h_q = 0.40 + 0.38 * mid_q + 0.14 * lat_q
+        te_q = np.clip(tear_q * 2.5, 0.0, 1.0) * (1.0 - tear_q)
+        alb_q = (c_b0_base * (1.0 - v_qb[..., None]) + c_b1_base * v_qb[..., None]) * tone
+        alb_q = alb_q * (0.90 + 0.16 * lat_q[..., None])
+        alb_q = alb_q * (1.0 - 0.65 * mid_q[..., None]) + c_mid_base * tone * (0.65 * mid_q[..., None])
+        alb_q = alb_q * (1.0 - 0.55 * te_q[..., None]) + np.array([0.22, 0.14, 0.04], np.float32) * (0.55 * te_q[..., None])
+        rgh_q = np.clip(0.32 + 0.14 * (1.0 - lat_q) + 0.25 * te_q, 0.24, 0.78)
+        ry0, rx0 = (qi // 2) * q_res, (qi % 2) * q_res
+        alb_ban_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = alb_q
+        h_ban_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = h_q
+        rgh_ban_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = rgh_q
+        alpha_ban_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = a_q
+    out["banana_leaf"] = _pack_surface_pbr(alb_ban_full, h_ban_full, rgh_ban_full, alpha_01=alpha_ban_full, normal_strength=6.8)
 
-    # 5. MONSTERA DELICIOSA FENESTRATED LEAF ATLAS (RGBA + Normal: heart blade + programmed developmental lobe splits & oval holes!)
-    vc = (1.0 - yy) * 1.08 - 0.06
-    # Cordate (heart-notched) base -> pointed apex
-    cordate = np.where(vc < 0.22, np.sqrt(np.clip(1.0 - ((vc - 0.22) / 0.22) ** 2, 0.0, 1.0)) * (0.65 + 0.35 * np.clip(au * 3.5, 0.0, 1.0)), 1.0)
-    m_hw = 0.92 * (np.maximum(0.0, np.sin(np.clip(vc, 0.0, 1.0) ** 0.72 * math.pi)) ** 0.68) * cordate
-    m_blade = np.clip((m_hw - au) * 40.0, 0.0, 1.0) * np.clip(vc * 28.0, 0.0, 1.0) * np.clip((1.0 - vc) * 28.0, 0.0, 1.0)
-    # Programmed developmental fenestrations (4 deep symmetrical lobe splits + inner oval perforations!)
-    fen = np.zeros_like(m_blade)
-    for fv, fw, f_start in ((0.24, 0.030, 0.34), (0.42, 0.034, 0.26), (0.60, 0.032, 0.24), (0.76, 0.026, 0.28)):
-        d_f = np.abs((vc - au * 0.24) - fv)
-        split = np.clip((fw - d_f) * 65.0, 0.0, 1.0) * np.clip((au - f_start) * 16.0, 0.0, 1.0)
-        fen = np.maximum(fen, split)
-    for hv, hu, hr_u, hr_v in ((0.33, 0.26, 0.09, 0.042), (0.51, 0.22, 0.085, 0.038), (0.68, 0.18, 0.075, 0.034)):
-        hd = np.sqrt(((au - hu) / hr_u) ** 2 + ((vc - hv) / hr_v) ** 2)
-        fen = np.maximum(fen, np.clip((1.0 - hd) * 12.0, 0.0, 1.0))
-    alpha_mon = np.clip(m_blade * (1.0 - fen), 0.0, 1.0)
-    m_mid = np.exp(-((au / 0.042) ** 2))
-    m_lat = np.zeros_like(m_blade)
-    for pv in (0.16, 0.33, 0.51, 0.68, 0.83):
-        m_lat = np.maximum(m_lat, np.exp(-(((vc - au * 0.24 - pv) / 0.018) ** 2)))
-    h_mon = 0.45 + 0.30 * m_mid + 0.16 * m_lat
-    c_m0 = np.array([0.022, 0.098, 0.024], np.float32)  # rich deep glossy rainforest emerald!
-    c_m1 = np.array([0.052, 0.168, 0.036], np.float32)
-    c_mv = np.array([0.125, 0.245, 0.055], np.float32)
-    alb_mon = c_m0 * (1.0 - vc[..., None].clip(0, 1)) + c_m1 * vc[..., None].clip(0, 1)
-    alb_mon = alb_mon * (1.0 - 0.55 * np.maximum(m_mid, m_lat)[..., None]) + c_mv * (0.55 * np.maximum(m_mid, m_lat)[..., None])
-    rgh_mon = np.clip(0.24 + 0.12 * (1.0 - np.maximum(m_mid, m_lat)), 0.18, 0.52)  # waxy glossy tropical leaf!
-    out["monstera_leaf"] = _pack_surface_pbr(alb_mon, h_mon, rgh_mon, alpha_01=alpha_mon, normal_strength=6.2)
+    # 5. MONSTERA DELICIOSA 2x2 MULTI-VARIANT FENESTRATED LEAF ATLAS (4 distinct split/hole patterns!)
+    vc_q = (1.0 - yq) * 1.08 - 0.06
+    cord_q = np.where(vc_q < 0.22, np.sqrt(np.clip(1.0 - ((vc_q - 0.22) / 0.22) ** 2, 0.0, 1.0)) * (0.65 + 0.35 * np.clip(au_q * 3.5, 0.0, 1.0)), 1.0)
+    alb_mon_full = np.zeros((full_res, full_res, 3), np.float32)
+    h_mon_full = np.zeros((full_res, full_res), np.float32)
+    rgh_mon_full = np.zeros((full_res, full_res), np.float32)
+    alpha_mon_full = np.zeros((full_res, full_res), np.float32)
+    mon_split_sets = [
+        (((0.24, 0.030, 0.34), (0.42, 0.034, 0.26), (0.60, 0.032, 0.24), (0.76, 0.026, 0.28)),
+         ((0.33, 0.26, 0.09, 0.042), (0.51, 0.22, 0.085, 0.038), (0.68, 0.18, 0.075, 0.034))),
+        (((0.21, 0.034, 0.30), (0.39, 0.030, 0.22), (0.56, 0.038, 0.26), (0.73, 0.028, 0.32)),
+         ((0.30, 0.23, 0.08, 0.040), (0.48, 0.25, 0.095, 0.042), (0.66, 0.17, 0.070, 0.032), (0.78, 0.15, 0.060, 0.028))),
+        (((0.27, 0.028, 0.38), (0.46, 0.036, 0.28), (0.64, 0.030, 0.22)),
+         ((0.36, 0.28, 0.095, 0.044), (0.55, 0.21, 0.080, 0.036), (0.71, 0.19, 0.072, 0.032))),
+        (((0.23, 0.032, 0.32), (0.41, 0.036, 0.24), (0.59, 0.028, 0.26), (0.77, 0.030, 0.28)),
+         ((0.32, 0.24, 0.085, 0.038), (0.50, 0.20, 0.075, 0.036))),
+    ]
+    c_m0_base = np.array([0.022, 0.098, 0.024], np.float32)
+    c_m1_base = np.array([0.052, 0.168, 0.036], np.float32)
+    c_mv_base = np.array([0.125, 0.245, 0.055], np.float32)
+    for qi, (splits, holes) in enumerate(mon_split_sets):
+        tone = [0.95, 1.03, 1.09, 0.89][qi]
+        m_hw_q = 0.90 * (np.maximum(0.0, np.sin(np.clip(vc_q, 0.0, 1.0) ** 0.72 * math.pi)) ** 0.68) * cord_q
+        m_bl_q = np.clip((m_hw_q - au_q) * 36.0, 0.0, 1.0) * np.clip(vc_q * 26.0, 0.0, 1.0) * np.clip((1.0 - vc_q) * 26.0, 0.0, 1.0)
+        fen_q = np.zeros_like(m_bl_q)
+        for fv, fw, f_start in splits:
+            d_f = np.abs((vc_q - au_q * 0.24) - fv)
+            fen_q = np.maximum(fen_q, np.clip((fw - d_f) * 60.0, 0.0, 1.0) * np.clip((au_q - f_start) * 14.0, 0.0, 1.0))
+        for hv, hu, hr_u, hr_v in holes:
+            hd = np.sqrt(((au_q - hu) / hr_u) ** 2 + ((vc_q - hv) / hr_v) ** 2)
+            fen_q = np.maximum(fen_q, np.clip((1.0 - hd) * 11.0, 0.0, 1.0))
+        a_mq = np.clip(m_bl_q * (1.0 - fen_q), 0.0, 1.0)
+        m_mid_q = np.exp(-((au_q / 0.042) ** 2))
+        m_lat_q = np.zeros_like(m_bl_q)
+        for pv in (0.16, 0.33, 0.51, 0.68, 0.83):
+            m_lat_q = np.maximum(m_lat_q, np.exp(-(((vc_q - au_q * 0.24 - pv) / 0.018) ** 2)))
+        h_mq = 0.45 + 0.30 * m_mid_q + 0.16 * m_lat_q
+        alb_mq = (c_m0_base * (1.0 - vc_q[..., None].clip(0, 1)) + c_m1_base * vc_q[..., None].clip(0, 1)) * tone
+        v_mx = np.maximum(m_mid_q, m_lat_q)
+        alb_mq = alb_mq * (1.0 - 0.55 * v_mx[..., None]) + c_mv_base * tone * (0.55 * v_mx[..., None])
+        rgh_mq = np.clip(0.24 + 0.12 * (1.0 - v_mx), 0.18, 0.52)
+        ry0, rx0 = (qi // 2) * q_res, (qi % 2) * q_res
+        alb_mon_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = alb_mq
+        h_mon_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = h_mq
+        rgh_mon_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = rgh_mq
+        alpha_mon_full[ry0 : ry0 + q_res, rx0 : rx0 + q_res] = a_mq
+    out["monstera_leaf"] = _pack_surface_pbr(alb_mon_full, h_mon_full, rgh_mon_full, alpha_01=alpha_mon_full, normal_strength=6.2)
 
     # 6. ELEPHANT EAR LEAF ATLAS (dramatic pale-veined velvety cordate Alocasia!)
+    au = np.abs((xx - 0.5) * 2.0)
+    vc = (1.0 - yy) * 1.08 - 0.06
+    cordate = np.where(vc < 0.22, np.sqrt(np.clip(1.0 - ((vc - 0.22) / 0.22) ** 2, 0.0, 1.0)) * (0.65 + 0.35 * np.clip(au * 3.5, 0.0, 1.0)), 1.0)
+    m_mid = np.exp(-((au / 0.042) ** 2))
+    m_lat = np.zeros_like(vc)
+    for pv in (0.16, 0.33, 0.51, 0.68, 0.83):
+        m_lat = np.maximum(m_lat, np.exp(-(((vc - au * 0.24 - pv) / 0.018) ** 2)))
     ee_hw = 0.94 * (np.maximum(0.0, np.sin(np.clip(vc, 0.0, 1.0) ** 0.65 * math.pi)) ** 0.55) * cordate
     ee_hw = ee_hw * (1.0 + 0.045 * np.sin(vc * 22.0))
     alpha_ee = np.clip((ee_hw - au) * 42.0, 0.0, 1.0) * np.clip(vc * 28.0, 0.0, 1.0) * np.clip((1.0 - vc) * 28.0, 0.0, 1.0)
@@ -568,6 +613,145 @@ def make_cactus_and_plant_pbr_maps(res: int = 512) -> dict[str, tuple[Image.Imag
     alb_mu = np.where((yy < 0.5)[..., None], alb_cap, alb_gil)
     rgh_mu = np.where(yy < 0.5, 0.36 + 0.28 * veil_spots, 0.86).astype(np.float32)
     out["mushroom_cap_gills"] = _pack_surface_pbr(alb_mu, h_mu, rgh_mu, normal_strength=5.8)
+
+    # 9. PINE NEEDLE CUTICLE (bright sage-neutral [0.82..0.94] so COLOR_0 preserves exact 6-tier pine hues!)
+    stom = (0.5 + 0.5 * np.cos(xx * 24.0 * math.pi)) ** 2.2
+    keel = np.exp(-(((xx - 0.5) / 0.16) ** 2))
+    wax_n = 0.5 * _n2(36, 10) + 0.5 * _n2(96, 20)
+    h_pn = 0.35 + 0.38 * keel + 0.18 * stom + 0.06 * wax_n
+    alb_pn = np.clip(
+        np.dstack([
+            0.84 + 0.07 * keel + 0.03 * stom + 0.02 * wax_n,
+            0.87 + 0.06 * keel + 0.02 * stom + 0.02 * wax_n,
+            0.82 + 0.06 * keel + 0.03 * stom + 0.02 * wax_n,
+        ]),
+        0.78, 0.96,
+    ).astype(np.float32)
+    rgh_pn = np.clip(0.38 + 0.16 * (1.0 - keel) + 0.08 * np.clip(wax_n, -0.5, 0.5), 0.36, 0.60)
+    out["pine_needle_cuticle"] = _pack_surface_pbr(alb_pn, h_pn, rgh_pn, normal_strength=5.2)
+
+    # 10. WILDFLOWER PETAL PBR (bright ivory [0.88..0.96], delicate radiating veins + micro-papillae sheen!)
+    pv_u = (xx - 0.5) * 2.0
+    p_ang = np.arctan2(np.maximum(yy, 0.04), pv_u)
+    p_vein = (0.5 + 0.5 * np.cos(p_ang * 18.0 + 0.4 * np.sin(yy * 6.0))) ** 3.0
+    pap = 0.6 * _n2(64, 64) + 0.4 * _n2(128, 128)
+    h_pt = 0.45 + 0.30 * p_vein * (1.0 - 0.35 * yy) + 0.10 * pap
+    alb_pt = np.clip(
+        np.dstack([
+            0.90 + 0.05 * p_vein + 0.015 * pap,
+            0.89 + 0.05 * p_vein + 0.015 * pap,
+            0.88 + 0.05 * p_vein + 0.015 * pap,
+        ]),
+        0.84, 0.97,
+    ).astype(np.float32)
+    rgh_pt = np.clip(0.48 + 0.12 * (1.0 - p_vein) + 0.06 * np.clip(pap, -0.5, 0.5), 0.46, 0.66)
+    out["wildflower_petal_pbr"] = _pack_surface_pbr(alb_pt, h_pt, rgh_pt, normal_strength=4.5)
+
+    # 11. PLANT STEM PBR (bright neutral fibrous [0.82..0.93], fibro-vascular ridges + subtle nodal rings!)
+    fib_s = (0.5 + 0.5 * np.cos(xx * 28.0 * math.pi + 0.8 * _n2(16, 48))) ** 1.8
+    node_s = np.exp(-(((np.mod(yy * 3.0, 1.0) - 0.5) / 0.05) ** 2))
+    s_n = 0.55 * _n2(48, 16) + 0.45 * _n2(120, 28)
+    h_st = 0.38 + 0.32 * fib_s + 0.16 * node_s + 0.08 * s_n
+    alb_st = np.clip(
+        np.dstack([
+            0.84 + 0.06 * fib_s + 0.03 * node_s + 0.02 * s_n,
+            0.85 + 0.06 * fib_s + 0.02 * node_s + 0.02 * s_n,
+            0.82 + 0.05 * fib_s + 0.02 * node_s + 0.02 * s_n,
+        ]),
+        0.78, 0.95,
+    ).astype(np.float32)
+    rgh_st = np.clip(0.52 + 0.18 * (1.0 - fib_s) + 0.08 * node_s, 0.48, 0.76)
+    out["plant_stem_pbr"] = _pack_surface_pbr(alb_st, h_st, rgh_st, normal_strength=5.6)
+
+    # 12. CATTAIL VELVET PBR (bright warm-neutral [0.80..0.92], fuzzy Typha seed-down micro-tuft bump!)
+    tuft = 0.50 * _n2(96, 96) + 0.50 * _n2(180, 180)
+    clump = 0.5 + 0.5 * _n2(24, 32)
+    h_ct = 0.50 + 0.28 * np.clip(tuft, -1.2, 1.2) + 0.14 * np.clip(clump, -0.8, 0.8)
+    alb_ct = np.clip(
+        np.dstack([
+            0.84 + 0.06 * np.clip(tuft, -1.0, 1.0) + 0.02 * clump,
+            0.82 + 0.06 * np.clip(tuft, -1.0, 1.0) + 0.02 * clump,
+            0.79 + 0.05 * np.clip(tuft, -1.0, 1.0) + 0.02 * clump,
+        ]),
+        0.75, 0.94,
+    ).astype(np.float32)
+    rgh_ct = np.clip(0.88 + 0.06 * np.clip(tuft, -0.6, 0.6), 0.84, 0.96)
+    out["cattail_velvet_pbr"] = _pack_surface_pbr(alb_ct, h_ct, rgh_ct, normal_strength=7.2)
+
+    # 13. FERN FROND CUTICLE (true-pigment deep Sierra bracken/sword-fern emerald + midrib + veins + sori!)
+    fu = np.abs(xx - 0.5) * 2.0
+    f_mid = np.exp(-((fu / np.maximum(0.085 * (1.0 - 0.6 * yy), 0.02)) ** 2))
+    f_lat = (0.5 + 0.5 * np.cos((yy * 18.0 - fu * 5.0) * math.pi)) ** 3.2
+    sori_v = np.mod(yy * 11.0, 1.0) - 0.5
+    sori_u = np.abs(fu - 0.42)
+    sori = np.exp(-((sori_u / 0.12) ** 2 + (sori_v / 0.16) ** 2)) * np.clip(yy * 3.0, 0.0, 1.0) * np.clip((0.92 - yy) * 4.0, 0.0, 1.0)
+    f_mic = 0.5 * _n2(48, 48) + 0.5 * _n2(110, 110)
+    h_fn = 0.40 + 0.34 * f_mid + 0.18 * f_lat + 0.10 * sori + 0.05 * f_mic
+    c_fn0 = np.array([0.036, 0.098, 0.018], np.float32)
+    c_fn1 = np.array([0.092, 0.195, 0.032], np.float32)
+    c_fnv = np.array([0.145, 0.240, 0.048], np.float32)
+    alb_fn = c_fn0 * (1.0 - yy[..., None]) + c_fn1 * yy[..., None]
+    alb_fn = alb_fn * (0.88 + 0.20 * f_lat[..., None] + 0.08 * np.clip(f_mic, -1.0, 1.0)[..., None])
+    alb_fn = alb_fn * (1.0 - 0.52 * f_mid[..., None]) + c_fnv * (0.52 * f_mid[..., None])
+    rgh_fn = np.clip(0.46 + 0.12 * (1.0 - f_mid) + 0.06 * sori, 0.42, 0.64)
+    out["fern_frond_cuticle"] = _pack_surface_pbr(alb_fn, h_fn, rgh_fn, normal_strength=6.2)
+
+    # 14. GRASS BLADE CUTICLE (true-pigment crisp parallel monocot ridges + emerald chlorophyll gradient!)
+    g_rib = (0.5 + 0.5 * np.cos(xx * 22.0 * math.pi)) ** 2.4
+    g_mid = np.exp(-(((xx - 0.5) / 0.10) ** 2))
+    g_mic = 0.5 * _n2(64, 16) + 0.5 * _n2(140, 28)
+    h_gr = 0.35 + 0.36 * g_rib + 0.22 * g_mid + 0.06 * g_mic
+    c_gr0 = np.array([0.042, 0.098, 0.020], np.float32)
+    c_gr1 = np.array([0.138, 0.215, 0.046], np.float32)
+    alb_gr = (c_gr0 * (1.0 - yy[..., None]) + c_gr1 * yy[..., None]) * (0.86 + 0.22 * g_rib[..., None] + 0.06 * np.clip(g_mic, -1.0, 1.0)[..., None])
+    alb_gr = alb_gr + np.array([0.025, 0.032, 0.008], np.float32) * g_mid[..., None]
+    rgh_gr = np.clip(0.50 + 0.14 * (1.0 - g_mid) + 0.06 * np.clip(g_mic, -0.5, 0.5), 0.46, 0.70)
+    out["grass_blade_cuticle"] = _pack_surface_pbr(alb_gr, h_gr, rgh_gr, normal_strength=5.8)
+
+    # 15. POLYPORE CONK PBR (top half concentric Turkey-Tail rings, bottom half fine porous cream hymenium!)
+    r_top = np.clip(yy * 2.0, 0.0, 1.0)
+    rad_fib = 0.5 + 0.5 * np.cos(xx * 42.0 * math.pi + 1.2 * _n2(24, 12))
+    zone_n = 0.5 * _n2(16, 10) + 0.5 * _n2(36, 20)
+    z_band = np.sin(r_top * 22.0 + 0.8 * zone_n)
+    c_pc_core = np.array([0.13, 0.058, 0.024], np.float32)
+    c_pc_cin  = np.array([0.34, 0.165, 0.062], np.float32)
+    c_pc_och  = np.array([0.52, 0.35, 0.16], np.float32)
+    c_pc_rim  = np.array([0.70, 0.62, 0.46], np.float32)
+    w_cin = np.clip((r_top - 0.18) / 0.28, 0.0, 1.0)
+    w_och = np.clip((0.5 + 0.5 * z_band) * np.clip((r_top - 0.25) / 0.45, 0.0, 1.0), 0.0, 1.0)
+    w_rim = np.clip((r_top - 0.78) / 0.22, 0.0, 1.0)
+    alb_top = c_pc_core * (1.0 - w_cin[..., None]) + c_pc_cin * w_cin[..., None]
+    alb_top = alb_top * (1.0 - 0.58 * w_och[..., None]) + c_pc_och * (0.58 * w_och[..., None])
+    alb_top = alb_top * (1.0 - w_rim[..., None]) + c_pc_rim * w_rim[..., None]
+    alb_top = alb_top * (0.86 + 0.22 * rad_fib[..., None])
+    pores = np.clip(0.5 + 0.5 * np.sin(xx * 140.0 * math.pi) * np.sin(yy * 140.0 * math.pi) + 0.35 * _n2(80, 80), 0.0, 1.0)
+    alb_bot = np.array([0.58, 0.50, 0.36], np.float32) * (0.72 + 0.32 * pores[..., None])
+    is_top_pc = (yy < 0.5)
+    alb_pc = np.where(is_top_pc[..., None], alb_top, alb_bot)
+    h_pc = np.where(is_top_pc, 0.45 + 0.22 * rad_fib + 0.18 * z_band * 0.5, 0.35 + 0.45 * pores).astype(np.float32)
+    rgh_pc = np.where(is_top_pc, 0.60 + 0.18 * (1.0 - w_rim), 0.84 + 0.06 * (1.0 - pores)).astype(np.float32)
+    out["polypore_conk_pbr"] = _pack_surface_pbr(alb_pc, h_pc, rgh_pc, normal_strength=6.4)
+
+    # 16. LILY PAD PBR (waxy Nymphaea emerald, radiating dichotomous palmate veins, umbilicus & bronze rim!)
+    lx = (xx - 0.5) * 2.0
+    ly = (yy - 0.5) * 2.0
+    l_rad = np.sqrt(lx * lx + ly * ly + 1e-6)
+    l_ang = np.arctan2(ly, lx)
+    v_dich = (0.5 + 0.5 * np.cos(l_ang * 14.0 + 0.35 * np.sin(l_rad * 7.0))) ** 5.0
+    v_sub = (0.5 + 0.5 * np.cos(l_ang * 28.0 - 0.25 * np.sin(l_rad * 9.0))) ** 6.0 * np.clip((l_rad - 0.32) * 3.0, 0.0, 1.0)
+    l_vein = np.maximum(v_dich, v_sub * 0.72) * np.clip(l_rad * 4.5, 0.0, 1.0)
+    umb = np.exp(-((l_rad / 0.10) ** 2))
+    rim_blush = np.clip((l_rad - 0.76) / 0.22, 0.0, 1.0)
+    l_mic = 0.5 * _n2(24, 24) + 0.5 * _n2(72, 72)
+    h_lp = 0.42 + 0.34 * l_vein - 0.18 * umb + 0.06 * l_mic
+    c_lp0 = np.array([0.042, 0.142, 0.032], np.float32)
+    c_lpv = np.array([0.115, 0.225, 0.056], np.float32)
+    c_lpr = np.array([0.148, 0.095, 0.058], np.float32)
+    alb_lp = c_lp0 * (0.90 + 0.18 * np.clip(l_mic, -1.0, 1.0)[..., None])
+    alb_lp = alb_lp * (1.0 - 0.55 * l_vein[..., None]) + c_lpv * (0.55 * l_vein[..., None])
+    alb_lp = alb_lp * (1.0 - 0.48 * rim_blush[..., None]) + c_lpr * (0.48 * rim_blush[..., None])
+    rgh_lp = np.clip(0.28 + 0.10 * (1.0 - l_vein) + 0.08 * rim_blush, 0.24, 0.46)
+    out["lily_pad_pbr"] = _pack_surface_pbr(alb_lp, h_lp, rgh_lp, normal_strength=5.4)
 
     return out
 

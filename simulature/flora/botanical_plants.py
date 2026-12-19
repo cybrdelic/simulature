@@ -150,7 +150,7 @@ def _build_spine_clusters(
     n_per_areole: int = 4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build true 3D radiating cactus spine needles at every rib areole cushion (catches golden rim light!)."""
-    sp_p, sp_c, sp_i = [], [], []
+    sp_p, sp_u, sp_c, sp_i = [], [], [], []
     vc = 0
     c_base = np.array([0.46, 0.40, 0.30, 1.0], np.float32)
     c_tip = np.array([0.74, 0.68, 0.55, 1.0], np.float32)
@@ -170,6 +170,7 @@ def _build_spine_clusters(
             p1 = pos + side
             p2 = pos + sdir * slen
             sp_p.extend([p0, p1, p2])
+            sp_u.extend([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]])
             sp_c.extend([c_base, c_base, c_tip])
             sp_i.extend([vc, vc + 1, vc + 2])
             vc += 3
@@ -178,7 +179,7 @@ def _build_spine_clusters(
         return z, z, np.zeros((0, 2), np.float32), np.zeros((0, 4), np.float32), np.zeros((0,), np.uint32)
     P = np.asarray(sp_p, np.float32)
     I = np.asarray(sp_i, np.uint32)
-    return P, _smooth_n(P, I), np.zeros((len(P), 2), np.float32), np.asarray(sp_c, np.float32), I
+    return P, _smooth_n(P, I), np.asarray(sp_u, np.float32), np.asarray(sp_c, np.float32), I
 
 
 def build_saguaro_cactus(*, height_m: float = 4.6, seed: int = 501) -> BiophysicalPlantMesh:
@@ -313,6 +314,7 @@ def build_prickly_pear(*, scale: float = 1.0, seed: int = 502) -> BiophysicalPla
                         ang = (si / float(fns)) * 2.0 * math.pi
                         idx = ri * (fns + 1) + si
                         Pf[idx] = fp0 + f_up * (tv * f_l) + (rf * math.cos(ang) + rf2 * math.sin(ang)) * rr
+                        Uf[idx] = [si / float(fns), tv]
                         Cf[idx] = [0.38 + 0.25 * tv, 0.045 + 0.03 * tv, 0.095 + 0.05 * tv, 1.0]
                 ft = []
                 for ri in range(fnr):
@@ -411,7 +413,8 @@ def build_blue_agave(*, scale: float = 1.0, seed: int = 503) -> BiophysicalPlant
                     tp = np.array([rim_p - b_dir * (t_sz * 0.45), rim_p + b_dir * (t_sz * 0.45), rim_p + td * t_sz], np.float32)
                     ti = np.array([0, 1, 2], np.uint32)
                     tc = np.tile(np.array([[0.22, 0.09, 0.045, 1.0]], np.float32), (3, 1))
-                    tooth_chunks.append((tp, _smooth_n(tp, ti), np.zeros((3, 2), np.float32), tc, ti))
+                    tu = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]], np.float32)
+                    tooth_chunks.append((tp, _smooth_n(tp, ti), tu, tc, ti))
 
         tris = []
         for si in range(n_seg):
@@ -543,9 +546,12 @@ def build_banana_plant(*, height_m: float = 3.2, seed: int = 504) -> Biophysical
         b_up = _norm(np.cross(b_fwd, side_h))
         llen = H * float(rng.uniform(0.46, 0.66))
         lwid = llen * float(rng.uniform(0.30, 0.38))
+        q_ban = (fi + seed) % 4
+        qx_b, qy_b = (q_ban % 2) * 0.5, (q_ban // 2) * 0.5
         leaf_chunks.append(_add_curved_leaf_blade(
             p2, b_fwd, side_h, b_up, llen, lwid,
             droop=0.45 + 0.32 * frac, cup=0.14, nx=6, ny=9,
+            uv_bounds=(qx_b + 0.015, qx_b + 0.485, qy_b + 0.015, qy_b + 0.485),
             tint=(float(rng.uniform(0.88, 1.08)), float(rng.uniform(0.92, 1.12)), float(rng.uniform(0.85, 1.05))),
         ))
     return BiophysicalPlantMesh(
@@ -589,9 +595,16 @@ def build_tropical_understory_plant(species: str, *, scale: float = 1.0, seed: i
         b_up = _norm(np.cross(b_fwd, side_h))
         llen = (0.48 + 0.22 * (1.0 - frac * 0.4)) * scale * (1.0 if is_mon else 1.25)
         lwid = llen * (0.86 if is_mon else 0.78)
+        if is_mon:
+            q_mon = (li + seed) % 4
+            qx_m, qy_m = (q_mon % 2) * 0.5, (q_mon // 2) * 0.5
+            uv_b = (qx_m + 0.015, qx_m + 0.485, qy_m + 0.015, qy_m + 0.485)
+        else:
+            uv_b = (0.02, 0.98, 0.02, 0.98)
         leaf_chunks.append(_add_curved_leaf_blade(
             pts[-1] - b_fwd * (llen * 0.14), b_fwd, side_h, b_up, llen, lwid,
             droop=0.22 + 0.18 * frac, cup=0.16, nx=5, ny=6,
+            uv_bounds=uv_b,
             tint=(float(rng.uniform(0.90, 1.08)), float(rng.uniform(0.92, 1.10)), float(rng.uniform(0.88, 1.06))),
         ))
 
@@ -702,21 +715,23 @@ def build_cattail_reeds(*, scale: float = 1.0, seed: int = 508) -> BiophysicalPl
         ca, sa = math.cos(az), math.sin(az)
         h = float(rng.uniform(0.85, 1.45)) * scale
         droop = float(rng.uniform(0.18, 0.52))
-        pts_p, cols_p, tris_p = [], [], []
+        pts_p, uvs_p, cols_p, tris_p = [], [], [], []
         sx, sz = -sa, ca
         for si in range(6):
             t = si / 5.0
             rr = r0 + h * 0.35 * (t ** 1.65) * droop
             yy = h * (t - 0.24 * (t ** 2.3) * droop)
             w = 0.014 * scale * (1.0 - 0.85 * t)
-            cc = [0.045 + 0.06 * t, 0.115 + 0.09 * t, 0.022 + 0.015 * t, 1.0]
-            pts_p.append([ca * rr - sx * w, max(0.0, yy), sa * rr - sz * w]); cols_p.append(cc)
-            pts_p.append([ca * rr + sx * w, max(0.0, yy), sa * rr + sz * w]); cols_p.append(cc)
+            # Neutral AO vertex colors paired with true-pigment `grass_blade_cuticle`
+            ao_c = 0.78 + 0.26 * t
+            cc = [ao_c, min(1.05, ao_c + 0.02), ao_c * 0.94, 1.0]
+            pts_p.append([ca * rr - sx * w, max(0.0, yy), sa * rr - sz * w]); uvs_p.append([0.0, t]); cols_p.append(cc)
+            pts_p.append([ca * rr + sx * w, max(0.0, yy), sa * rr + sz * w]); uvs_p.append([1.0, t]); cols_p.append(cc)
         for si in range(5):
             a, b = si * 2, si * 2 + 1
             tris_p.extend([a, b, a + 3, a, a + 3, a + 2])
         P = np.asarray(pts_p, np.float32); I = np.asarray(tris_p, np.uint32)
-        blade_chunks.append((P, _smooth_n(P, I), np.zeros((len(P), 2), np.float32), np.asarray(cols_p, np.float32), I))
+        blade_chunks.append((P, _smooth_n(P, I), np.asarray(uvs_p, np.float32), np.asarray(cols_p, np.float32), I))
     # 5 flowering cattail stalks with plush dark cinnamon-brown Typha cylinder heads!
     for ci in range(5):
         az = ci * 1.3 + float(rng.uniform(-0.2, 0.2))
@@ -725,7 +740,7 @@ def build_cattail_reeds(*, scale: float = 1.0, seed: int = 508) -> BiophysicalPl
         lean = float(rng.uniform(0.05, 0.16)) * scale
         ca, sa = math.cos(az), math.sin(az)
         spts = np.array([[ca * r0, -0.04, sa * r0], [ca * (r0 + lean * 0.5), h * 0.55, sa * (r0 + lean * 0.5)], [ca * (r0 + lean), h, sa * (r0 + lean)]], np.float32)
-        blade_chunks.append(_sweep_simple_stem(spts, np.array([0.008, 0.007, 0.005], np.float32) * scale, np.array([0.06, 0.13, 0.025], np.float32), np.array([0.09, 0.16, 0.03], np.float32), n_sides=6))
+        blade_chunks.append(_sweep_simple_stem(spts, np.array([0.008, 0.007, 0.005], np.float32) * scale, np.array([0.82, 0.86, 0.78], np.float32), np.array([0.96, 1.00, 0.88], np.float32), n_sides=6))
         # Velvety sausage head around t=0.74..0.90
         hb = spts[1] * 0.45 + spts[2] * 0.55
         ht = spts[1] * 0.12 + spts[2] * 0.88
@@ -752,17 +767,19 @@ def build_water_lily_pads(*, scale: float = 1.0, seed: int = 509) -> Biophysical
         notch = float(rng.uniform(0.0, 2.0 * math.pi))
         n_arc = 22
         P = [[cx, 0.008, cz]]
-        C = [[0.035, 0.115, 0.028, 1.0]]
+        U = [[0.5, 0.5]]
+        C = [[0.82, 0.84, 0.82, 1.0]]
         I = []
         for ai in range(n_arc + 1):
             a = notch + 0.18 + (ai / float(n_arc)) * (2.0 * math.pi - 0.36)
             lip = 0.012 * scale * (0.5 + 0.5 * math.sin(a * 5.0))
             P.append([cx + math.cos(a) * rad, 0.008 + lip, cz + math.sin(a) * rad])
-            C.append([0.075, 0.175, 0.042, 1.0])
+            U.append([0.5 + 0.46 * math.cos(a), 0.5 + 0.46 * math.sin(a)])
+            C.append([1.0, 1.02, 0.98, 1.0])
         for ai in range(1, n_arc + 1):
             I.extend([0, ai, ai + 1])
         Pa = np.asarray(P, np.float32); Ia = np.asarray(I, np.uint32)
-        pad_chunks.append((Pa, _smooth_n(Pa, Ia), np.zeros((len(Pa), 2), np.float32), np.asarray(C, np.float32), Ia))
+        pad_chunks.append((Pa, _smooth_n(Pa, Ia), np.asarray(U, np.float32), np.asarray(C, np.float32), Ia))
 
     # Multi-layered lotus flower resting in center!
     for ring_i, (n_pet, elev, plen, pwid, col_p) in enumerate((
@@ -779,7 +796,7 @@ def build_water_lily_pads(*, scale: float = 1.0, seed: int = 509) -> Biophysical
     return BiophysicalPlantMesh(
         species="water_lily_pads",
         parts=[
-            ("wetland_foliage", *_merge_chunks(pad_chunks)),
+            ("lily_pad", *_merge_chunks(pad_chunks)),
             ("flower_petals", *_merge_chunks(bloom_chunks)),
         ],
     )
@@ -814,7 +831,7 @@ def build_wildflower_clusters(*, scale: float = 1.0, seed: int = 510) -> Biophys
     return BiophysicalPlantMesh(
         species="wildflower_clusters",
         parts=[
-            ("wetland_foliage", *_merge_chunks(stem_chunks)),
+            ("plant_stem", *_merge_chunks(stem_chunks)),
             ("flower_petals", *_merge_chunks(petal_chunks)),
         ],
     )

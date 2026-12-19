@@ -883,7 +883,7 @@ def build_botanical_bough_prototypes(
     col_cone = np.array([0.102, 0.050, 0.020], np.float32)
 
     for pi, (c_lo, c_hi, aged_prob, has_cones) in enumerate(pine_palettes):
-        bp, bi, bc = [], [], []
+        bp, bi, bc, bu = [], [], [], []
         vc = 0
 
         def add_pine_subtwig(origin: np.ndarray, axis_dir: np.ndarray, length: float, n_fasc: int) -> None:
@@ -901,9 +901,10 @@ def build_botanical_bough_prototypes(
                 f = s / 3.0
                 c_pt = origin + d * (f * length) + u_a * (bend_u * f * f) + v_a * (bend_v * f * f)
                 r_tw = 0.0074 * (1.0 - 0.52 * f)
-                for a in (0.0, 2.0944, 4.1888):
+                for ka, a in enumerate((0.0, 2.0944, 4.1888)):
                     bp.append(c_pt + (u_a * math.cos(a) + v_a * math.sin(a)) * r_tw)
                     bc.append([col_twig[0], col_twig[1], col_twig[2], 1.0])
+                    bu.append([ka / 2.0, f])
                     vc += 1
             for s in range(3):
                 for k_s in range(3):
@@ -940,6 +941,7 @@ def build_botanical_bough_prototypes(
                     p2 = p0 + ndir * n_len + np.array([0.0, 0.0, -0.030], np.float32)
 
                     bp.extend([p0 - p_vec, p0 + p_vec, p1 + p_vec * 0.55, p1 - p_vec * 0.55, p2])
+                    bu.extend([[0.0, 0.0], [1.0, 0.0], [1.0, 0.54], [0.0, 0.54], [0.5, 1.0]])
                     bi.extend([vc, vc + 1, vc + 2, vc, vc + 2, vc + 3, vc + 3, vc + 2, vc + 4])
 
                     if rng.random() < aged_prob and tf < 0.55:
@@ -990,6 +992,7 @@ def build_botanical_bough_prototypes(
                     for k_c in range(6):
                         a_c = k_c * (2.0 * math.pi / 6.0)
                         bp.append(cc + (cu * math.cos(a_c) + cv * math.sin(a_c)) * rad)
+                        bu.append([k_c / 6.0, rf])
                         shade_c = 0.62 + 0.48 * math.sin(rf * math.pi)
                         bc.append([col_cone[0] * shade_c, col_cone[1] * shade_c, col_cone[2] * shade_c, 1.0])
                         vc += 1
@@ -1003,7 +1006,7 @@ def build_botanical_bough_prototypes(
         P_b = sim_to_yup_fn(np.array(bp, np.float32))
         I_b = np.array(bi, np.uint32)
         N_b = compute_smooth_normals_fn(P_b, I_b)
-        U_b = np.zeros((len(P_b), 2), np.float32)
+        U_b = np.array(bu, np.float32)
         mb_pine_boughs[pi].add_chunk(P_b, N_b, U_b, I_b, np.array(bc, np.float32))
 
     # =========================================================================
@@ -1173,7 +1176,8 @@ def build_understory_flora_prototypes(
     out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
     # 1. Sierra Bracken / Sword Fern: slender curved rachis stems + 15 arched, gently V-folded graceful pinna pairs!
-    fp, fc, fi = [], [], []
+    #    Neutral AO/tint vertex colors pair with true-pigment `fern_frond_cuticle` PBR map (zero double-darkening!).
+    fp, fc, fu, fi = [], [], [], []
     vc = 0
     for fi_k in range(11):
         az = fi_k * (2.0 * math.pi / 11.0) + float(rng.uniform(-0.24, 0.24))
@@ -1181,7 +1185,7 @@ def build_understory_flora_prototypes(
         sx, sz = -sa, ca
         flen = float(rng.uniform(0.46, 0.74))
         arch_h = flen * float(rng.uniform(0.42, 0.58))
-        # Central slender green-brown rachis stem
+        # Central slender rachis stem
         n_st = 9
         st_vc = vc
         for si in range(n_st):
@@ -1189,9 +1193,10 @@ def build_understory_flora_prototypes(
             r_c = flen * t
             y_c = arch_h * math.sin(t * math.pi * 0.80) - 0.03 * t * t
             rw = 0.0055 * (1.0 - 0.65 * t)
-            c_st = np.array([0.055 + 0.03 * t, 0.115 + 0.05 * t, 0.020, 1.0], np.float32)
-            fp.append([ca * r_c - sx * rw, max(0.0, y_c), sa * r_c - sz * rw]); fc.append(c_st)
-            fp.append([ca * r_c + sx * rw, max(0.0, y_c), sa * r_c + sz * rw]); fc.append(c_st)
+            c_st = np.array([0.85, 0.78, 0.62, 1.0], np.float32) * (0.85 + 0.15 * t)
+            c_st[3] = 1.0
+            fp.append([ca * r_c - sx * rw, max(0.0, y_c), sa * r_c - sz * rw]); fc.append(c_st); fu.append([0.45, t])
+            fp.append([ca * r_c + sx * rw, max(0.0, y_c), sa * r_c + sz * rw]); fc.append(c_st); fu.append([0.55, t])
             vc += 2
         for si in range(n_st - 1):
             a, b = st_vc + si * 2, st_vc + si * 2 + 1
@@ -1212,11 +1217,13 @@ def build_understory_flora_prototypes(
                 p2 = p0 + np.array([dx * pin_l * 0.78, 0.010 - 0.022 * tf, dz * pin_l * 0.78], np.float32)
                 pt = p0 + np.array([dx * pin_l, -0.018 - 0.028 * tf, dz * pin_l], np.float32)
                 side = np.array([ca * pin_w, 0.006, sa * pin_w], np.float32)
-                c0 = np.array([0.038, 0.098, 0.018, 1.0], np.float32) * (0.80 + 0.32 * tf)
-                cm = np.array([0.072, 0.165, 0.026, 1.0], np.float32) * (0.85 + 0.25 * tf)
-                c1 = np.array([0.115, 0.225, 0.038, 1.0], np.float32)
+                ao_b = 0.78 + 0.14 * tf
+                c0 = np.array([ao_b, ao_b, ao_b, 1.0], np.float32)
+                cm = np.array([min(1.02, ao_b + 0.09), min(1.04, ao_b + 0.10), min(1.02, ao_b + 0.08), 1.0], np.float32)
+                c1 = np.array([1.02, 1.05, 0.98, 1.0], np.float32)
                 fp.extend([p0, p1 - side, p1 + side, p2 - side * 0.65, p2 + side * 0.65, pt])
-                fc.extend([c0, cm, cm, cm * 1.12, cm * 1.12, c1])
+                fu.extend([[0.5, 0.0], [0.05, 0.42], [0.95, 0.42], [0.15, 0.78], [0.85, 0.78], [0.5, 1.0]])
+                fc.extend([c0, cm, cm, cm, cm, c1])
                 fi.extend([
                     vc, vc + 1, vc + 2,
                     vc + 1, vc + 3, vc + 2, vc + 2, vc + 3, vc + 4,
@@ -1225,10 +1232,10 @@ def build_understory_flora_prototypes(
                 vc += 6
     P_f = np.asarray(fp, np.float32)
     I_f = np.asarray(fi, np.uint32)
-    out["bracken_fern"] = (P_f, _smooth_n(P_f, I_f), np.zeros((len(P_f), 2), np.float32), np.asarray(fc, np.float32), I_f)
+    out["bracken_fern"] = (P_f, _smooth_n(P_f, I_f), np.asarray(fu, np.float32), np.asarray(fc, np.float32), I_f)
 
-    # 2. Drooping Sierra Meadow Bunchgrass (44 curved hairline tapering blades, gold-to-emerald chlorophyll)
-    gp, gc, gi = [], [], []
+    # 2. Drooping Sierra Meadow Bunchgrass (44 curved hairline tapering blades paired with `grass_blade_cuticle`)
+    gp, gc, gu, gi = [], [], [], []
     vc = 0
     for bi in range(44):
         az = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -1239,8 +1246,8 @@ def build_understory_flora_prototypes(
         droop = float(rng.uniform(0.55, 1.15))
         bw0 = float(rng.uniform(0.0055, 0.0095))
         is_dry = float(rng.uniform(0.0, 1.0)) > 0.65
-        c_rt = np.array([0.07, 0.055, 0.022, 1.0], np.float32) if is_dry else np.array([0.032, 0.068, 0.016, 1.0], np.float32)
-        c_tp = np.array([0.28, 0.22, 0.095, 1.0], np.float32) if is_dry else np.array([0.14, 0.19, 0.048, 1.0], np.float32)
+        c_rt = np.array([1.10, 0.88, 0.48, 1.0], np.float32) if is_dry else np.array([0.75, 0.78, 0.75, 1.0], np.float32)
+        c_tp = np.array([1.25, 0.98, 0.54, 1.0], np.float32) if is_dry else np.array([1.02, 1.04, 0.96, 1.0], np.float32)
         sx, sz = -sa, ca
         seg = 4
         for si in range(seg):
@@ -1251,11 +1258,13 @@ def build_understory_flora_prototypes(
             c_cur = c_rt * (1.0 - t) + c_tp * t
             gp.append([bx0 + ca * rr - sx * w, max(0.0, yy), bz0 + sa * rr - sz * w])
             gp.append([bx0 + ca * rr + sx * w, max(0.0, yy), bz0 + sa * rr + sz * w])
+            gu.extend([[0.0, t], [1.0, t]])
             gc.extend([c_cur, c_cur])
         # Sharp blade apex tip
         rr_e = blen * (0.35 + 0.65 * droop)
         yy_e = max(0.01, blen * (0.95 - 0.58 * droop))
         gp.append([bx0 + ca * rr_e, yy_e, bz0 + sa * rr_e])
+        gu.append([0.5, 1.0])
         gc.append(c_tp)
         for si in range(seg - 1):
             a, b = vc + si * 2, vc + si * 2 + 1
@@ -1266,10 +1275,10 @@ def build_understory_flora_prototypes(
         vc += seg * 2 + 1
     P_g = np.asarray(gp, np.float32)
     I_g = np.asarray(gi, np.uint32)
-    out["bunchgrass"] = (P_g, _smooth_n(P_g, I_g), np.zeros((len(P_g), 2), np.float32), np.asarray(gc, np.float32), I_g)
+    out["bunchgrass"] = (P_g, _smooth_n(P_g, I_g), np.asarray(gu, np.float32), np.asarray(gc, np.float32), I_g)
 
-    # 3. Saprotrophic Bracket / Woody Polypore Cluster (organic multi-ring concentric zoned ruffled conks!)
-    mp, mc, mi = [], [], []
+    # 3. Saprotrophic Bracket / Woody Polypore Cluster (paired with `polypore_conk_pbr` top/bottom halves!)
+    mp, mc, mu, mi = [], [], [], []
     vc = 0
     for mk in range(7):
         y_off = mk * 0.026 + float(rng.uniform(-0.014, 0.014))
@@ -1278,18 +1287,18 @@ def build_understory_flora_prototypes(
         rad = float(rng.uniform(0.042, 0.105)) * (1.05 - 0.06 * mk)
         thick = rad * 0.22
         n_arc = 14
-        # Concentric Artist's Conk / Turkey-Tail bands: dark mahogany core -> cinnamon zone -> warm cream outer lip!
-        c_core = np.array([0.12, 0.055, 0.022, 1.0], np.float32)
-        c_mid = np.array([0.32, 0.16, 0.065, 1.0], np.float32)
-        c_rim = np.array([0.66, 0.56, 0.40, 1.0], np.float32)
-        c_pore = np.array([0.48, 0.40, 0.28, 1.0], np.float32)
+        # Neutral AO vertex colors paired with concentric zoned Artist's Conk `polypore_conk_pbr`
+        c_core = np.array([0.82, 0.82, 0.82, 1.0], np.float32)
+        c_mid = np.array([0.94, 0.94, 0.94, 1.0], np.float32)
+        c_rim = np.array([1.02, 1.02, 1.02, 1.0], np.float32)
+        c_pore = np.array([0.90, 0.90, 0.88, 1.0], np.float32)
 
-        # Build 3 concentric radial rings (top + bottom porous hymenium) with ruffled undulating margin!
-        c_top = vc; mp.append([0.0, y_off + thick * 0.65, z_lat]); mc.append(c_core); vc += 1
-        c_bot = vc; mp.append([0.0, y_off - thick * 0.35, z_lat]); mc.append(c_pore); vc += 1
+        # Build 3 concentric radial rings (top v in [0.02..0.48], bottom hymenium v in [0.52..0.98])
+        c_top = vc; mp.append([0.0, y_off + thick * 0.65, z_lat]); mc.append(c_core); mu.append([0.5, 0.02]); vc += 1
+        c_bot = vc; mp.append([0.0, y_off - thick * 0.35, z_lat]); mc.append(c_pore); mu.append([0.5, 0.52]); vc += 1
         ring_starts = []
         ring_specs = [
-            (0.42, thick * 0.52, -thick * 0.25, c_core * 1.15, 0.04),
+            (0.42, thick * 0.52, -thick * 0.25, c_core, 0.04),
             (0.76, thick * 0.30, -thick * 0.12, c_mid, 0.10),
             (1.00, thick * 0.06, -thick * 0.04, c_rim, 0.18),
         ]
@@ -1305,8 +1314,8 @@ def build_understory_flora_prototypes(
                 ruffle_y = ruf * thick * math.sin(af * math.pi * 7.0 + mk * 2.3)
                 xx = math.cos(ang) * rr
                 zz = z_lat + math.sin(ang) * rr
-                mp.append([xx, y_off + yt_o * fan + ruffle_y, zz]); mc.append(r_col); vc += 1
-                mp.append([xx, y_off + yb_o * fan + ruffle_y * 0.5, zz]); mc.append(c_pore); vc += 1
+                mp.append([xx, y_off + yt_o * fan + ruffle_y, zz]); mc.append(r_col); mu.append([af, 0.02 + 0.46 * r_f]); vc += 1
+                mp.append([xx, y_off + yb_o * fan + ruffle_y * 0.5, zz]); mc.append(c_pore); mu.append([af, 0.52 + 0.46 * r_f]); vc += 1
         # Stitch inner disk + concentric rings + rounded rim lip
         r0_s = ring_starts[0]
         for ai in range(n_arc):
@@ -1328,7 +1337,24 @@ def build_understory_flora_prototypes(
             mi.extend([t0, b0, t1, t1, b0, b1])
     P_m = np.asarray(mp, np.float32)
     I_m = np.asarray(mi, np.uint32)
-    out["shelf_fungi"] = (P_m, _smooth_n(P_m, I_m), np.zeros((len(P_m), 2), np.float32), np.asarray(mc, np.float32), I_m)
+    out["shelf_fungi"] = (P_m, _smooth_n(P_m, I_m), np.asarray(mu, np.float32), np.asarray(mc, np.float32), I_m)
+    return out
+
+
+def build_understory_flora_variants(
+    seed: int = 710,
+    n_variants: int = 4,
+) -> dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+    """Build `n_variants` distinct real-UV 3D understory meshes per species (`bracken_fern`, `bunchgrass`, `shelf_fungi`)."""
+    out: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {
+        "bracken_fern": [],
+        "bunchgrass": [],
+        "shelf_fungi": [],
+    }
+    for vi in range(max(1, int(n_variants))):
+        vp = build_understory_flora_prototypes(seed=seed + vi * 37)
+        for sp in ("bracken_fern", "bunchgrass", "shelf_fungi"):
+            out[sp].append(vp[sp])
     return out
 
 

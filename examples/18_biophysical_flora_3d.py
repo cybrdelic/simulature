@@ -105,28 +105,34 @@ def main() -> None:
     plant_mats: dict[str, int] = {}
     for key, (alb, nrm, mr) in plant_pbr.items():
         is_alpha = (alb.mode == "RGBA")
-        # Include "Leaf"/"Agave"/"Foliage" in name where backlit translucency applies
-        mname = f"{key}_LeafFoliage" if key in ("banana_leaf", "monstera_leaf", "elephant_ear", "palm_frond", "agave_cuticle") else f"Plant_{key}"
+        # Include "Leaf"/"Foliage" in name where backlit translucency applies
+        mname = (
+            f"{key}_LeafFoliage"
+            if key in ("banana_leaf", "monstera_leaf", "elephant_ear", "palm_frond", "agave_cuticle", "pine_needle_cuticle", "fern_frond_cuticle", "grass_blade_cuticle", "lily_pad_pbr", "wildflower_petal_pbr")
+            else f"Plant_{key}"
+        )
         plant_mats[key] = register_pbr_material(
             materials, images_png, mname, alb, nrm, mr,
             normal_scale=0.95, double_sided=True,
             alpha_mode=("MASK" if is_alpha else None), alpha_cutoff=(0.42 if is_alpha else None),
-            clearcoat=(0.25 if key in ("monstera_leaf", "banana_leaf", "saguaro_cuticle") else None),
+            clearcoat=(0.25 if key in ("monstera_leaf", "banana_leaf", "saguaro_cuticle", "lily_pad_pbr") else None),
             clearcoat_roughness=0.22,
         )
-    # Vertex-colored solid botanical part materials (spines, stems, flowers, reeds, fruit)
-    plant_mats["cactus_spines"]   = _solid("CactusSpines", (245, 240, 225), 145, double_sided=True)
-    plant_mats["cactus_fruit"]    = _solid("CactusFruit", (235, 220, 225), 110)
-    plant_mats["banana_stem"]     = _solid("BananaStem", (235, 240, 225), 165)
-    plant_mats["tropical_stem"]   = _solid("TropicalStem", (235, 245, 230), 150)
-    plant_mats["sagebrush_wood"]  = bark_mats["california_fan_palm"]
+    # Bind every botanical part directly to real biological cuticle/venation/velvet PBR maps (ZERO flat _solid flora!)
+    plant_mats["cactus_spines"]     = plant_mats["plant_stem_pbr"]
+    plant_mats["cactus_fruit"]      = plant_mats["wildflower_petal_pbr"]
+    plant_mats["banana_stem"]       = plant_mats["plant_stem_pbr"]
+    plant_mats["tropical_stem"]     = plant_mats["plant_stem_pbr"]
+    plant_mats["plant_stem"]        = plant_mats["plant_stem_pbr"]
+    plant_mats["sagebrush_wood"]    = bark_mats["california_fan_palm"]
     plant_mats["sagebrush_foliage"] = atlas_mats["sagebrush"]
-    plant_mats["liana_stem"]      = bark_mats["red_mangrove"]
-    plant_mats["liana_foliage"]   = atlas_mats["mangrove"]
-    plant_mats["wetland_foliage"] = _solid("WetlandLeafFoliage", (240, 245, 235), 148, double_sided=True)
-    plant_mats["cattail_head"]    = _solid("CattailHead", (240, 235, 225), 235)
-    plant_mats["flower_petals"]   = _solid("FlowerLeafPetals", (250, 250, 250), 165, double_sided=True)
-    plant_mats["mushroom_stipe"]  = _solid("MushroomStipe", (245, 242, 235), 175)
+    plant_mats["liana_stem"]        = bark_mats["red_mangrove"]
+    plant_mats["liana_foliage"]     = atlas_mats["mangrove"]
+    plant_mats["wetland_foliage"]   = plant_mats["grass_blade_cuticle"]
+    plant_mats["lily_pad"]          = plant_mats["lily_pad_pbr"]
+    plant_mats["cattail_head"]      = plant_mats["cattail_velvet_pbr"]
+    plant_mats["flower_petals"]     = plant_mats["wildflower_petal_pbr"]
+    plant_mats["mushroom_stipe"]    = plant_mats["plant_stem_pbr"]
 
     # Build shared 3D Ada-OMM bough prototypes per global atlas species
     proto_builders: list[MeshBuilder] = []

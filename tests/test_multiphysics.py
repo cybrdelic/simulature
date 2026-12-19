@@ -660,8 +660,12 @@ def test_phase_a_physics_and_geometry_fixes():
     assert len(tr_palm.fol_idx) == 22 * 5 * 18 * 6, f"Expected 18-ray palm match, got idx={len(tr_palm.fol_idx)}"
     w_protos = build_global_bough_prototypes("willow", lambda p: p[:, [0, 2, 1]], lambda p, i: np.tile(np.array([[0, 1, 0]], np.float32), (len(p), 1)))
     wp0, _, wu0, _, _ = w_protos[0]
-    # Note: sim Z is negative downward, mapped to Y in lambda above -> highest vertex (root) must have smaller V than lowest vertex (tip)!
-    assert float(wu0[np.argmax(wp0[:, 1]), 1]) < float(wu0[np.argmin(wp0[:, 1]), 1]), "Willow UVs still inverted!"
+    # Check each 9-vertex weeping sprig individually (different sprigs sample different 2x2 atlas quadrants!):
+    # highest vertex (root, t=0) must have smaller V than lowest vertex (tip, t=1).
+    for s_i in range(len(wp0) // 9):
+        sl_p = wp0[s_i * 9 : (s_i + 1) * 9]
+        sl_u = wu0[s_i * 9 : (s_i + 1) * 9]
+        assert float(sl_u[np.argmax(sl_p[:, 1]), 1]) < float(sl_u[np.argmin(sl_p[:, 1]), 1]), f"Willow sprig {s_i} UVs inverted!"
 
     # 7. Watertight open-ocean water mesh spans exact +/- 0.50 * width_m!
     H_sea = np.linspace(-2.0, 8.0, 64, dtype=np.float32)[:, None].repeat(64, axis=1)
@@ -740,6 +744,164 @@ def test_phase_b_material_physics_kernels():
     print(f"      OK Phase-B kernels in {time.perf_counter() - t0:.2f}s (PF avg={dt_pf:.3f}s, d_hi>0.5={(d_hi>0.5).float().mean()*100:.1f}%, moss/litter Gate 4 OK)")
 
 
+def test_phase_c_geomorphology_rockfall_uvs_and_glb_gate():
+    print("[24/24] Testing Phase-C Geomorphology PDEs, Cleaved Rockfall, Real-UV Flora & GLB/Terrain Gates...")
+    import math
+    from PIL import Image
+    from simulature.flora import (
+        SUPPORTED_BOTANICAL_PLANTS,
+        SUPPORTED_TREE_SPECIES,
+        build_botanical_bough_prototypes,
+        build_botanical_plant,
+        build_global_bough_prototypes,
+        build_species_tree,
+        build_understory_flora_variants,
+        make_cactus_and_plant_pbr_maps,
+    )
+    from simulature.terrain import (
+        build_cleaved_rock_proto,
+        generate_tectonic_crust_gpu,
+        simulate_coastal_wave_cut_pde_gpu,
+        simulate_glacial_uvalley_pde_gpu,
+        simulate_outer_watershed_terrain,
+        simulate_rockfall_talus,
+        simulate_stratified_cliff_retreat_gpu,
+    )
+    from simulature.validate import audit_terrain_pbr_physics, audit_world_glb_integrity
+    from simulature.world.gltf_io import MeshBuilder, register_pbr_material, write_glb
+
+    t0 = time.perf_counter()
+    dx = 88.0 / 127.0
+    # 1. All 5 geomorphology kernels
+    H_cr, hardness = generate_tectonic_crust_gpu(128, 128, 88.0, relief_m=12.0, fault_throw_m=2.4, seed=101)
+    assert np.isfinite(H_cr).all() and float(H_cr.max() - H_cr.min()) > 4.0
+    assert float(hardness.min()) >= 0.24 and float(hardness.max()) <= 1.01
+
+    H_gl = simulate_glacial_uvalley_pde_gpu(H_cr, dx, ice_flux=1.05, steps=35, channel_axis="z")
+    H_ms = simulate_stratified_cliff_retreat_gpu(H_cr, dx, strata_period_m=3.2, caprock_ratio=3.6, steps=45)
+    H_co = simulate_coastal_wave_cut_pde_gpu(H_cr, dx, sea_level_m=2.8, steps=40)
+    def _max_sl(H):
+        gy, gx = np.gradient(H, dx, dx)
+        return float(np.degrees(np.arctan(np.hypot(gx, gy))).max()), np.degrees(np.arctan(np.hypot(gx, gy))).astype(np.float32)
+
+    sl_gl_max, sl_gl = _max_sl(H_gl)
+    sl_ms_max, _ = _max_sl(H_ms)
+    sl_co_max, _ = _max_sl(H_co)
+    for label, H_k, sm in (("glacial", H_gl, sl_gl_max), ("mesa", H_ms, sl_ms_max), ("coastal", H_co, sl_co_max)):
+        assert np.isfinite(H_k).all() and float(H_k.max() - H_k.min()) > 8.0, f"{label} relief low: {H_k.max()-H_k.min():.2f}"
+        assert sm > 32.0, f"{label} max slope {sm:.1f} <= 32 deg"
+    P_o, U_o, I_o, C_o = simulate_outer_watershed_terrain(H_gl, 88.0, tile_m=6.5, seed=101)
+    assert np.isfinite(P_o).all() and len(I_o) > 100 and float(np.ptp(U_o[:, 0])) > 1.0
+
+    # 2. Cleaved rock prototypes (all 4 lithologies) & ballistic rockfall talus
+    for lith in ("granite", "sandstone", "basalt", "glacial_ice"):
+        Pr, Nr, Ur, Ir, _ = build_cleaved_rock_proto(lith, seed=8800)
+        assert len(Ir) >= 12 and np.isfinite(Pr).all() and np.isfinite(Nr).all()
+        nlen = np.linalg.norm(Nr, axis=-1)
+        assert float(np.abs(nlen - 1.0).max()) < 1e-3, f"Non-unit normal on {lith}"
+        assert float(np.ptp(Ur[:, 0])) > 0.1 and float(np.ptp(Ur[:, 1])) > 0.1, f"Degenerate UVs on {lith}"
+    fl_dummy = np.linspace(0.0, 100.0, 128 * 128, dtype=np.float32).reshape(128, 128)
+    wm_dummy = np.zeros_like(H_gl)
+    rocks = simulate_rockfall_talus(H_gl, sl_gl, fl_dummy, wm_dummy, 88.0, n_rocks=40, seed=8800)
+    assert len(rocks) == 40
+    for rk in rocks:
+        assert rk["source_is_channel"] or rk["source_slope_deg"] > 32.0
+        assert np.isfinite(rk["pos"]).all() and np.isfinite(rk["rot"]).all()
+
+    # 3. ZERO all-zero / zero-span UV arrays across ALL 14 trees, ALL boughs, ALL 12 plants & 3x4 understory!
+    def _chk_uv(label: str, U: np.ndarray, idx: np.ndarray):
+        if len(idx) == 0:
+            return
+        u_a = np.asarray(U, dtype=np.float32)
+        assert np.isfinite(u_a).all(), f"Non-finite UVs on {label}"
+        assert float(np.abs(u_a).max()) > 1e-4, f"All-zero UVs on {label}"
+        assert float(np.ptp(u_a[:, 0])) > 1e-4 or float(np.ptp(u_a[:, 1])) > 1e-4, f"Zero-span UVs on {label}"
+
+    for sp in SUPPORTED_TREE_SPECIES:
+        tr = build_species_tree(sp, height_m=8.0, dbh_m=0.40, seed=101)
+        _chk_uv(f"tree:{sp}:wood", tr.wood_uv, tr.wood_idx)
+        if tr.fol_uv is not None and tr.fol_idx is not None:
+            _chk_uv(f"tree:{sp}:fol", tr.fol_uv, tr.fol_idx)
+
+    def _s2y(pts):
+        return np.stack([pts[:, 0], pts[:, 2], -pts[:, 1]], axis=-1).astype(np.float32)
+    def _nrm(P, I):
+        return np.tile(np.array([[0, 1, 0]], np.float32), (len(P), 1))
+
+    p6 = [MeshBuilder(f"P{i}", 0) for i in range(6)]
+    c3 = [MeshBuilder(f"C{i}", 0) for i in range(3)]
+    o3 = [MeshBuilder(f"O{i}", 0) for i in range(3)]
+    a3 = [MeshBuilder(f"A{i}", 0) for i in range(3)]
+    build_botanical_bough_prototypes(p6, c3, o3, a3, _s2y, _nrm, crown_density=1.0)
+    for grp, mbl in (("pine", p6), ("cedar", c3), ("oak", o3), ("alder", a3)):
+        for i, mb in enumerate(mbl):
+            fin = mb.finalize()
+            assert fin is not None
+            _chk_uv(f"bough:{grp}:{i}", fin[2], fin[4])
+    for tag in ("redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove"):
+        for i, (_, _, U, I, _) in enumerate(build_global_bough_prototypes(tag, _s2y, _nrm)):
+            _chk_uv(f"gbough:{tag}:{i}", U, I)
+
+    for psp in SUPPORTED_BOTANICAL_PLANTS:
+        pm = build_botanical_plant(psp, scale=1.0, seed=505)
+        for mk, _, _, U, _, I in pm.parts:
+            _chk_uv(f"plant:{psp}:{mk}", U, I)
+    uvars = build_understory_flora_variants(seed=710, n_variants=4)
+    for sp in ("bracken_fern", "bunchgrass", "shelf_fungi"):
+        assert len(uvars[sp]) == 4
+        for vi, (_, _, U, _, I) in enumerate(uvars[sp]):
+            _chk_uv(f"under:{sp}:{vi}", U, I)
+
+    pbr_all = make_cactus_and_plant_pbr_maps(res=128)
+    expected_new = {
+        "pine_needle_cuticle", "wildflower_petal_pbr", "plant_stem_pbr", "cattail_velvet_pbr",
+        "fern_frond_cuticle", "grass_blade_cuticle", "polypore_conk_pbr", "lily_pad_pbr",
+    }
+    assert expected_new <= set(pbr_all.keys())
+
+    # 4. Terrain PBR physics & GLB integrity gates (positive pass + negative catch!)
+    splat_ok = {
+        "albedo_lin": np.full((32, 32, 3), 0.25, np.float32),
+        "normal_gl": np.dstack([np.full((32, 32), 0.5), np.full((32, 32), 0.5), np.full((32, 32), 0.96)]).astype(np.float32),
+        "roughness": np.full((32, 32), 0.72, np.float32),
+        "ao": np.full((32, 32), 0.85, np.float32),
+    }
+    assert audit_terrain_pbr_physics(splat_ok)["passed"] is True
+    splat_bad = dict(splat_ok, normal_gl=np.full((32, 32, 3), 0.5, np.float32))
+    assert audit_terrain_pbr_physics(splat_bad)["passed"] is False
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        rng = np.random.default_rng(9)
+        tex_ok = Image.fromarray(rng.integers(40, 200, (128, 128, 3), dtype=np.uint8), "RGB")
+        nrm_ok = Image.fromarray(np.dstack([rng.integers(100, 155, (128, 128), dtype=np.uint8), rng.integers(100, 155, (128, 128), dtype=np.uint8), np.full((128, 128), 240, dtype=np.uint8)]), "RGB")
+        mr_ok = Image.fromarray(np.dstack([np.full((128, 128), 220, dtype=np.uint8), rng.integers(120, 210, (128, 128), dtype=np.uint8), np.zeros((128, 128), dtype=np.uint8)]), "RGB")
+        mats_g, imgs_g = [], []
+        m_ok = register_pbr_material(mats_g, imgs_g, "TexturedRock", tex_ok, nrm_ok, mr_ok)
+        Pr, Nr, Ur, Ir, Cr = build_cleaved_rock_proto("granite", seed=1)
+        mb_ok = MeshBuilder("RockOK", m_ok); mb_ok.add_chunk(Pr, Nr, Ur, Ir, Cr)
+        p_ok = tmp / "ok.glb"
+        write_glb([mb_ok], [], [], mats_g, imgs_g, p_ok)
+        g_ok = audit_world_glb_integrity(p_ok)
+        assert g_ok["passed"] is True, f"Valid GLB failed gate: {g_ok}"
+
+        # Negative GLB: zero UVs + solid flat 32x32 material + unused image
+        mats_b, imgs_b = [], []
+        m_flat = register_pbr_material(mats_b, imgs_b, "FlatSolid", Image.new("RGB", (32, 32), (120, 120, 120)), Image.new("RGB", (32, 32), (128, 128, 255)), Image.new("RGB", (32, 32), (255, 180, 0)))
+        imgs_b.append(imgs_b[0])  # unused trailing image
+        mb_b = MeshBuilder("ZeroUV", m_flat)
+        mb_b.add_chunk(Pr, Nr, np.zeros_like(Ur), Ir, Cr)
+        p_bad = tmp / "bad.glb"
+        write_glb([mb_b], [], [], mats_b, imgs_b, p_bad)
+        g_bad = audit_world_glb_integrity(p_bad)
+        assert g_bad["passed"] is False and g_bad["zero_uv_primitives"] == 1 and g_bad["solid_flat_materials"] == 1 and g_bad["unused_images"] == 1, g_bad
+
+    print(
+        f"      OK Phase-C gates verified in {time.perf_counter() - t0:.2f}s "
+        f"(slopes: gl={sl_gl_max:.1f} mesa={sl_ms_max:.1f} coast={sl_co_max:.1f} deg, rocks={len(rocks)})"
+    )
+
+
 if __name__ == "__main__":
     print(f"Simulature v{simulature.__version__} on {torch.cuda.get_device_name() if torch.cuda.is_available() else 'CPU'}")
     test_matter_five_species_wood_spalting_and_mechanics()
@@ -765,4 +927,5 @@ if __name__ == "__main__":
     test_stage3_coupled_ecological_competition()
     test_phase_a_physics_and_geometry_fixes()
     test_phase_b_material_physics_kernels()
-    print("ALL 23 MULTI-PHYSICS VERIFICATION SUITES PASSED!")
+    test_phase_c_geomorphology_rockfall_uvs_and_glb_gate()
+    print("ALL 24 MULTI-PHYSICS VERIFICATION SUITES PASSED!")

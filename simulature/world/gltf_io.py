@@ -83,7 +83,7 @@ def compute_smooth_normals(pos: np.ndarray, idx: np.ndarray) -> np.ndarray:
 
 def png_bytes_from_img(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=3)
+    img.save(buf, format="PNG", compress_level=6)
     return buf.getvalue()
 
 

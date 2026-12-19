@@ -30,7 +30,7 @@ from simulature.flora.botanical_atlases import (
 from simulature.flora.botanical_plants import SUPPORTED_BOTANICAL_PLANTS, build_botanical_plant
 from simulature.flora.foliage import (
     build_botanical_bough_prototypes,
-    build_understory_flora_prototypes,
+    build_understory_flora_variants,
     make_botanical_foliage_atlases,
 )
 from simulature.flora.tree_builder import (
@@ -62,12 +62,19 @@ from simulature.matter import (
     gen_velvet_moss_carpet,
 )
 from simulature.matter.bark import BarkRecipe, generate_bark_pbr
-from simulature.terrain.uplift_hydrology import (
+from simulature.terrain import (
+    build_cleaved_rock_proto,
     build_terrain_water_mesh,
     load_material_tile_pack,
+    simulate_outer_watershed_terrain,
+    simulate_rockfall_talus,
     synthesize_terrain_splat_pbr,
 )
-from simulature.validate import audit_3d_lookdev_render
+from simulature.validate import (
+    audit_3d_lookdev_render,
+    audit_terrain_pbr_physics,
+    audit_world_glb_integrity,
+)
 from simulature.world.cameras import CameraShot, compute_biome_six_views, sample_height_yup
 from simulature.world.gltf_io import (
     WORLD_LIGHTS,
@@ -125,8 +132,30 @@ def ensure_material_pack(cache_dir: Path, stem: str, res: int = 1024) -> Path:
     return cache_dir
 
 
-def _build_terrain_core_1to1(H_m: np.ndarray, extent_m: float, upsample: int = 2) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build smooth high-resolution 1:1 m core terrain mesh (upsampled bicubically so 0.5 m ground macro is smooth!)."""
+def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def _compact_indexed_mesh(
+    P: np.ndarray, N: np.ndarray, U: np.ndarray, C: np.ndarray, tri: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    used, inv = np.unique(tri.reshape(-1), return_inverse=True)
+    return P[used].astype(np.float32), N[used].astype(np.float32), U[used].astype(np.float32), inv.astype(np.uint32), C[used].astype(np.float32)
+
+
+def _build_terrain_core_split_1to1(
+    H_m: np.ndarray,
+    extent_m: float,
+    upsample: int = 2,
+    strata_period_m: float = 3.2,
+    cliff_tile_m: float = 3.6,
+    allow_cliffs: bool = True,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+]:
+    """Split upsampled 1:1 m terrain into watertight `Ground` + triplanar `Cliffs` (zero Z-fighting overlap band!)."""
     ny0, nx0 = H_m.shape
     if upsample > 1:
         nx, ny = nx0 * upsample, ny0 * upsample
@@ -138,80 +167,76 @@ def _build_terrain_core_1to1(H_m: np.ndarray, extent_m: float, upsample: int = 2
     xs = np.linspace(-half, half, nx, dtype=np.float32)
     zs = np.linspace(-half, half, ny, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
-    P = np.stack([X, H_hi, Z], axis=-1).reshape(-1, 3)
-    U = np.stack([(X / extent_m) + 0.5, (Z / extent_m) + 0.5], axis=-1).reshape(-1, 2).astype(np.float32)
-    C = np.ones((len(P), 4), dtype=np.float32)
+    P_full = np.stack([X, H_hi, Z], axis=-1).reshape(-1, 3)
+    U_full = np.stack([(X / extent_m) + 0.5, (Z / extent_m) + 0.5], axis=-1).reshape(-1, 2).astype(np.float32)
+    C_full = np.ones((len(P_full), 4), dtype=np.float32)
     jj, ii = np.meshgrid(np.arange(ny - 1, dtype=np.uint32), np.arange(nx - 1, dtype=np.uint32), indexing="ij")
     a = jj * nx + ii; b = a + 1; c = (jj + 1) * nx + ii; d = c + 1
-    I = np.concatenate([np.stack([a, c, b], axis=-1).reshape(-1, 3), np.stack([b, c, d], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
-    N = compute_smooth_normals(P, I)
-    return P, N, U, I, C
+    I_full = np.concatenate([np.stack([a, c, b], axis=-1).reshape(-1, 3), np.stack([b, c, d], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
+    N_full = compute_smooth_normals(P_full, I_full)
+
+    sl_deg = np.degrees(np.arccos(np.clip(N_full[:, 1], 0.0, 1.0)))
+    tri = I_full.reshape(-1, 3)
+    tri_sl = sl_deg[tri]
+    tri_min = tri_sl.min(axis=1)
+    tri_max = tri_sl.max(axis=1)
+    cliff_mask = (tri_max > 32.0) if allow_cliffs else np.zeros(len(tri), dtype=bool)
+    if not bool(cliff_mask.any()):
+        return (P_full, N_full, U_full, I_full, C_full), None
+
+    gnd_mask = tri_min <= 36.5
+    t_gnd = _smoothstep(32.5, 36.5, sl_deg)
+    P_gnd_grid = P_full - N_full * (0.045 * t_gnd[:, None])
+    gnd_chunk = _compact_indexed_mesh(P_gnd_grid, N_full, U_full, C_full, tri[gnd_mask])
+
+    tri_cl = tri[cliff_mask]
+    t_cl = _smoothstep(32.0, 38.0, sl_deg)
+    bed_h = 0.5 + 0.5 * np.sin(
+        P_full[:, 1] * (2.0 * math.pi / max(strata_period_m, 0.5))
+        + 0.40 * np.sin(P_full[:, 0] * 0.23)
+        + 0.30 * np.cos(P_full[:, 2] * 0.21)
+    )
+    buttress_v = 0.5 + 0.5 * np.sin(
+        P_full[:, 0] * 0.42 + P_full[:, 2] * 0.37 + 0.65 * np.sin(P_full[:, 1] * 0.28)
+    ) * np.cos(P_full[:, 0] * 0.19 - P_full[:, 2] * 0.26)
+    disp_cl = t_cl * (0.05 + 0.08 * bed_h + 0.09 * buttress_v) - (1.0 - t_cl) * 0.035
+    P_cl_grid = (P_full + N_full * disp_cl[:, None]).astype(np.float32)
+    N_cl_grid = compute_smooth_normals(P_cl_grid, tri_cl.reshape(-1))
+
+    # Subtle world-space macro tonal variation (vertical seepage + elevation strata tint)
+    seep_v = 0.88 + 0.12 * np.sin(P_cl_grid[:, 0] * 0.52 + P_cl_grid[:, 2] * 0.48 + 0.35 * np.sin(P_cl_grid[:, 1] * 0.16))
+    strata_t = 0.90 + 0.10 * np.sin(P_cl_grid[:, 1] * 0.72 + 0.4 * np.cos(P_cl_grid[:, 0] * 0.14))
+    shade_cl = np.clip(seep_v * strata_t, 0.76, 1.04).astype(np.float32)
+    C_cl_grid = np.stack([shade_cl, shade_cl * 0.99, shade_cl * 0.97, np.ones_like(shade_cl)], axis=-1).astype(np.float32)
+
+    # Split cliff triangles by dominant horizontal axis into 2 compacted indexed sub-chunks (3x smaller than unshared!)
+    fn_cl = N_cl_grid[tri_cl].mean(axis=1)
+    use_x = np.abs(fn_cl[:, 0]) > np.abs(fn_cl[:, 2])
+    inv_tile = 1.0 / max(cliff_tile_m, 0.25)
+    sub_P, sub_N, sub_U, sub_C, sub_I = [], [], [], [], []
+    v_off = 0
+    for proj_x, mask_p in ((True, use_x), (False, ~use_x)):
+        if not bool(mask_p.any()):
+            continue
+        t_sub = tri_cl[mask_p]
+        U_grid = np.empty((len(P_cl_grid), 2), dtype=np.float32)
+        U_grid[:, 0] = (P_cl_grid[:, 2] if proj_x else P_cl_grid[:, 0]) * inv_tile
+        U_grid[:, 1] = P_cl_grid[:, 1] * inv_tile
+        p_s, n_s, u_s, i_s, c_s = _compact_indexed_mesh(P_cl_grid, N_cl_grid, U_grid, C_cl_grid, t_sub)
+        sub_P.append(p_s); sub_N.append(n_s); sub_U.append(u_s); sub_C.append(c_s); sub_I.append(i_s + np.uint32(v_off))
+        v_off += len(p_s)
+    return gnd_chunk, (np.concatenate(sub_P), np.concatenate(sub_N), np.concatenate(sub_U), np.concatenate(sub_I), np.concatenate(sub_C))
 
 
 def _build_terrain_horizon_skirt(
     H_m: np.ndarray, extent_m: float, tile_m: float = 6.5, ocean_y: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build seamless world-space-tiled distant surround foothills extending 180 m beyond perimeter (ZERO radial streaks!)."""
-    ny, nx = H_m.shape
-    half = 0.5 * extent_m
-    xs = np.linspace(-half, half, nx, dtype=np.float32)
-    zs = np.linspace(-half, half, ny, dtype=np.float32)
-    h_med = float(np.median(H_m))
-
-    perim_rc = (
-        [(0, i) for i in range(nx - 1)]
-        + [(j, nx - 1) for j in range(ny - 1)]
-        + [(ny - 1, i) for i in range(nx - 1, 0, -1)]
-        + [(j, 0) for j in range(ny - 1, 0, -1)]
-    )
-    M = len(perim_rc)
-    rings_dist = [0.0, 14.0, 48.0, 110.0, 195.0]
-    n_r = len(rings_dist)
-    P = np.empty((n_r * M, 3), np.float32)
-    U = np.empty((n_r * M, 2), np.float32)
-    C = np.ones((n_r * M, 4), np.float32)
-
-    for k, (rj, ri) in enumerate(perim_rc):
-        x0 = float(xs[ri]); z0 = float(zs[rj]); y0 = float(H_m[rj, ri])
-        rlen = max(math.hypot(x0, z0), 1e-4)
-        ux, uz = x0 / rlen, z0 / rlen
-        ang = math.atan2(z0, x0)
-        is_sea_edge = (ocean_y is not None and y0 < ocean_y + 0.15)
-        for ri_k, dist in enumerate(rings_dist):
-            px = x0 + ux * dist
-            pz = z0 + uz * dist
-            if ri_k == 0:
-                py = y0 - 0.02
-            elif is_sea_edge:
-                # Ocean-facing perimeter slopes smoothly below open sea seabed so distant ocean reaches the horizon seamlessly!
-                f = dist / rings_dist[-1]
-                py = min(y0, ocean_y - 0.15) - 4.8 * f
-            else:
-                f = dist / rings_dist[-1]
-                # Carry perimeter ridge height naturally outward into distant undulating foothills (NO flat shelf drop-off!)
-                undul = (2.8 * math.sin(ang * 5.0 + 0.6) + 1.8 * math.cos(ang * 9.0 - 0.4) + 1.2 * math.sin(ang * 13.0 + 1.1)) * min(1.0, dist / 45.0)
-                py = y0 * (1.0 - 0.22 * f) + h_med * (0.22 * f) + undul * (0.4 + 0.6 * f)
-            idx = ri_k * M + k
-            P[idx] = [px, py, pz]
-            U[idx] = [px / tile_m, pz / tile_m]
-            shade = 0.92 - 0.14 * (ri_k / float(n_r - 1))
-            C[idx] = [shade, shade, shade, 1.0]
-
-    tris = []
-    for ri_k in range(n_r - 1):
-        base0 = ri_k * M
-        base1 = (ri_k + 1) * M
-        for k in range(M):
-            kn = (k + 1) % M
-            a0, b0 = base0 + k, base0 + kn
-            c0, d0 = base1 + k, base1 + kn
-            tris.extend([a0, b0, c0, b0, d0, c0])
-    I = np.asarray(tris, np.uint32)
+    P, U, I, C = simulate_outer_watershed_terrain(H_m, extent_m, tile_m=tile_m, ocean_y=ocean_y)
     N = compute_smooth_normals(P, I)
     return P, N, U, I, C
 
 
-def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 225.0, wave_tile_m: float = 18.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 1400.0, wave_tile_m: float = 42.0) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build a watertight flat outer ocean sheet stitched flush (`0.05 m` overlap) with periodic wave-tiled UVs."""
     h0 = 0.50 * extent_m - 0.05
     xs = [-outer_r, -h0, h0, outer_r]
@@ -235,45 +260,6 @@ def _build_ocean_horizon_ring(extent_m: float, ocean_y: float, outer_r: float = 
     C = np.asarray(cols, np.float32)
     I = np.asarray(tris, np.uint32)
     return P, N, U, I, C
-
-
-def _build_weathered_boulder_proto(seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build a faceted natural angular geological boulder (1 m nominal radius) with triplanar-friendly spherical UVs."""
-    rng = np.random.default_rng(seed)
-    nu, nv = 22, 14
-    us = np.linspace(0.0, 1.0, nu + 1, dtype=np.float32)
-    vs = np.linspace(0.0, 1.0, nv + 1, dtype=np.float32)
-    U_g, V_g = np.meshgrid(us, vs)
-    phi = U_g * 2.0 * math.pi
-    theta = (V_g * 0.96 + 0.02) * math.pi
-    dx = np.sin(theta) * np.cos(phi)
-    dy = np.cos(theta)
-    dz = np.sin(theta) * np.sin(phi)
-
-    # Cleavage plane flattening + natural triaxial blockiness (zero cartoon smooth spheres!)
-    rad = np.ones_like(dx, dtype=np.float32)
-    for _ in range(7):
-        px, py, pz = rng.normal(0.0, 1.0, 3)
-        pl = max(math.sqrt(px * px + py * py + pz * pz), 1e-4)
-        px /= pl; py /= pl; pz /= pl
-        d_pl = dx * px + dy * py + dz * pz
-        cut = float(rng.uniform(0.68, 0.90))
-        rad = np.minimum(rad, cut / np.maximum(d_pl, 0.35))
-    rad = np.clip(rad, 0.52, 1.18)
-    # Multi-frequency angular rock roughness
-    for k in range(3):
-        fx, fy, fz = rng.uniform(2.0, 6.5, 3)
-        ph = float(rng.uniform(0, 6.28))
-        rad *= 1.0 + 0.075 * np.sin(dx * fx + dy * fy + dz * fz + ph)
-    ax_s = rng.uniform(0.75, 1.28, 3).astype(np.float32)
-    P = np.stack([dx * rad * ax_s[0], dy * rad * ax_s[1] * 0.72, dz * rad * ax_s[2]], axis=-1).reshape(-1, 3).astype(np.float32)
-    UV = np.stack([U_g * 2.0, V_g * 1.5], axis=-1).reshape(-1, 2).astype(np.float32)
-    C = np.ones((len(P), 4), dtype=np.float32)
-    cols = nu + 1
-    jj, ii = np.meshgrid(np.arange(nv, dtype=np.uint32), np.arange(nu, dtype=np.uint32), indexing="ij")
-    a = jj * cols + ii; b = a + 1; c = (jj + 1) * cols + ii; d = c + 1
-    I = np.concatenate([np.stack([a, b, c], axis=-1).reshape(-1, 3), np.stack([b, d, c], axis=-1).reshape(-1, 3)], axis=0).reshape(-1).astype(np.uint32)
-    return P, compute_smooth_normals(P, I), UV, I, C
 
 
 def _build_nurse_log_mesh(
@@ -417,6 +403,98 @@ def _synthesize_urban_street_pbr(tile_packs: dict[str, dict[str, np.ndarray]], r
     return {"albedo_lin": np.clip(alb, 0.0, 0.92), "normal_gl": np.clip(nrm, 0.0, 1.0), "roughness": np.clip(rgh, 0.08, 0.96), "ao": ao}
 
 
+def _sample_periodic_rgb(arr: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    H, W = arr.shape[:2]
+    x = np.mod(u * W, W)
+    y = np.mod(v * H, H)
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    x1 = (x0 + 1) % W
+    y1 = (y0 + 1) % H
+    fx = (x - x0)[..., None].astype(np.float32)
+    fy = (y - y0)[..., None].astype(np.float32)
+    c00 = arr[y0, x0]
+    c10 = arr[y0, x1]
+    c01 = arr[y1, x0]
+    c11 = arr[y1, x1]
+    return (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + (c01 * (1.0 - fx) + c11 * fx) * fy
+
+
+def _synthesize_aperiodic_cliff_pbr(
+    mat_cache: Path, rock_stem: str, biome_name: str, res: int = 768,
+) -> tuple[Image.Image, Image.Image, Image.Image]:
+    """Build a seamless aperiodic macro-cliff PBR pack eliminating small-tile crack-grid wallpaper."""
+    def _load(suffix: str) -> np.ndarray:
+        return np.asarray(Image.open(mat_cache / f"{rock_stem}_{suffix}.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+
+    alb_s = _load("albedo")
+    alb_lin = np.where(alb_s <= 0.04045, alb_s / 12.92, np.power(np.maximum((alb_s + 0.055) / 1.055, 1e-6), 2.4)).astype(np.float32)
+    nrm_src = _load("normal") * 2.0 - 1.0
+    mr_src = _load("mr")
+
+    yy, xx = np.meshgrid(np.linspace(0.0, 1.0, res, endpoint=False, dtype=np.float32), np.linspace(0.0, 1.0, res, endpoint=False, dtype=np.float32), indexing="ij")
+    ang_x = xx * (2.0 * math.pi)
+    ang_y = yy * (2.0 * math.pi)
+    is_strat = any(k in rock_stem for k in ("sandstone", "slickrock", "travertine"))
+
+    # Smooth periodic blend mask (breaks any grid alignment!)
+    w_raw = 0.5 + 0.34 * np.sin(ang_x * 2.0 + 0.4) * np.cos(ang_y * 3.0 - 0.7) + 0.24 * np.sin(ang_x * 5.0 - ang_y * 4.0 + 1.2)
+    w_b = np.clip((w_raw - 0.26) / 0.48, 0.0, 1.0).astype(np.float32)
+    w_b = (w_b * w_b * (3.0 - 2.0 * w_b))[..., None]
+
+    if is_strat:
+        # Preserve horizontal bedding: blend layer A with X-flipped shifted layer B
+        u_a, v_a = xx * 3.0, yy * 3.0
+        u_b, v_b = xx * 5.0 + 0.43, yy * 4.0 + 0.29
+        alb_b_src = alb_lin[:, ::-1, :]
+        nrm_b_src = nrm_src[:, ::-1, :].copy()
+        nrm_b_src[..., 0] = -nrm_b_src[..., 0]
+        mr_b_src = mr_src[:, ::-1, :]
+        alb = _sample_periodic_rgb(alb_lin, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(alb_b_src, u_b, v_b) * w_b
+        nrm = _sample_periodic_rgb(nrm_src, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(nrm_b_src, u_b, v_b) * w_b
+        mr  = _sample_periodic_rgb(mr_src, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(mr_b_src, u_b, v_b) * w_b
+        # Subtle macro horizontal sedimentary color bands (+-12%) + vertical varnish/seepage streaks (-18%)
+        band = 1.0 + 0.12 * (0.6 * np.sin(ang_y * 3.0 + 0.35 * np.sin(ang_x * 2.0)) + 0.4 * np.cos(ang_y * 7.0 - 0.5))
+        streak_n = np.clip(0.5 + 0.5 * (0.55 * np.sin(ang_x * 9.0 + 0.6) + 0.45 * np.sin(ang_x * 19.0 - 1.1)), 0.0, 1.0)
+        streak = 1.0 - 0.18 * (streak_n ** 3.2) * (0.65 + 0.35 * np.cos(ang_y * 2.0 + 0.4))
+        alb = alb * (band * streak)[..., None]
+        mr[..., 1] = np.clip(mr[..., 1] + 0.05 * (1.0 - streak), 0.12, 0.96)
+    else:
+        # Massive plutonic/volcanic rock: blend layer A with 90-deg rotated shifted layer B
+        u_a, v_a = xx * 4.0, yy * 4.0
+        u_b, v_b = xx * 6.0 + 0.37, yy * 6.0 + 0.61
+        alb_b_src = np.rot90(alb_lin, k=1)
+        nrm_b_src = np.rot90(nrm_src, k=1).copy()
+        nx_r = -nrm_b_src[..., 1].copy()
+        ny_r = nrm_b_src[..., 0].copy()
+        nrm_b_src[..., 0] = nx_r
+        nrm_b_src[..., 1] = ny_r
+        mr_b_src = np.rot90(mr_src, k=1)
+        alb = _sample_periodic_rgb(alb_lin, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(alb_b_src, u_b, v_b) * w_b
+        nrm = _sample_periodic_rgb(nrm_src, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(nrm_b_src, u_b, v_b) * w_b
+        mr  = _sample_periodic_rgb(mr_src, u_a, v_a) * (1.0 - w_b) + _sample_periodic_rgb(mr_b_src, u_b, v_b) * w_b
+        # Vertical dark mineral/water seepage streaks + macro exfoliation/lichen tone variation (+-12%)
+        col_n = np.clip(0.5 + 0.5 * (0.45 * np.sin(ang_x * 6.0 + 0.3) + 0.35 * np.sin(ang_x * 13.0 - 0.8) + 0.20 * np.cos(ang_x * 23.0 + 1.5)), 0.0, 1.0)
+        seep = 1.0 - 0.24 * (col_n ** 3.0) * (0.55 + 0.45 * np.sin(ang_y * 2.0 + 0.8 * np.sin(ang_x * 3.0)))
+        exfol = 1.0 + 0.12 * np.sin(ang_x * 2.0 - ang_y * 3.0 + 0.4) * np.cos(ang_y * 2.0 + 0.6)
+        alb = alb * (seep * exfol)[..., None]
+        mr[..., 1] = np.clip(mr[..., 1] + 0.06 * (1.0 - seep), 0.16, 0.96)
+
+    if biome_name == "red_rock_desert":
+        alb = np.clip(alb * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
+    else:
+        alb = np.clip(alb, 0.02, 0.88)
+
+    nlen = np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
+    nrm_u8 = (np.clip(nrm / nlen * 0.5 + 0.5, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    mr_u8 = (np.clip(mr, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+    return (
+        Image.fromarray(lin_to_srgb_u8(alb), mode="RGB"),
+        Image.fromarray(nrm_u8, mode="RGB"),
+        Image.fromarray(mr_u8, mode="RGB"),
+    )
+
+
 def assemble_and_render_biome_world(
     state: BiomeSimState,
     out_dir: Path,
@@ -425,7 +503,7 @@ def assemble_and_render_biome_world(
     render_size: tuple[int, int] = (960, 600),
     spp_overview: int = 14,
     spp_inside: int = 18,
-    tex_res_terrain: int = 4096,
+    tex_res_terrain: int = 1536,
 ) -> dict[str, object]:
     """Assemble a real-scale (1:1 m) simulated BiomeSimState into glTF 2.0 & capture all 6 multi-perspective RT views!"""
     t0 = time.perf_counter()
@@ -485,17 +563,10 @@ def assemble_and_render_biome_world(
         # Path-traced Vulkan RT already computes real canopy shadows; avoid double-darkening albedo!
         terr_alb_lin = np.clip(splat["albedo_lin"], 0.0, 0.90)
 
+    terr_audit = audit_terrain_pbr_physics(splat)
+
     materials: list[dict] = []
     images_png: list[bytes] = []
-
-    def _solid(name: str, rgb: tuple[int, int, int], rgh: int, double_sided: bool = False) -> int:
-        return register_pbr_material(
-            materials, images_png, name,
-            Image.new("RGB", (32, 32), rgb),
-            Image.new("RGB", (32, 32), (128, 128, 255)),
-            Image.new("RGB", (32, 32), (255, rgh, 0)),
-            normal_scale=0.0, double_sided=double_sided,
-        )
 
     # Register Terrain Material
     terr_alb_im = Image.fromarray(lin_to_srgb_u8(terr_alb_lin), mode="RGB")
@@ -507,38 +578,97 @@ def assemble_and_render_biome_world(
     ])
     mat_terrain = register_pbr_material(materials, images_png, f"Terrain_{spec.name}", terr_alb_im, terr_nrm_im, Image.fromarray(terr_mr, "RGB"), normal_scale=1.0)
 
-    # Register Seamless World-Space Tiled Horizon Surround Material (uses snow in winter, warm rock/ground otherwise!)
-    hor_stem = "alpine_snow_crust_2k" if (state.snow_mask is not None and float(state.snow_mask.mean()) > 0.35) else (spec.rock_mat if spec.name == "red_rock_desert" else spec.ground_mat)
-    h_alb_im = Image.open(mat_cache / f"{hor_stem}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    if spec.name == "red_rock_desert":
-        ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
-        ha = np.clip(ha * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
-        h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
-    elif spec.name == "savanna_steppe":
-        ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
-        ha = np.clip(ha * np.array([1.22, 0.98, 0.62], np.float32), 0.0, 0.90)
-        h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
-    h_nrm_im = Image.open(mat_cache / f"{hor_stem}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    h_mr_im  = Image.open(mat_cache / f"{hor_stem}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    mat_horizon = register_pbr_material(materials, images_png, f"TerrainHorizon_{spec.name}", h_alb_im, h_nrm_im, h_mr_im, normal_scale=0.85)
+    # Pre-split terrain into Ground + world-space triplanar Cliffs so mat_cliff is registered ONLY when needed
+    is_strat_rock = any(k in spec.rock_mat for k in ("sandstone", "slickrock", "travertine"))
+    cliff_tile_m = 11.0 if is_strat_rock else 14.0
+    gnd_chunk, cliff_chunk = _build_terrain_core_split_1to1(
+        state.height_m, state.extent_m, upsample=2, strata_period_m=3.2, cliff_tile_m=cliff_tile_m,
+        allow_cliffs=(spec.name != "urban_street_courtyard"),
+    )
+    mat_cliff: int | None = None
+    if cliff_chunk is not None:
+        cl_alb, cl_nrm, cl_mr = _synthesize_aperiodic_cliff_pbr(mat_cache, spec.rock_mat, spec.name, res=768)
+        mat_cliff = register_pbr_material(materials, images_png, f"TerrainCliffs_{spec.rock_mat}", cl_alb, cl_nrm, cl_mr, normal_scale=0.95)
 
-    # Register Boulder Material (direct Simulature CUDA geology pack!)
-    b_alb = Image.open(mat_cache / f"{spec.boulder_mat}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    b_nrm = Image.open(mat_cache / f"{spec.boulder_mat}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    b_mr  = Image.open(mat_cache / f"{spec.boulder_mat}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
-    b_opt = {"ior": 1.309, "transmission": 0.62, "volume_attenuation_color": [0.58, 0.88, 0.98], "volume_attenuation_distance": 0.9, "clearcoat": 0.55} if spec.boulder_mat == "glacial_blue_ice_2k" else {}
-    mat_boulder = register_pbr_material(materials, images_png, f"Boulder_{spec.boulder_mat}", b_alb, b_nrm, b_mr, normal_scale=0.95, **b_opt)
+    # Register Seamless World-Space Tiled Horizon Surround Material (reuse aperiodic mat_cliff when matching!)
+    hor_stem = "alpine_snow_crust_2k" if (state.snow_mask is not None and float(state.snow_mask.mean()) > 0.35) else (spec.rock_mat if spec.name in ("red_rock_desert", "yosemite_valley") else spec.ground_mat)
+    if mat_cliff is not None and hor_stem == spec.rock_mat:
+        mat_horizon = mat_cliff
+        hor_tile_m = cliff_tile_m
+    else:
+        hor_tile_m = 4.5
+        h_alb_im = Image.open(mat_cache / f"{hor_stem}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        if spec.name == "red_rock_desert":
+            ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
+            ha = np.clip(ha * 0.78 + np.array([0.085, 0.038, 0.020], np.float32), 0.04, 0.88)
+            h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
+        elif spec.name == "savanna_steppe":
+            ha = (np.asarray(h_alb_im, np.float32) / 255.0) ** 2.2
+            ha = np.clip(ha * np.array([1.22, 0.98, 0.62], np.float32), 0.0, 0.90)
+            h_alb_im = Image.fromarray(lin_to_srgb_u8(ha), "RGB")
+        h_nrm_im = Image.open(mat_cache / f"{hor_stem}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        h_mr_im  = Image.open(mat_cache / f"{hor_stem}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        mat_horizon = register_pbr_material(materials, images_png, f"TerrainHorizon_{spec.name}", h_alb_im, h_nrm_im, h_mr_im, normal_scale=0.85)
+
+    # Pre-compute rockfall talus placements and register crisp 512x512 boulder rock grain directly
+    rock_placements = (
+        simulate_rockfall_talus(
+            state.height_m, state.slope_deg, state.flow_accum, state.water_mask, state.extent_m,
+            n_rocks=65, seed=8800,
+        )
+        if spec.name != "urban_street_courtyard"
+        else []
+    )
+    mat_boulder: int | None = None
+    if rock_placements:
+        b_alb = Image.open(mat_cache / f"{spec.boulder_mat}_albedo.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        b_nrm = Image.open(mat_cache / f"{spec.boulder_mat}_normal.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        b_mr  = Image.open(mat_cache / f"{spec.boulder_mat}_mr.png").convert("RGB").resize((512, 512), Image.Resampling.LANCZOS)
+        b_opt = {"ior": 1.309, "transmission": 0.62, "volume_attenuation_color": [0.58, 0.88, 0.98], "volume_attenuation_distance": 0.9, "clearcoat": 0.55} if spec.boulder_mat == "glacial_blue_ice_2k" else {}
+        mat_boulder = register_pbr_material(materials, images_png, f"Boulder_{spec.boulder_mat}", b_alb, b_nrm, b_mr, normal_scale=0.95, **b_opt)
 
     # Collect active tree & plant species from the ACTUAL ecologically simulated inventory!
+    is_winter = (state.season == "winter")
+    _DECIDUOUS_SET = {"black_oak", "white_alder", "quaking_aspen", "weeping_willow", "japanese_red_maple"}
     active_trees = sorted({ind.species for ind in state.individuals if ind.is_canopy and ind.alive and ind.species in SUPPORTED_TREE_SPECIES})
     has_snags = any(ind.is_canopy and not ind.alive and not ind.is_nurse_log for ind in state.individuals)
     if has_snags and "dead_standing_snag" not in active_trees:
         active_trees.append("dead_standing_snag")
-    active_plants = sorted({ind.species for ind in state.individuals if ind.alive and ind.species in SUPPORTED_BOTANICAL_PLANTS})
+    active_plants = sorted({
+        ind.species for ind in state.individuals
+        if ind.alive and ind.species in SUPPORTED_BOTANICAL_PLANTS and (not is_winter or ind.species != "wildflower_clusters")
+    })
     active_legacy_under = sorted({ind.species for ind in state.individuals if ind.alive and ind.species in ("bracken_fern", "bunchgrass", "shelf_fungi")})
 
-    # Generate/load CUDA barks ONLY for active living & dead trees
-    bark_keys = sorted({TREE_MATERIAL_MAP[sp][0] for sp in active_trees} | {TREE_MATERIAL_MAP[ind.species][0] for ind in state.individuals if ind.is_canopy and ind.species in TREE_MATERIAL_MAP})
+    # Check if lianas will actually connect any pair of living tall trees
+    living_canopy_nonplant = [ind for ind in state.individuals if ind.is_canopy and ind.alive and ind.species not in SUPPORTED_BOTANICAL_PLANTS]
+    has_active_lianas = False
+    if spec.has_lianas and len(living_canopy_nonplant) >= 6:
+        for i_t, t_a in enumerate(living_canopy_nonplant):
+            for t_b in living_canopy_nonplant[i_t + 1 :]:
+                if 4.2 <= math.hypot(t_b.x - t_a.x, t_b.z - t_a.z) <= 10.5:
+                    has_active_lianas = True
+                    break
+            if has_active_lianas:
+                break
+
+    # Generate/load CUDA barks ONLY for trees/snags/nurse logs/sagebrush/lianas that actually emit wood geometry!
+    active_wood_barks: set[str] = set()
+    for ind in state.individuals:
+        if not ind.is_canopy:
+            continue
+        if not ind.alive:
+            if ind.is_nurse_log:
+                active_wood_barks.add(TREE_MATERIAL_MAP.get(ind.species, ("ponderosa_pine", "none"))[0])
+            else:
+                active_wood_barks.add(TREE_MATERIAL_MAP["dead_standing_snag"][0])
+        elif ind.species not in SUPPORTED_BOTANICAL_PLANTS and ind.species in TREE_MATERIAL_MAP:
+            active_wood_barks.add(TREE_MATERIAL_MAP[ind.species][0])
+    if "sagebrush" in active_plants and not active_wood_barks:
+        active_wood_barks.add("california_fan_palm")
+    if has_active_lianas and not active_wood_barks:
+        active_wood_barks.add("red_mangrove")
+    bark_keys = sorted(active_wood_barks)
     bark_mats: dict[str, int] = {}
     for bk in bark_keys:
         bsub = bark_cache / bk
@@ -549,32 +679,44 @@ def assemble_and_render_biome_world(
         mr = Image.merge("RGB", (Image.open(bsub / "ao.png").convert("L"), Image.open(bsub / "roughness.png").convert("L"), Image.new("L", alb.size, 0)))
         bark_mats[bk] = register_pbr_material(materials, images_png, f"Bark_{bk}", alb, nrm, mr, normal_scale=0.95)
 
-    # Load botanical foliage atlases & cuticle PBR maps ONLY for active species (eliminates 40-160MB GLB bloat!)
+    # Load botanical foliage atlases & cuticle PBR maps ONLY for active non-dropped species (zero unused images!)
     all_atl: dict[str, tuple[bytes, bytes]] = {}
-    needed_atlas_keys = {TREE_MATERIAL_MAP[sp][1] for sp in active_trees if TREE_MATERIAL_MAP[sp][1] in ("cedar", "oak", "alder", "redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove")}
+    needed_atlas_keys = {
+        TREE_MATERIAL_MAP[sp][1]
+        for sp in active_trees
+        if (not is_winter or sp not in _DECIDUOUS_SET)
+        and TREE_MATERIAL_MAP[sp][1] in ("cedar", "oak", "alder", "redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove")
+    }
     if "sagebrush" in active_plants:
         needed_atlas_keys.add("sagebrush")
-    if spec.has_lianas:
+    if has_active_lianas:
         needed_atlas_keys.add("mangrove")
     if needed_atlas_keys & {"cedar", "oak", "alder"}:
         all_atl.update(make_botanical_foliage_atlases(cache_dir=atlas_cache))
     if needed_atlas_keys & {"redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove", "sagebrush"}:
         all_atl.update(make_global_tree_atlases(cache_dir=atlas_cache))
 
-    # Determine exact plant PBR keys needed by active biome species
+    # Determine exact real PBR keys needed by active trees, legacy understory & botanical plants
     _plant_to_pbr_keys = {
-        "saguaro_cactus":      ("saguaro_cuticle",),
-        "prickly_pear":        ("prickly_pear_cuticle",),
-        "blue_agave":          ("agave_cuticle",),
-        "desert_joshua_tree":  ("agave_cuticle",),
+        "ponderosa_pine":      ("pine_needle_cuticle",),
+        "bracken_fern":        ("fern_frond_cuticle",),
+        "bunchgrass":          ("grass_blade_cuticle",),
+        "shelf_fungi":         ("polypore_conk_pbr",),
+        "saguaro_cactus":      ("saguaro_cuticle", "plant_stem_pbr"),
+        "prickly_pear":        ("prickly_pear_cuticle", "plant_stem_pbr", "wildflower_petal_pbr"),
+        "blue_agave":          ("agave_cuticle", "plant_stem_pbr"),
+        "desert_joshua_tree":  ("agave_cuticle", "plant_stem_pbr"),
         "california_fan_palm": ("palm_frond",),
-        "banana_plant":        ("banana_leaf",),
-        "monstera_deliciosa":  ("monstera_leaf",),
-        "elephant_ear":        ("elephant_ear",),
-        "toadstool_mushrooms": ("mushroom_cap_gills",),
+        "banana_plant":        ("banana_leaf", "plant_stem_pbr"),
+        "monstera_deliciosa":  ("monstera_leaf", "plant_stem_pbr"),
+        "elephant_ear":        ("elephant_ear", "plant_stem_pbr"),
+        "cattail_reeds":       ("grass_blade_cuticle", "cattail_velvet_pbr"),
+        "water_lily_pads":     ("lily_pad_pbr", "wildflower_petal_pbr"),
+        "wildflower_clusters": ("plant_stem_pbr", "wildflower_petal_pbr"),
+        "toadstool_mushrooms": ("mushroom_cap_gills", "plant_stem_pbr"),
     }
     needed_plant_pbr: set[str] = set()
-    for sp_k in list(active_trees) + list(active_plants):
+    for sp_k in list(active_trees) + list(active_legacy_under) + list(active_plants):
         needed_plant_pbr.update(_plant_to_pbr_keys.get(sp_k, ()))
     plant_pbr = make_cactus_and_plant_pbr_maps(res=512) if needed_plant_pbr else {}
 
@@ -604,44 +746,53 @@ def assemble_and_render_biome_world(
             normal_scale=0.88, double_sided=True, alpha_mode="MASK", alpha_cutoff=0.42,
         )
 
-    # Pine true-3D needle material (vertex-colored opaque needles with backlit foliage keyword!)
-    mat_pine_3d = _solid("PonderosaPineLeafFoliage", (255, 255, 255), 148, double_sided=True)
-    # Register ONLY active plant cuticle & giant tropical leaf materials (no dead 40MB textures!)
+    # Register ONLY active real biological cuticle/venation/velvet PBR maps (ZERO _solid flora materials!)
+    _translucent_keys = {
+        "banana_leaf", "monstera_leaf", "elephant_ear", "palm_frond", "agave_cuticle",
+        "pine_needle_cuticle", "fern_frond_cuticle", "grass_blade_cuticle", "lily_pad_pbr", "wildflower_petal_pbr",
+    }
     plant_mats: dict[str, int] = {}
     for key in sorted(needed_plant_pbr):
         alb, nrm, mr = plant_pbr[key]
         is_alpha = (alb.mode == "RGBA")
-        mname = f"{key}_LeafFoliage" if key in ("banana_leaf", "monstera_leaf", "elephant_ear", "palm_frond", "agave_cuticle") else f"Plant_{key}"
+        if key == "pine_needle_cuticle":
+            mname = "PonderosaPineLeafFoliage"
+        elif key == "fern_frond_cuticle":
+            mname = "BrackenFern_LeafFoliage"
+        elif key == "grass_blade_cuticle":
+            mname = "Bunchgrass_LeafFoliage"
+        elif key == "polypore_conk_pbr":
+            mname = "PolyporeConk_Fungi"
+        elif key in _translucent_keys:
+            mname = f"{key}_LeafFoliage"
+        else:
+            mname = f"Plant_{key}"
         plant_mats[key] = register_pbr_material(
             materials, images_png, mname, alb, nrm, mr,
             normal_scale=0.95, double_sided=True,
             alpha_mode=("MASK" if is_alpha else None), alpha_cutoff=(0.42 if is_alpha else None),
-            clearcoat=(0.24 if key in ("monstera_leaf", "banana_leaf", "saguaro_cuticle") else None),
+            clearcoat=(0.24 if key in ("monstera_leaf", "banana_leaf", "saguaro_cuticle", "lily_pad_pbr") else None),
         )
-    if active_plants and any(p in active_plants for p in ("saguaro_cactus", "prickly_pear")):
-        plant_mats["cactus_spines"] = _solid("CactusSpines", (245, 240, 225), 145, double_sided=True)
-        plant_mats["cactus_fruit"]  = _solid("CactusFruit", (235, 220, 225), 110)
-    if "banana_plant" in active_plants:
-        plant_mats["banana_stem"] = _solid("BananaStem", (235, 240, 225), 165)
-    if any(p in active_plants for p in ("monstera_deliciosa", "elephant_ear")):
-        plant_mats["tropical_stem"] = _solid("TropicalStem", (235, 245, 230), 150)
+    if "plant_stem_pbr" in plant_mats:
+        for alias in ("cactus_spines", "banana_stem", "tropical_stem", "plant_stem", "mushroom_stipe"):
+            plant_mats[alias] = plant_mats["plant_stem_pbr"]
+    if "wildflower_petal_pbr" in plant_mats:
+        plant_mats["cactus_fruit"] = plant_mats["wildflower_petal_pbr"]
+        plant_mats["flower_petals"] = plant_mats["wildflower_petal_pbr"]
+    if "grass_blade_cuticle" in plant_mats:
+        plant_mats["wetland_foliage"] = plant_mats["grass_blade_cuticle"]
+    if "cattail_velvet_pbr" in plant_mats:
+        plant_mats["cattail_head"] = plant_mats["cattail_velvet_pbr"]
+    if "lily_pad_pbr" in plant_mats:
+        plant_mats["lily_pad"] = plant_mats["lily_pad_pbr"]
     if "sagebrush" in active_plants:
         plant_mats["sagebrush_wood"] = bark_mats.get("california_fan_palm", next(iter(bark_mats.values())))
         if "sagebrush" in atlas_mats:
             plant_mats["sagebrush_foliage"] = atlas_mats["sagebrush"]
-    if spec.has_lianas:
+    if has_active_lianas:
         plant_mats["liana_stem"] = bark_mats.get("red_mangrove", next(iter(bark_mats.values())))
         if "mangrove" in atlas_mats:
             plant_mats["liana_foliage"] = atlas_mats["mangrove"]
-    if any(p in active_plants for p in ("cattail_reeds", "water_lily_pads", "wildflower_clusters")):
-        plant_mats["wetland_foliage"] = _solid("WetlandLeafFoliage", (245, 248, 240), 148, double_sided=True)
-    if "cattail_reeds" in active_plants:
-        plant_mats["cattail_head"] = _solid("CattailHead", (240, 235, 225), 235)
-    if any(p in active_plants for p in ("water_lily_pads", "wildflower_clusters")):
-        plant_mats["flower_petals"] = _solid("FlowerLeafPetals", (250, 250, 250), 165, double_sided=True)
-    if "toadstool_mushrooms" in active_plants:
-        plant_mats["mushroom_stipe"] = _solid("MushroomStipe", (245, 242, 235), 175)
-    mat_under_legacy = _solid("UnderstoryLeafFoliage", (255, 255, 255), 158, double_sided=True)
 
     # 2. Build Real-Scale Terrain + Sloped Optical Water Mesh
     builders: list[MeshBuilder] = []
@@ -653,12 +804,16 @@ def assemble_and_render_biome_world(
     water_y_ref = h_min + (spec.water_basin_frac or 0.14) * h_span
     is_open_sea = spec.name in ("coastal_bluff", "arctic_tundra_fjord", "mangrove_karst_wetland") and (spec.water_basin_frac is not None)
 
-    mb_terr = MeshBuilder("Terrain_Core_1to1", mat_terrain)
-    mb_terr.add_chunk(*_build_terrain_core_1to1(state.height_m, state.extent_m, upsample=2))
+    mb_terr = MeshBuilder("Terrain_Ground_1to1", mat_terrain)
+    mb_terr.add_chunk(*gnd_chunk)
     builders.append(mb_terr)
+    if cliff_chunk is not None and mat_cliff is not None:
+        mb_cl = MeshBuilder("Terrain_Cliffs_1to1", mat_cliff)
+        mb_cl.add_chunk(*cliff_chunk)
+        builders.append(mb_cl)
 
     mb_hor = MeshBuilder("Terrain_Horizon_1to1", mat_horizon)
-    mb_hor.add_chunk(*_build_terrain_horizon_skirt(state.height_m, state.extent_m, tile_m=6.5, ocean_y=(water_y_ref if is_open_sea else None)))
+    mb_hor.add_chunk(*_build_terrain_horizon_skirt(state.height_m, state.extent_m, tile_m=hor_tile_m, ocean_y=(water_y_ref if is_open_sea else None)))
     builders.append(mb_hor)
 
     wm = build_terrain_water_mesh(
@@ -670,9 +825,10 @@ def assemble_and_render_biome_world(
     if wm is not None:
         wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=1024)
         w_nrm = Image.fromarray((np.clip(wpbr["normal_gl"], 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
-        # Clear refractive optical surface brightened slightly where Froude riffle foam aerates rapid steps
+        # Clear refractive optical surface with subtle ripple/depth modulation + Froude riffle foam
         foam = np.clip(wpbr["foam_mask"], 0.0, 1.0)
-        w_alb_arr = np.clip(np.dstack([0.94 + 0.06 * foam, 0.97 + 0.03 * foam, 0.99 + 0.01 * foam]) * 255.0, 0, 255).astype(np.uint8)
+        rip_mod = (np.clip(wpbr["normal_gl"][..., 0], 0.0, 1.0) - 0.5) * 0.025
+        w_alb_arr = np.clip(np.dstack([0.94 + 0.06 * foam + rip_mod, 0.97 + 0.03 * foam + rip_mod, 0.99 + 0.01 * foam + rip_mod * 0.5]) * 255.0, 0, 255).astype(np.uint8)
         w_alb = Image.fromarray(w_alb_arr, "RGB")
         w_rgh = (np.clip(wpbr["roughness"] * 0.65, 0.03, 0.55) * 255.0).round().astype(np.uint8)
         w_mr = Image.fromarray(np.dstack([np.full_like(w_rgh, 255), w_rgh, np.zeros_like(w_rgh)]), "RGB")
@@ -695,52 +851,36 @@ def assemble_and_render_biome_world(
             oy = (np.roll(o_h, -1, 0) - np.roll(o_h, 1, 0)) * 0.22
             ol = np.sqrt(ox * ox + oy * oy + 1.0)
             o_nrm = Image.fromarray((np.clip(0.5 + 0.5 * np.dstack([-ox / ol, oy / ol, 1.0 / ol]), 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
-            o_alb = Image.new("RGB", (o_res, o_res), (235, 245, 250))
-            o_mr = Image.new("RGB", (o_res, o_res), (255, 18, 0))
+            sw_f = np.clip((o_h + 0.53) / 1.06, 0.0, 1.0)
+            o_alb_arr = np.dstack([
+                (231.0 + 12.0 * sw_f),
+                (237.0 + 8.0 * sw_f),
+                (241.0 + 6.0 * sw_f),
+            ]).round().clip(231, 247).astype(np.uint8)
+            o_alb = Image.fromarray(o_alb_arr, "RGB")
+            o_rgh_arr = (16.0 + 8.0 * (1.0 - sw_f)).round().clip(16, 24).astype(np.uint8)
+            o_mr = Image.fromarray(np.dstack([np.full_like(o_rgh_arr, 255), o_rgh_arr, np.zeros_like(o_rgh_arr)]), "RGB")
             mat_ocean = register_pbr_material(
                 materials, images_png, f"OceanHorizon_{spec.name}", o_alb, o_nrm, o_mr,
-                normal_scale=0.55, double_sided=True, ior=1.333, transmission=0.82,
+                normal_scale=0.34, double_sided=True, ior=1.333, transmission=0.82,
                 volume_attenuation_color=list(spec.water_attenuation_rgb),
                 volume_attenuation_distance=spec.water_attenuation_dist * 1.4, volume_thickness=2.4,
                 clearcoat=0.75, clearcoat_roughness=0.04,
             )
             mb_oc = MeshBuilder("OceanHorizon_1to1", mat_ocean)
-            mb_oc.add_chunk(*_build_ocean_horizon_ring(state.extent_m, water_y_ref, outer_r=225.0))
+            mb_oc.add_chunk(*_build_ocean_horizon_ring(state.extent_m, water_y_ref, outer_r=1400.0, wave_tile_m=42.0))
             builders.append(mb_oc)
 
-    # 3. Grounded Weathered Geological Boulders (strictly on talus slopes, cliff toes & stream banks!)
-    boulder_protos = []
-    for bi in range(3):
-        boulder_protos.append(len(proto_builders))
-        mb_bp = MeshBuilder(f"BoulderProto_{bi}", mat_boulder)
-        mb_bp.add_chunk(*_build_weathered_boulder_proto(8800 + bi * 31))
-        proto_builders.append(mb_bp)
-
-    n_boulders = 55 if spec.name != "urban_street_courtyard" else 0
-    placed_b = 0
-    half = 0.5 * state.extent_m
-    for _ in range(n_boulders * 8):
-        if placed_b >= n_boulders:
-            break
-        bx = float(rng.uniform(-half * 0.90, half * 0.90))
-        bz = float(rng.uniform(-half * 0.90, half * 0.90))
-        ix = int(np.clip((bx / state.extent_m + 0.5) * (state.height_m.shape[1] - 1), 0, state.height_m.shape[1] - 1))
-        iz = int(np.clip((bz / state.extent_m + 0.5) * (state.height_m.shape[0] - 1), 0, state.height_m.shape[0] - 1))
-        sl = float(state.slope_deg[iz, ix])
-        fl = float(state.flow_accum[iz, ix])
-        # Boulders naturally accumulate at cliff toes (12..34 deg) & high-energy creek cobble bars!
-        if sl < 10.0 and state.water_mask[iz, ix] < 0.15 and rng.random() > 0.14:
-            continue
-        by = sample_height_yup(state.height_m, state.extent_m, bx, bz)
-        scl = float(rng.uniform(0.42, 1.85))
-        # Sink 38% into ground so ZERO boulders ever float!
-        instanced_nodes.append((
-            boulder_protos[placed_b % 3],
-            [bx, by - scl * 0.18, bz],
-            _yaw_quat(float(rng.uniform(0.0, 6.28))),
-            [scl * float(rng.uniform(0.85, 1.25)), scl * float(rng.uniform(0.65, 1.05)), scl * float(rng.uniform(0.85, 1.25))],
-        ))
-        placed_b += 1
+    # 3. Cleaved Polyhedral Rockfall Talus (simulated downhill from steep cliffs & high-energy channels!)
+    if rock_placements and mat_boulder is not None:
+        boulder_protos = []
+        for bi in range(10):
+            boulder_protos.append(len(proto_builders))
+            mb_bp = MeshBuilder(f"CleavedRockProto_{bi}", mat_boulder)
+            mb_bp.add_chunk(*build_cleaved_rock_proto(spec.boulder_mat, 8800 + bi * 31))
+            proto_builders.append(mb_bp)
+        for ri, rp in enumerate(rock_placements):
+            instanced_nodes.append((boulder_protos[ri % 10], rp["pos"], rp["rot"], rp["scale"]))
 
     # 3b. Urban Architectural Courtyard Furniture, Limestone Facades, Glass Pavilions & Steel Bollards!
     if spec.name == "urban_street_courtyard":
@@ -778,15 +918,25 @@ def assemble_and_render_biome_world(
                 _add_box_yup(mb_steel, side * 20.42, y_sw + 5.22, z_win, 0.18, 0.12, 6.0, uv_tile_m=1.0)
         builders.extend([mb_lime, mb_steel, mb_glass])
 
-    # 4. Build Shared Tree Bough Prototypes (Sierra 3D pine/cedar/oak/alder + Global atlases!)
+    # 4. Build Shared Tree Bough Prototypes ONLY for active non-dropped species!
     proto_base_idx: dict[str, int] = {}
     if any(sp in active_trees for sp in ("ponderosa_pine", "incense_cedar", "black_oak", "white_alder")):
+        mat_pine_3d = plant_mats.get("pine_needle_cuticle", 0)
         mb_p6 = [MeshBuilder(f"PineBough_{k}", mat_pine_3d) for k in range(6)]
         mb_c3 = [MeshBuilder(f"CedarBough_{k}", atlas_mats.get("cedar", mat_pine_3d)) for k in range(3)]
         mb_o3 = [MeshBuilder(f"OakBough_{k}", atlas_mats.get("oak", mat_pine_3d)) for k in range(3)]
         mb_a3 = [MeshBuilder(f"AlderBough_{k}", atlas_mats.get("alder", mat_pine_3d)) for k in range(3)]
         build_botanical_bough_prototypes(mb_p6, mb_c3, mb_o3, mb_a3, _sim_to_yup, compute_smooth_normals, crown_density=1.15)
-        for key, mbl in (("pine", mb_p6), ("cedar", mb_c3), ("oak", mb_o3), ("alder", mb_a3)):
+        for key, sp_name, mbl in (
+            ("pine", "ponderosa_pine", mb_p6),
+            ("cedar", "incense_cedar", mb_c3),
+            ("oak", "black_oak", mb_o3),
+            ("alder", "white_alder", mb_a3),
+        ):
+            if sp_name not in active_trees:
+                continue
+            if is_winter and sp_name in _DECIDUOUS_SET:
+                continue
             proto_base_idx[key] = len(proto_builders)
             proto_builders.extend(mbl)
 
@@ -801,7 +951,6 @@ def assemble_and_render_biome_world(
     # 5. Per-Individual Ecologically Coupled 3D Trees, Snags & Fallen Nurse Logs!
     #    ZERO floating snow-pillow boulder plates; winter conifers receive real elastic snow_load_kg_m2 sag
     #    plus direct upward-normal snow frosting baked onto evergreen foliage bough vertices!
-    is_winter = (state.season == "winter")
     wood_builders: dict[str, MeshBuilder] = {bk: MeshBuilder(f"AllWood_{bk}", bark_mats[bk]) for bk in bark_keys}
     extra_fol_builders: dict[str, MeshBuilder] = {}
 
@@ -919,7 +1068,7 @@ def assemble_and_render_biome_world(
                 instanced_nodes.append((base_i + (loc_i % n_mod), pos, rot, scl * bough_boost))
 
     # Optional tropical catenary hanging lianas strung between neighboring rainforest canopy trees!
-    if spec.has_lianas and len(living_tall_trees) >= 6:
+    if has_active_lianas:
         n_lianas = 0
         for i_t, t_a in enumerate(living_tall_trees):
             if n_lianas >= 16:
@@ -949,19 +1098,36 @@ def assemble_and_render_biome_world(
     builders.extend(wood_builders.values())
     builders.extend(extra_fol_builders.values())
 
-    # 6. Hardware-Instanced Biophysical Understory Flora (Cacti, Agave, Tropicals, Ferns, Grass, Fungi, Wildflowers!)
-    legacy_protos = build_understory_flora_prototypes(seed=710) if active_legacy_under else {}
+    # 6. Hardware-Instanced Biophysical Understory Flora (Real-UV 4-variant Ferns, Grass, Fungi, Cacti, Wildflowers!)
+    legacy_variants = build_understory_flora_variants(seed=710, n_variants=4) if active_legacy_under else {}
+    _legacy_mat_map = {
+        "bracken_fern": "fern_frond_cuticle",
+        "bunchgrass":   "grass_blade_cuticle",
+        "shelf_fungi":  "polypore_conk_pbr",
+    }
     under_proto_groups: dict[str, list[list[int]]] = {}  # species -> list of variant proto-index-lists
     under_native_h: dict[str, float] = {}                # exact measured native prototype Y-height (m) for true 1:1 m scaling!
 
     for sp in active_legacy_under:
-        p_idx = len(proto_builders)
-        P, N, U, C, I = legacy_protos[sp]
-        under_native_h[sp] = max(0.12, float(P[:, 1].max() - min(0.0, float(P[:, 1].min()))))
-        mb_u = MeshBuilder(f"Under_{sp}", mat_under_legacy)
-        mb_u.add_chunk(P, N, U, I, C)
-        proto_builders.append(mb_u)
-        under_proto_groups[sp] = [[p_idx]]
+        mat_u = plant_mats[_legacy_mat_map[sp]]
+        variants_sp = []
+        max_y_sp = 0.12
+        for vi, (P, N, U, C, I) in enumerate(legacy_variants[sp]):
+            p_idx = len(proto_builders)
+            max_y_sp = max(max_y_sp, float(P[:, 1].max() - min(0.0, float(P[:, 1].min()))))
+            C_use = C
+            if is_winter and sp in ("bracken_fern", "bunchgrass"):
+                C_use = C.copy()
+                dorm = np.array([0.54, 0.44, 0.28], np.float32)
+                C_use[:, :3] = C_use[:, :3] * (1.0 - 0.58) + dorm * 0.58
+                sn_d = np.clip((N[:, 1] - 0.55) / 0.35, 0.0, 1.0)
+                C_use[:, :3] = C_use[:, :3] * (1.0 - 0.45 * sn_d[:, None]) + np.array([0.78, 0.82, 0.88], np.float32) * (0.45 * sn_d[:, None])
+            mb_u = MeshBuilder(f"Under_{sp}_{vi}", mat_u)
+            mb_u.add_chunk(P, N, U, I, C_use)
+            proto_builders.append(mb_u)
+            variants_sp.append([p_idx])
+        under_native_h[sp] = max_y_sp
+        under_proto_groups[sp] = variants_sp
 
     for sp in active_plants:
         if sp in ("saguaro_cactus", "banana_plant", "hanging_lianas"):
@@ -986,6 +1152,8 @@ def assemble_and_render_biome_world(
     for ind in state.individuals:
         if ind.is_canopy or not ind.alive or ind.species not in under_proto_groups:
             continue
+        if is_winter and ind.species == "wildflower_clusters":
+            continue
         vars_list = under_proto_groups[ind.species]
         p_ids = vars_list[ind.seed % len(vars_list)]
         yaw = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -1007,6 +1175,7 @@ def assemble_and_render_biome_world(
     tag = f"{spec.name}_{state.season}" if state.season != "summer" else spec.name
     glb_path = out_dir / f"{tag}_world_1to1.glb"
     glb_info = write_glb(builders, proto_builders, instanced_nodes, materials, images_png, glb_path)
+    glb_audit = audit_world_glb_integrity(glb_path)
 
     can_alive = [ind for ind in state.individuals if ind.is_canopy and ind.alive]
     und_alive = [ind for ind in state.individuals if not ind.is_canopy and ind.alive]
@@ -1038,7 +1207,7 @@ def assemble_and_render_biome_world(
         cols=3, tile_size=(720, 450),
         banner=f"Simulature 1:1m Living Biome - {title_full} | {state.metrics['n_canopy_alive']} Trees, {state.metrics['n_understory']} Plants (Vulkan 1.3 RT)",
     )
-    aud = audit_3d_lookdev_render(sheet_path)
+    aud = audit_3d_lookdev_render(sheet_path, grid_rc=(2, 3))
     try:
         import torch
         if torch.cuda.is_available():
@@ -1047,6 +1216,19 @@ def assemble_and_render_biome_world(
         pass
     print(
         f"  [Biome '{tag}'] {time.perf_counter()-t0:.1f}s | {glb_info['effective_tris']:,} tris | "
-        f"blown={aud['clip_hi_pct']:.2f}% crush={aud['crush_lo_pct']:.2f}% passed={aud['passed']}"
+        f"glb={glb_audit['size_mb']:.2f}MB imgs={glb_audit['images_mb']:.2f}MB "
+        f"zero_uv={glb_audit['zero_uv_primitives']} flat={glb_audit['solid_flat_materials']} unused={glb_audit['unused_images']} | "
+        f"terr_ok={terr_audit['passed']} glb_ok={glb_audit['passed']} render_ok={aud['passed']} "
+        f"(blown={aud['clip_hi_pct']:.2f}% crush={aud['crush_lo_pct']:.2f}%)"
     )
-    return {"glb": glb_path, "sheet": sheet_path, "audit": aud, "metrics": state.metrics, "cameras": cams}
+    if terr_audit["flags"]:
+        print(f"    [Terrain Audit Flags] {terr_audit['flags']}")
+    if glb_audit["flags"]:
+        print(f"    [GLB Audit Flags]     {glb_audit['flags']}")
+    if aud["flags"]:
+        print(f"    [Render Audit Flags]  {aud['flags']}")
+    return {
+        "glb": glb_path, "sheet": sheet_path, "audit": aud,
+        "terrain_audit": terr_audit, "glb_audit": glb_audit,
+        "metrics": state.metrics, "cameras": cams,
+    }

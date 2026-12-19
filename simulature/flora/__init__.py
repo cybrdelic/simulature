@@ -2,6 +2,7 @@
 from simulature.flora.foliage import (
     build_botanical_bough_prototypes,
     build_understory_flora_prototypes,
+    build_understory_flora_variants,
     make_botanical_foliage_atlases,
 )
 from simulature.flora.botanical_atlases import (
@@ -31,6 +32,7 @@ from simulature.flora.botanical_plants import (
 __all__ = [
     "build_botanical_bough_prototypes",
     "build_understory_flora_prototypes",
+    "build_understory_flora_variants",
     "make_botanical_foliage_atlases",
     "build_global_bough_prototypes",
     "make_cactus_and_plant_pbr_maps",

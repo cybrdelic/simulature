@@ -392,25 +392,17 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     fbm /= max(float(fbm.std()), 1e-4)
 
     b = spec.name
+    dx = L / float(max(nx - 1, 1))
     if b == "yosemite_valley":
-        # Glaciated Sierra granite valley flanks framing an incised sinuous snowmelt Merced creek!
-        creek_c = 0.16 * np.sin(v * 2.5 + 0.3) - 0.05 * np.cos(v * 4.8)
-        d_cr = np.abs(u - creek_c)
-        valley_w = 11.2 * (np.clip((d_cr - 0.14) / 0.78, 0.0, 1.0) ** 1.40)
-        creek_cut = -2.1 * np.exp(-((d_cr / 0.105) ** 2.3))
-        pool = -0.85 * np.exp(-(((u - creek_c) / 0.22) ** 2 + ((v - 0.38) / 0.24) ** 2))
-        H0 = valley_w + creek_cut + pool + 2.2 * (-v) + 0.85 * fbm
+        # Tectonic granitic crust -> Glen's Flow Law (n=3) glacial U-valley carving!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_glacial_uvalley_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.15, relief_m=12.0, seed=seed)
+        H0 = simulate_glacial_uvalley_pde_gpu(H_cr, dx, ice_flux=1.05, steps=35, channel_axis="z")
     elif b == "red_rock_desert":
-        # Monumental stepped Navajo sandstone canyon mesas flanking a sinuous dry sandy arroyo & dune benches!
-        arroyo_c = 0.16 * np.sin(v * 2.8 + 0.4) - 0.08 * np.cos(v * 5.2)
-        d_arr = np.abs(u - arroyo_c)
-        # Stepped canyon walls rising crisply on left & right flanks (stratified horizontal sandstone benches!)
-        wall_raw = np.clip((d_arr - 0.34) / 0.48, 0.0, 1.0)
-        mesa = 15.5 * (wall_raw ** 1.45) + 1.15 * np.sin(wall_raw * math.pi * 5.0) * (wall_raw * (1.0 - wall_raw) * 4.0)
-        # Shallow dry sandy wash incised down canyon center + sweeping wind-sculpted sand apron!
-        wash = -1.65 * np.exp(-((d_arr / 0.10) ** 2.2))
-        dunes = 0.85 * np.sin((u * 4.5 + v * 2.2) * math.pi) * (1.0 - wall_raw)
-        H0 = mesa + wash + dunes + (0.45 + 0.95 * wall_raw) * fbm
+        # Tectonic fault block -> differential caprock/mudstone scarp retreat (stepped Navajo mesas!)
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_stratified_cliff_retreat_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.05, relief_m=11.0, fault_throw_m=2.4, fault_az_deg=18.0, seed=seed)
+        H0 = simulate_stratified_cliff_retreat_gpu(H_cr, dx, strata_period_m=3.2, caprock_ratio=3.6, steps=45)
     elif b == "tropical_rainforest":
         # Dramatic stepped basalt waterfall gorge plunging into a deep emerald plunge-pool & lush humid riverbanks!
         chan_c = 0.14 * np.sin(v * 2.6 - 0.3)
@@ -430,13 +422,10 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
         slope_tilt = 2.4 * (-v)
         H0 = terrace + creek_cut + slope_tilt + 0.95 * fbm
     elif b == "coastal_bluff":
-        cliff_edge = 0.06 + 0.16 * np.sin(u * 2.5 + 0.4) + 0.06 * np.cos(u * 5.6 - 0.7)
-        d_cl = v - cliff_edge
-        bluff_raw = 0.5 * (1.0 + np.tanh(d_cl / 0.085))
-        strata = 0.65 * np.sin(bluff_raw * math.pi * 4.0) * (bluff_raw * (1.0 - bluff_raw) * 4.0)
-        beach = 2.6 * np.clip((d_cl + 0.38) / 0.48, -0.5, 1.0) * (1.0 - bluff_raw)
-        arroyo = -2.2 * np.exp(-((u - 0.15 * np.sin(v * 2.8)) ** 2) / 0.045) * np.clip((d_cl + 0.05) * 2.5, 0.0, 1.0)
-        H0 = 12.2 * bluff_raw + strata + beach + arroyo + (0.30 + 0.85 * bluff_raw) * fbm
+        # Tectonic coastal crust -> wave-energy refraction, headland cliff-toe notching & pocket-cove sand PDE!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_coastal_wave_cut_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.20, relief_m=9.5, fault_throw_m=2.8, fault_az_deg=90.0, seed=seed)
+        H0 = simulate_coastal_wave_cut_pde_gpu(H_cr, dx, sea_level_m=2.8, wave_dir=(0.0, 1.0), steps=40)
     elif b == "arctic_tundra_fjord":
         # Glacial U-fjord water channel flanked by permafrost tundra headland & steep calving ice wall!
         fjord = -3.8 * np.exp(-(np.abs((u + 0.10 * np.sin(v * 2.5)) / 0.36) ** 2.4)) * np.clip((v + 0.45) * 1.8, 0.0, 1.0)

@@ -73,8 +73,8 @@ def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
     macro = _multiscale(res, [(3, 3, 0.48), (8, 8, 0.34), (20, 20, 0.18)], gen)
     sheeting = _multiscale(res, [(5, 3, 0.55), (14, 9, 0.45)], gen)
     # 2. Polymineralic crystalline interlocking (coarse phenocrysts + fine groundmass!)
-    gap_c, min_c, orient_c = _periodic_voronoi_crystals(res, cells=68, jitter=0.84, gen=gen, device=DEVICE)
-    gap_f, min_f, orient_f = _periodic_voronoi_crystals(res, cells=148, jitter=0.88, gen=gen, device=DEVICE)
+    gap_c, min_c, orient_c = _periodic_voronoi_crystals(res, cells=96, jitter=0.84, gen=gen, device=DEVICE)
+    gap_f, min_f, orient_f = _periodic_voronoi_crystals(res, cells=192, jitter=0.88, gen=gen, device=DEVICE)
     micro_grain = _multiscale(res, [(160, 160, 0.5), (360, 360, 0.5)], gen)
 
     # Mineral phase assignment: 34% milky quartz, 34% K-feldspar, 20% plagioclase, 12% dark biotite mica!
@@ -90,8 +90,8 @@ def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
     Gc_g = (1.30 + 0.35 * macro).clamp(0.5, 2.5)
     joints, _ = solve_phase_field_fracture(
         E_g, Gc_g, sim_res=min(192, res), strain_max=(0.64, 0.42, 0.16),
-        eq_iters=10, n_flaws=3, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=1.6, trace_steps=160,
+        eq_iters=10, n_flaws=6, gen=gen, out_res=res, tile_mm=tile_mm,
+        crack_width_mm=1.1, trace_steps=160,
     )
 
     # Exfoliation spall lip + crystal facet micro-step relief
@@ -99,10 +99,10 @@ def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
     h_mm = 7.5 * macro + 3.2 * torch.tanh(sheeting * 1.4) + 1.15 * crystal_h + 0.35 * micro_grain - 6.8 * joints
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.22, max_radius_mm=28.0)
 
-    c_quartz = torch.tensor([0.52, 0.51, 0.48], device=DEVICE)
-    c_feld = torch.tensor([0.46, 0.40, 0.35], device=DEVICE)
-    c_plag = torch.tensor([0.36, 0.355, 0.34], device=DEVICE)
-    c_biotite = torch.tensor([0.042, 0.044, 0.048], device=DEVICE)
+    c_quartz = torch.tensor([0.60, 0.59, 0.56], device=DEVICE) ** 2.2
+    c_feld = torch.tensor([0.55, 0.50, 0.44], device=DEVICE) ** 2.2
+    c_plag = torch.tensor([0.46, 0.45, 0.43], device=DEVICE) ** 2.2
+    c_biotite = torch.tensor([0.18, 0.18, 0.19], device=DEVICE) ** 2.2
 
     stone = torch.where(
         is_biotite[..., None], c_biotite,
@@ -115,7 +115,7 @@ def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
     lich_n = _multiscale(res, [(16, 16, 0.45), (48, 48, 0.35), (140, 140, 0.20)], gen)
     lich_m = torch.sigmoid((lich_n - 0.85) * 14.0) * (1.0 - joints) * _smoothstep(-0.3, 0.8, macro)
     stone = torch.lerp(stone, torch.tensor([0.34, 0.40, 0.22], device=DEVICE) ** 2.2, (lich_m * 0.65)[..., None])
-    albedo = (stone * (1.0 - 0.56 * joints[..., None])).clamp(0.04, 1.0)
+    albedo = (stone * (1.0 - 0.32 * joints[..., None])).clamp(0.04, 1.0)
 
     # Specular crystal cleavage glint on quartz & biotite mica facets!
     mica_glint = is_biotite.float() * (min_ori > 0.68).float()
