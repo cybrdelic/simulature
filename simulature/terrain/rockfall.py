@@ -89,6 +89,7 @@ def build_cleaved_rock_proto(
     lith = lithology.lower()
 
     # Base triaxial proportions + lithology-specific fracture joint plane orientations
+    is_granite = not any(k in lith for k in ("sandstone", "slickrock", "travertine", "basalt", "lava", "ice", "glacial"))
     if "sandstone" in lith or "slickrock" in lith or "travertine" in lith:
         rx, ry, rz = float(rng.uniform(0.95, 1.35)), float(rng.uniform(0.45, 0.72)), float(rng.uniform(0.82, 1.22))
         planes = []
@@ -127,16 +128,21 @@ def build_cleaved_rock_proto(
             n = rng.normal(0.0, 1.0, 3).astype(np.float32)
             n /= max(float(np.linalg.norm(n)), 1e-5)
             planes.append((n, float(rng.uniform(0.60, 0.96))))
-    else:  # granite exfoliation block (orthogonal + diagonal unloading joints)
-        rx, ry, rz = float(rng.uniform(0.85, 1.25)), float(rng.uniform(0.62, 0.98)), float(rng.uniform(0.85, 1.25))
+    else:  # granite exfoliation block (weathered rounded Sierra boulders: 10 primary joints + 6 shoulder chamfers)
+        rx, ry, rz = float(rng.uniform(0.90, 1.32)), float(rng.uniform(0.46, 0.74)), float(rng.uniform(0.88, 1.28))
         planes = []
-        for _ in range(9):
+        for _ in range(10):
             n = rng.normal(0.0, 1.0, 3).astype(np.float32)
             # Bias slightly toward orthogonal cleavage directions
             dom = int(np.argmax(np.abs(n)))
             n[dom] *= 1.35
             n /= max(float(np.linalg.norm(n)), 1e-5)
-            planes.append((n, float(rng.uniform(0.58, 0.98))))
+            planes.append((n, float(rng.uniform(0.62, 0.96))))
+        for _ in range(6):
+            n = rng.normal(0.0, 1.0, 3).astype(np.float32)
+            n[1] = abs(float(n[1])) * 0.75 + 0.15
+            n /= max(float(np.linalg.norm(n)), 1e-5)
+            planes.append((n, float(rng.uniform(0.76, 1.02))))
 
     # Sutherland-Hodgman sequential clipping of faces by half-spaces
     faces = _cube_faces(rx, ry, rz)
@@ -165,11 +171,100 @@ def build_cleaved_rock_proto(
             faces = new_faces
 
     # Recenter to centroid, normalize vertical half-height to ~0.58 m for predictable physical scaling,
-    # and emit per-face planar metric UVs + crisp dihedral-split normals
+    # and emit per-face planar metric UVs + crisp dihedral-split normals (OR subdivided organic weathered granite!)
     all_pts = np.concatenate([f[0] for f in faces], axis=0)
     center = 0.5 * (all_pts.min(axis=0) + all_pts.max(axis=0))
     half_y = float(np.max(np.abs(all_pts[:, 1] - center[1])))
     norm_s = 0.58 / max(half_y, 1e-4)
+
+    if is_granite:
+        # Subdivide face polygon fans into 2x finer shared triangles + smooth 3D multi-frequency granite weathering!
+        v_map: list[np.ndarray] = []
+        tri_idx: list[tuple[int, int, int]] = []
+
+        def _get_vid(pt: np.ndarray) -> int:
+            for idx_k, q in enumerate(v_map):
+                if float(np.linalg.norm(pt - q)) < 1e-3:
+                    return idx_k
+            v_map.append(pt.astype(np.float32))
+            return len(v_map) - 1
+
+        for poly, _fn in faces:
+            if len(poly) < 3:
+                continue
+            p_c = (poly - center) * norm_s
+            fc = p_c.mean(axis=0)
+            i_fc = _get_vid(fc)
+            m_poly = len(p_c)
+            v_ids = [_get_vid(p_c[k]) for k in range(m_poly)]
+            m_ids = [_get_vid(0.5 * (p_c[k] + p_c[(k + 1) % m_poly])) for k in range(m_poly)]
+            for k in range(m_poly):
+                kn = (k + 1) % m_poly
+                if v_ids[k] != m_ids[k] and m_ids[k] != i_fc and v_ids[k] != i_fc:
+                    tri_idx.append((i_fc, v_ids[k], m_ids[k]))
+                if m_ids[k] != v_ids[kn] and v_ids[kn] != i_fc and m_ids[k] != i_fc:
+                    tri_idx.append((i_fc, m_ids[k], v_ids[kn]))
+
+        P_g = np.asarray(v_map, np.float32)
+        I_g = np.asarray(tri_idx, np.uint32).reshape(-1)
+        # Ensure outward winding relative to origin centroid
+        t_mat = I_g.reshape(-1, 3)
+        fn_g = np.cross(P_g[t_mat[:, 1]] - P_g[t_mat[:, 0]], P_g[t_mat[:, 2]] - P_g[t_mat[:, 0]])
+        fc_g = P_g[t_mat].mean(axis=1)
+        flip_m = np.sum(fn_g * fc_g, axis=-1) < 0.0
+        if bool(flip_m.any()):
+            tmp = t_mat[flip_m, 1].copy()
+            t_mat[flip_m, 1] = t_mat[flip_m, 2]
+            t_mat[flip_m, 2] = tmp
+        I_g = t_mat.reshape(-1)
+
+        # Gentle 1-pass Laplacian corner rounding + 3-octave deterministic radial granite weathering (±5.5%)
+        P_s = P_g.copy()
+        nbrs: list[set[int]] = [set() for _ in range(len(P_g))]
+        for a, b, c in t_mat:
+            nbrs[a].update((int(b), int(c)))
+            nbrs[b].update((int(a), int(c)))
+            nbrs[c].update((int(a), int(b)))
+        for vi in range(len(P_g)):
+            if nbrs[vi]:
+                avg_nb = P_g[list(nbrs[vi])].mean(axis=0)
+                P_s[vi] = 0.62 * P_g[vi] + 0.38 * avg_nb
+
+        ph = rng.uniform(0.0, 6.283, 6).astype(np.float32)
+        r_len = np.maximum(np.linalg.norm(P_s, axis=-1, keepdims=True), 1e-5)
+        r_dir = P_s / r_len
+        oct1 = np.sin(P_s[:, 0] * 2.9 + ph[0]) * np.cos(P_s[:, 1] * 3.1 + ph[1])
+        oct2 = np.cos(P_s[:, 2] * 5.2 + ph[2]) * np.sin(P_s[:, 0] * 4.7 - ph[3])
+        oct3 = np.sin((P_s[:, 0] + P_s[:, 2]) * 8.1 + ph[4]) * np.cos(P_s[:, 1] * 7.4 + ph[5])
+        disp = 0.055 * (0.55 * oct1 + 0.30 * oct2 + 0.15 * oct3)
+        P_out = (P_s + r_dir * disp[:, None]).astype(np.float32)
+
+        # Smooth area-weighted unit vertex normals
+        N_out = np.zeros_like(P_out, dtype=np.float32)
+        fn_o = np.cross(P_out[t_mat[:, 1]] - P_out[t_mat[:, 0]], P_out[t_mat[:, 2]] - P_out[t_mat[:, 0]])
+        np.add.at(N_out, t_mat[:, 0], fn_o)
+        np.add.at(N_out, t_mat[:, 1], fn_o)
+        np.add.at(N_out, t_mat[:, 2], fn_o)
+        nl_o = np.linalg.norm(N_out, axis=-1, keepdims=True)
+        N_out = np.where(nl_o > 1e-6, N_out / np.maximum(nl_o, 1e-6), r_dir).astype(np.float32)
+
+        # Triplanar planar-projected UVs (span > 0.5 on both U & V) + subtle top/underside weathering tint
+        uv_off = rng.uniform(0.0, 1.0, 2).astype(np.float32)
+        an = np.abs(N_out)
+        inv_t = 1.0 / max(tile_m, 0.1)
+        U_out = np.empty((len(P_out), 2), dtype=np.float32)
+        use_y = (an[:, 1] >= an[:, 0]) & (an[:, 1] >= an[:, 2])
+        use_x = (~use_y) & (an[:, 0] >= an[:, 2])
+        use_z = (~use_y) & (~use_x)
+        U_out[use_y, 0] = P_out[use_y, 0] * inv_t + uv_off[0]
+        U_out[use_y, 1] = P_out[use_y, 2] * inv_t + uv_off[1]
+        U_out[use_x, 0] = P_out[use_x, 2] * inv_t + uv_off[0]
+        U_out[use_x, 1] = P_out[use_x, 1] * inv_t + uv_off[1]
+        U_out[use_z, 0] = P_out[use_z, 0] * inv_t + uv_off[0]
+        U_out[use_z, 1] = P_out[use_z, 1] * inv_t + uv_off[1]
+        tone = np.clip(0.88 + 0.16 * N_out[:, 1] + 0.04 * oct1, 0.68, 1.08).astype(np.float32)
+        C_out = np.stack([tone, tone, tone * 0.99, np.ones_like(tone)], axis=-1).astype(np.float32)
+        return P_out, N_out, U_out, I_g, C_out
 
     P_list, N_list, U_list, C_list, I_list = [], [], [], [], []
     uv_off = rng.uniform(0.0, 1.0, 2).astype(np.float32)
@@ -197,8 +292,8 @@ def build_cleaved_rock_proto(
     U = np.asarray(U_list, np.float32)
     C = np.asarray(C_list, np.float32)
     I = np.asarray(I_list, np.uint32)
-    # Optional gentle edge-normal averaging ONLY where dihedral angle < 42 deg (keeps sharp cleavage edges crisp!)
-    cos_thr = math.cos(math.radians(42.0))
+    # Optional gentle edge-normal averaging ONLY where dihedral angle < 52 deg (soft weathered shoulders, crisp major joints!)
+    cos_thr = math.cos(math.radians(52.0))
     N_out = N.copy()
     for i in range(len(P)):
         d_p = np.linalg.norm(P - P[i], axis=-1)

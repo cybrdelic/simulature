@@ -94,7 +94,7 @@ def main() -> None:
         (packs_geo, "velvet_moss_carpet_2k",    "Velvet Moss (2500 ODLA Bryophyte Shoots)",       "cubesphere", 0.009, {"sheen_color": [0.34, 0.50, 0.16], "sheen_roughness": 0.72}),
         (packs_arch, "cobblestone_pavers_2k",   "Cobblestone Pavers (3D DEM Settled Setts)",      "cubesphere", 0.009, {}),
         (packs_arch, "dry_stacked_stone_2k",    "Dry-Stacked Stone (Cleaved Slabs + Rain Wash)",  "arch",       0.008, {}),
-        (packs_arch, "corrugated_rust_metal_2k","Corrugated Rust (Pilling-Bedworth + Dorsey)",    "arch",       0.009, {"metallic_factor": 1.0}),
+        (packs_arch, "corrugated_rust_metal_2k","Corrugated Rust (85-Step Dendritic PDE)",    "arch",       0.009, {"metallic_factor": 1.0}),
         (packs_arch, "charred_shou_sugi_ban_2k","Shou Sugi Ban (3D Wood.py Pyrolysis Cracks)",    "arch",       0.007, {}),
         (packs_arch, "ashlar_limestone_2k",     "Ashlar Limestone (Chisel + Lime Mortar)",        "arch",       0.006, {}),
         (packs_arch, "polished_marble_2k",      "Polished Marble (Curl-Shear + Healed Veins)",    "cubesphere", 0.002, {"clearcoat": 0.78, "clearcoat_roughness": 0.05}),

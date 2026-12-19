@@ -75,10 +75,10 @@ class SpeciesTrait:
 
 SPECIES_TRAITS: dict[str, SpeciesTrait] = {
     # --- Canopy Trees (14 Unified Hallé-Oldeman Species) ---
-    "ponderosa_pine":      SpeciesTrait("ponderosa_pine",      True,  0.42, 0.92, 1.00, 0.16, 0.42, 0.78, 0.28, 30.0, 2.4, 22.0, 0.85, 0.34, 0.32, 0.48, 0.24, 4.6, 0.82, 0.92, 18.0),
-    "incense_cedar":       SpeciesTrait("incense_cedar",       True,  0.14, 0.62, 0.95, 0.28, 0.58, 0.88, 0.30, 28.0, 2.2, 18.5, 0.78, 0.28, 0.30, 0.42, 0.26, 5.6, 0.55, 0.54, 15.0, nurse_log_affinity=0.25),
-    "black_oak":           SpeciesTrait("black_oak",           True,  0.34, 0.84, 1.00, 0.18, 0.46, 0.76, 0.32, 27.0, 2.0, 13.5, 0.66, 0.24, 0.46, 0.54, 0.26, 4.2, 0.45, 0.60, 12.0),
-    "white_alder":         SpeciesTrait("white_alder",         True,  0.28, 0.76, 1.00, 0.52, 0.84, 1.00, 0.22, 24.0, 2.4, 14.5, 0.44, 0.38, 0.38, 0.40, 0.22, 4.0, 0.60, 0.26, 16.0),
+    "ponderosa_pine":      SpeciesTrait("ponderosa_pine",      True,  0.24, 0.80, 1.00, 0.12, 0.44, 0.84, 0.28, 30.0, 3.6, 22.0, 0.66, 0.52, 0.32, 0.48, 0.14, 4.6, 0.82, 0.95, 18.0),
+    "incense_cedar":       SpeciesTrait("incense_cedar",       True,  0.14, 0.62, 0.95, 0.50, 0.78, 0.94, 0.30, 28.0, 2.2, 18.5, 0.68, 0.28, 0.30, 0.42, 0.26, 5.6, 0.55, 0.54, 15.0, nurse_log_affinity=0.25),
+    "black_oak":           SpeciesTrait("black_oak",           True,  0.34, 0.84, 1.00, 0.24, 0.50, 0.76, 0.32, 27.0, 2.0, 13.5, 0.66, 0.22, 0.46, 0.54, 0.26, 4.2, 0.45, 0.60, 12.0),
+    "white_alder":         SpeciesTrait("white_alder",         True,  0.28, 0.76, 1.00, 0.60, 0.88, 1.00, 0.22, 24.0, 2.4, 14.5, 0.44, 0.38, 0.38, 0.40, 0.22, 4.0, 0.60, 0.26, 16.0),
     "coast_redwood":       SpeciesTrait("coast_redwood",       True,  0.10, 0.75, 1.00, 0.46, 0.78, 0.95, 0.36, 29.0, 3.0, 28.0, 1.45, 0.42, 0.28, 0.44, 0.28, 6.8, 0.32, 0.90, 20.0, nurse_log_affinity=0.55),
     "quaking_aspen":       SpeciesTrait("quaking_aspen",       True,  0.45, 0.92, 1.00, 0.34, 0.64, 0.88, 0.24, 27.0, 2.2, 14.5, 0.36, 0.34, 0.24, 0.38, 0.20, 3.4, 0.65, 0.38, 22.0),
     "weeping_willow":      SpeciesTrait("weeping_willow",      True,  0.35, 0.85, 1.00, 0.58, 0.90, 1.00, 0.25, 22.0, 2.0, 12.5, 0.72, 0.32, 0.48, 0.45, 0.25, 4.4, 0.70, 0.28, 16.0),
@@ -146,15 +146,15 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
     "yosemite_valley": BiomeSpec(
         name="yosemite_valley", title="Yosemite Montane Watershed",
         extent_m=88.0, grid_n=160, erode_steps=65,
-        climate=ClimateConfig(wind_dir_deg=245.0, wind_speed_ms=5.8, annual_precip_mm=980.0, mean_temp_c=11.5, cell_size_m=0.55),
+        climate=ClimateConfig(wind_dir_deg=245.0, wind_speed_ms=5.8, annual_precip_mm=840.0, mean_temp_c=12.6, cell_size_m=0.55),
         sun_dir_env=(-0.62, 0.56, 0.55),
         canopy_species=("ponderosa_pine", "incense_cedar", "black_oak", "white_alder"),
         understory_species=("bracken_fern", "bunchgrass", "wildflower_clusters", "toadstool_mushrooms"),
-        sim_years=130, fire_year=92, water_basin_frac=0.14, creek_mode=True, creek_depth_m=0.45,
+        sim_years=130, fire_year=92, water_basin_frac=0.045, creek_mode=True, creek_depth_m=0.45,
         light_preset="golden_afternoon",
         ground_mat="forest_duff_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=105, target_understory_cap=680,
+        target_canopy_cap=175, target_understory_cap=680,
     ),
     "red_rock_desert": BiomeSpec(
         name="red_rock_desert", title="Red Rock Sonoran-Navajo Canyon",
@@ -195,7 +195,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.36, 0.74, 0.78), water_attenuation_dist=1.65,
         ground_mat="broadleaf_litter_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=115, target_understory_cap=760,
+        target_canopy_cap=180, target_understory_cap=760,
     ),
     # --- WAVE 2 BIOMES ---
     "coastal_bluff": BiomeSpec(
@@ -210,7 +210,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.24, 0.68, 0.80), water_attenuation_dist=1.9,
         ground_mat="coastal_sand_2k", rock_mat="coastal_sandstone_2k", talus_mat="coastal_sandstone_2k",
         riparian_mat="coastal_sand_2k", bed_mat="coastal_sand_2k", boulder_mat="coastal_sandstone_2k",
-        target_canopy_cap=52, target_understory_cap=380,
+        target_canopy_cap=82, target_understory_cap=380,
     ),
     "arctic_tundra_fjord": BiomeSpec(
         name="arctic_tundra_fjord", title="Arctic Permafrost Headland & Calving Glacier Fjord",
@@ -238,7 +238,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         water_attenuation_rgb=(0.55, 0.52, 0.36), water_attenuation_dist=0.95,
         ground_mat="mudflat_clay_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="mudflat_clay_2k", bed_mat="mudflat_clay_2k", boulder_mat="sierra_granite_2k",
-        target_canopy_cap=42, target_understory_cap=620,
+        target_canopy_cap=58, target_understory_cap=620,
     ),
     "mangrove_karst_wetland": BiomeSpec(
         name="mangrove_karst_wetland", title="Intertidal Mangrove & Karst Travertine Lagoon",
@@ -468,6 +468,12 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     if b == "urban_street_courtyard":
         # Paved asphalt/concrete strictly zero soil; tree-pit planters & courtyard beds hold fertile loam!
         soil_depth_m = np.where((np.abs(u) > 0.39) & (np.abs(u) < 0.72), 0.80, 0.0).astype(np.float32)
+    elif b == "yosemite_valley":
+        # Shallow granite-pavement glade / sunny rocky meadow bench (~20m x 17m in SE bench)
+        # where thin regolith (0.20 m) supports lush meadow grasses & herbs just below conifer root depth (0.28 m).
+        glade_d2 = ((X - 15.0) / 12.5) ** 2 + ((Z - 15.0) / 10.5) ** 2
+        glade_m = np.exp(-np.power(glade_d2, 1.35))
+        soil_depth_m = np.where(glade_m > 0.30, np.minimum(soil_depth_m, 0.20), soil_depth_m).astype(np.float32)
 
     hyd["slope_deg"] = slope_deg
     hyd["soil_depth_m"] = soil_depth_m
@@ -616,7 +622,7 @@ def simulate_biome_ecology(
         if tr.aquatic_only:
             return 1.0 if wm_v > 0.55 and sl_v < tr.max_slope_deg else 0.0
         # Intertidal red_mangrove can root right in shallow standing water!
-        if wm_v > 0.48 and tr.name not in ("red_mangrove", "cattail_reeds"):
+        if wm_v > 0.08 and tr.name not in ("red_mangrove", "cattail_reeds"):
             return 0.0
         if soil_v < tr.soil_min_m or sl_v > tr.max_slope_deg:
             return 0.0
@@ -729,7 +735,7 @@ def simulate_biome_ecology(
             for ex in plants:
                 if ex[6] < 0.5:
                     continue
-                min_d = max(1.6, ex[4] * 3.0 + 0.9)
+                min_d = max(1.35, ex[4] * 2.0 + 0.65)
                 if (ex[0] - x) ** 2 + (ex[1] - z) ** 2 < min_d * min_d:
                     too_close = True
                     break
@@ -799,7 +805,7 @@ def simulate_biome_ecology(
             vigor = (l_factor ** 0.80) * (m_factor ** 0.75) * wind_stunt
             rem_h = max(0.04, 1.0 - p[3] / (tr.h_max_m * wind_stunt))
             p[3] = min(tr.h_max_m * wind_stunt, p[3] + tr.growth_m_yr * dt_yr * vigor * rem_h)
-            p[4] = min(tr.dbh_max_m, p[4] + (tr.dbh_max_m / 95.0) * dt_yr * (0.28 + 0.72 * vigor))
+            p[4] = min(tr.dbh_max_m, max(0.05, tr.dbh_max_m * ((p[3] / max(tr.h_max_m, 1.0)) ** 1.12)))
             p[5] += float(dt_yr)
             p[9] = 1.0 - min(l_factor, m_factor)  # instantaneous stress
 
@@ -848,13 +854,24 @@ def simulate_biome_ecology(
 
     # Assemble final biome-coupled Canopy `PlantIndividual` records (decomposed young dead saplings return to humus; mature dead trees stay as snags/nurse logs!)
     individuals: list[PlantIndividual] = []
-    n_dead_kept = 0
+    n_snags_kept = 0
+    n_logs_kept = 0
     for p in plants:
         x, z, sp_f, h_m, dbh_m, age, alive_f, char_h, nlog_f, stress, sd_f = p
         if alive_f < 0.5:
-            if h_m < 4.8 or n_dead_kept >= 14:
-                continue
-            n_dead_kept += 1
+            is_log = (nlog_f > 0.5)
+            if is_log:
+                if h_m < 5.0 or n_logs_kept >= 6:
+                    continue
+                n_logs_kept += 1
+            else:
+                if h_m >= 9.0 and _samp(lai_np, x, z) >= 0.55 and _samp(soil_depth, x, z) >= 0.28 and n_snags_kept < 3:
+                    n_snags_kept += 1
+                elif h_m >= 6.0 and n_logs_kept < 6:
+                    nlog_f = 1.0
+                    n_logs_kept += 1
+                else:
+                    continue
         tr = canopy_pool[int(sp_f)]
         yg = _samp(H, x, z)
         wx_loc = _samp(wind_x, x, z) * tr.wind_flex / 10.0

@@ -222,14 +222,13 @@ def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
     top_h = max(8, int(0.35 * ph))
     top = panel_rgb[:top_h]
     luma = 0.2126 * top[..., 0] + 0.7152 * top[..., 1] + 0.0722 * top[..., 2]
-    sky = (luma > 0.45) & ((top[..., 2] - top[..., 0]) > -0.02)
+    sky = (luma > 0.50) & ((top[..., 2] - top[..., 0]) > -0.02) & ((top[..., 2] - top[..., 1]) > -0.03)
     if float(sky.mean()) < 0.20 or top_h < 12 or pw < 16:
         return None
-    # Vertical column discontinuities where both sides are sky pixels
-    sky_v = sky[:, 1:] & sky[:, :-1]
+    # Vertical column discontinuities with 2-pixel pure-sky support on both sides (rejects foliage/trunk AA edges!)
     dv = np.abs(luma[:, 1:] - luma[:, :-1])
     for x in range(2, pw - 3):
-        m = sky_v[:, x]
+        m = sky[:, x - 1] & sky[:, x] & sky[:, x + 1] & sky[:, x + 2]
         n_m = int(m.sum())
         if n_m < max(10, int(0.18 * top_h)):
             continue
@@ -239,11 +238,10 @@ def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
             nb_r = float(np.median(dv[m, x + 1 : x + 3])) if x + 3 <= pw - 1 else 0.0
             if max(nb_l, nb_r) < 0.025:
                 return f"V@{x}"
-    # Horizontal row discontinuities where both sides are sky pixels
-    sky_h = sky[1:, :] & sky[:-1, :]
+    # Horizontal row discontinuities with 2-pixel pure-sky support on both sides
     dh = np.abs(luma[1:, :] - luma[:-1, :])
     for y in range(2, top_h - 3):
-        m = sky_h[y, :]
+        m = sky[y - 1, :] & sky[y, :] & sky[y + 1, :] & sky[y + 2, :]
         n_m = int(m.sum())
         if n_m < max(16, int(0.20 * pw)):
             continue

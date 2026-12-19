@@ -723,13 +723,18 @@ def build_terrain_water_mesh(
         return None
 
     # Smooth final water elevation gently across transition between sloped creek & flat basin;
-    # tuck inactive bank perimeter vertices cleanly beneath terrain so zero shadow-gap seams appear!
-    Y_wat_sm = _smooth2d(np.where(active, Y_wat, Y_ter - 0.08), passes=3)
-    # Keep flat basins strictly level where basin dominates
-    if basin_frac is not None and basin_frac > 0.0:
+    # for open sea basins keep the plane dead-flat and extend 4 cells landward under sloping beach
+    # so per-pixel terrain intersection draws a razor-smooth curved shoreline (zero coarse sawtooth!).
+    is_flat_open_sea = (not open_edge_trim) and (basin_frac is not None) and (basin_frac > 0.0) and (not creek_mode)
+    if is_flat_open_sea:
         basin_y = base_y + float(basin_frac) * height_scale_m
-        Y_wat_sm = np.maximum(Y_wat_sm, basin_y)
-    Y_wat_sm = np.where(active, Y_wat_sm, np.minimum(Y_wat_sm, Y_ter - 0.05))
+        Y_wat_sm = np.full((ny, nx), basin_y, dtype=np.float32)
+    else:
+        Y_wat_sm = _smooth2d(np.where(active, Y_wat, Y_ter - 0.08), passes=3)
+        if basin_frac is not None and basin_frac > 0.0:
+            basin_y = base_y + float(basin_frac) * height_scale_m
+            Y_wat_sm = np.maximum(Y_wat_sm, basin_y)
+        Y_wat_sm = np.where(active, Y_wat_sm, np.minimum(Y_wat_sm, Y_ter - 0.05))
 
     depth_vis = np.maximum(0.0, Y_wat_sm - Y_ter)
     # Mask quads that have genuine visible water (at least 1 corner submerged or immediately touching bank)
@@ -750,6 +755,10 @@ def build_terrain_water_mesh(
         (depth_vis[:-1, :-1] > 0.0005) | (depth_vis[:-1, 1:] > 0.0005)
         | (depth_vis[1:, :-1] > 0.0005) | (depth_vis[1:, 1:] > 0.0005)
     )
+    if is_flat_open_sea:
+        for _ in range(4):
+            p = np.pad(cell_wet, 1, mode="edge")
+            cell_wet = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | p[1:-1, 1:-1]
     if open_edge_trim:
         # Trim exact outer 1-cell border so inland water never pokes out past plinth cutaway skirt!
         cell_wet[0, :] = False; cell_wet[-1, :] = False; cell_wet[:, 0] = False; cell_wet[:, -1] = False
@@ -1260,10 +1269,8 @@ def simulate_glacial_uvalley_pde_gpu(
             d_axis = (Y - c_line).abs()
             slope_tilt = 0.08 * (-X)
 
-        # Plane/smooth glaciated valley floor before carving so valley center is a broad lush meadow
-        H = H * (0.28 + 0.72 * torch.sigmoid((d_axis - 0.38) / 0.08))
         # Deterministic FFT multi-scale rock-spur/buttress modulation field (k in [3..16], beta=2.4)
-        # so glacial walls carve into craggy 3D spurs, ribs & chutes instead of ruler-straight ramps!
+        # so the back-west granite headwall carves into craggy 3D spurs, ribs & chutes!
         b_gen = torch.Generator(device=device).manual_seed(4049)
         ky_b = torch.fft.fftfreq(ny, device=device)[:, None] * float(ny)
         kx_b = torch.fft.rfftfreq(nx, device=device)[None, :] * float(nx)
@@ -1275,28 +1282,33 @@ def simulate_glacial_uvalley_pde_gpu(
         b_fld = torch.fft.irfft2(torch.complex(br, bi) * amp_b, s=(ny, nx))
         b_min, b_max = b_fld.min(), b_fld.max()
         buttress = ((b_fld - b_min) / (b_max - b_min).clamp_min(1e-5)).clamp(0.0, 1.0)
+
+        # Broad, gently undulating valley meadow & forested benchlands (~68% < 18 deg soil-mantled ground!)
+        # backed by a dramatic craggy granite cliff headwall along the back-west flank.
+        x_back = (-X - 0.32 + 0.14 * torch.sin(Y * 2.2)) if channel_axis == "z" else (-Y - 0.32 + 0.14 * torch.sin(X * 2.2))
+        meadow_und = 1.65 * (H - H.min()) / (H.max() - H.min()).clamp_min(1.0)
+        H = meadow_und + 0.95 * buttress
+
         # Accumulate glacier ice depth in trunk trough (Glen n=3 basal velocity u_b ~ h_ice^3 * |grad S|^2)
-        h_max_ice = 14.0 * float(ice_flux)
-        valley_well = torch.exp(-(d_axis / 0.36).pow(2.2))
+        h_max_ice = 12.0 * float(ice_flux)
+        valley_well = torch.exp(-(d_axis / 0.44).pow(2.2))
+        back_wall_m = torch.sigmoid((x_back - 0.22) / 0.085) * ((x_back - 0.10).clamp_min(0.0) / 0.58).clamp(0.0, 1.25).pow(1.05)
         for _ in range(max(1, int(steps))):
-            S_bed = H + slope_tilt * 22.0
+            S_bed = H + slope_tilt * 16.0
             h_ice = (h_max_ice * valley_well * (1.0 - 0.35 * (H - H.min()) / (H.max() - H.min()).clamp_min(1.0))).clamp_min(0.0)
             S_surf = S_bed + h_ice
             Sp = F.pad(S_surf[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
             gx = (Sp[1:-1, 2:] - Sp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
             gy = (Sp[2:, 1:-1] - Sp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
             gmag = torch.sqrt(gx * gx + gy * gy + 1e-6)
-            # Glen's flow law basal sliding abrasion ~ (rho g h_ice |grad S|)^3 * h_ice
-            abr = (0.0028 * (h_ice / max(h_max_ice, 1.0)).pow(1.6) * (0.35 + gmag.pow(1.15))).clamp(0.0, 0.22)
-            # Carve trough floor & steepen headwalls via lateral buttress abrasion + mild smoothing
+            abr = (0.0020 * (h_ice / max(h_max_ice, 1.0)).pow(1.6) * (0.30 + gmag.pow(1.10))).clamp(0.0, 0.14)
             H_sm = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
-            H = H - abr * (1.0 + 0.8 * valley_well) + 0.04 * (H_sm - H)
-            # Uplift granite flank shoulders sharply along glacial trimline with 3D rock-spur modulation
-            flank = torch.sigmoid((d_axis - 0.54) / 0.075)
-            H = H + 0.38 * flank * (0.78 + 0.44 * buttress) * float(ice_flux)
+            H = H - abr * (1.0 + 0.6 * valley_well) + 0.06 * (H_sm - H) * (1.0 - 0.75 * back_wall_m.clamp(0.0, 1.0))
+            H = H + 0.39 * back_wall_m * (0.72 + 0.52 * buttress) * float(ice_flux)
+            H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=48.5, rate=0.14)
 
-        # Gentle incised glacial meltwater thalweg along valley center
-        thal = -1.35 * torch.exp(-(d_axis / 0.10).pow(2.2))
+        # Gentle meandering shallow glacial meltwater creek along valley bench edge
+        thal = -0.90 * torch.exp(-(d_axis / 0.085).pow(2.2))
         H = H + thal
         H = (H - H.min()).clamp_min(0.0)
     return H.cpu().numpy().astype(np.float32)
@@ -1662,17 +1674,25 @@ def simulate_differential_weathering_basin_pde_gpu(
             H = H * (1.0 - 0.82 * lag_m)
             H = (H - H.min()).clamp_min(0.0)
         else:
-            # Saprolite etchplain stripping around resistant NW granite batholith kopje tors + SE watering pan
-            t1 = torch.exp(-(((X + 0.40) / 0.20).pow(2) + ((Y + 0.32) / 0.17).pow(2)).pow(1.18))
-            t2 = torch.exp(-(((X + 0.17) / 0.15).pow(2) + ((Y + 0.39) / 0.14).pow(2)).pow(1.22))
-            t3 = torch.exp(-(((X + 0.48) / 0.14).pow(2) + ((Y + 0.08) / 0.13).pow(2)).pow(1.25))
-            kopje_hard = torch.maximum(t1, torch.maximum(t2, t3)) * (0.76 + 0.36 * joint)
+            # Saprolite etchplain stripping around craggy flat-topped jointed granite kopje tors + SE watering pan
+            def _tor(cx_t: float, cy_t: float, rx_t: float, ry_t: float, cap_h: float):
+                r_j = torch.sqrt(((X - cx_t) / rx_t).pow(2) + ((Y - cy_t) / ry_t).pow(2) + 1e-6)
+                # Warped angular footprint + stepped flat-topped plateau bench (zero smooth Play-Doh cones!)
+                r_w = r_j + 0.24 * (joint - 0.5)
+                raw = (1.15 - r_w).clamp(0.0, 1.0).pow(1.6)
+                stepped = torch.tanh(raw * 3.1) * 0.72 + (raw > 0.36).float() * 0.18 * (raw - 0.36).clamp_min(0.0)
+                return (cap_h * (stepped * 0.90 + 0.14 * (joint - 0.3) * (raw > 0.18).float())).clamp_min(0.0)
+
+            tor1 = _tor(-0.40, -0.32, 0.24, 0.20, 10.6)
+            tor2 = _tor(-0.14, -0.39, 0.18, 0.16, 8.2)
+            tor3 = _tor(-0.49, -0.06, 0.17, 0.15, 7.6)
+            kopje_h = torch.maximum(tor1, torch.maximum(tor2, tor3))
+            kopje_hard = (kopje_h / 9.2).clamp(0.0, 1.0)
             pan = torch.exp(-(((X - 0.28) / 0.24).pow(2) + ((Y - 0.26) / 0.21).pow(2)))
-            H = H_cr * (0.18 + 0.28 * kopje_hard) + 10.2 * kopje_hard + 1.85 - 2.6 * pan + 0.55 * (X * 0.28 - Y * 0.32)
+            H = H_cr * (0.16 + 0.26 * kopje_hard) + kopje_h + 1.85 - 2.6 * pan + 0.55 * (X * 0.28 - Y * 0.32)
             for _ in range(max(1, int(steps))):
                 soft = (1.0 - kopje_hard).clamp(0.05, 1.0)
                 H_sm = F.avg_pool2d(F.pad(H[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
-                # Sheetwash diffusion planes the saprolite etchplain flat while leaving steep jointed granite tors
                 H = H + 0.22 * soft * (H_sm - H) - 0.014 * soft * (1.0 - pan)
                 H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=39.5, rate=0.14)
             H = H * (1.0 - 0.78 * pan)

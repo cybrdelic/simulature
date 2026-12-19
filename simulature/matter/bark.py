@@ -30,9 +30,9 @@ class BarkRecipe:
 
 BARK_PRESETS = {
     "ponderosa_pine": {
-        "outer_rgb":   (0.49, 0.43, 0.36),   # sun-weathered dry silver-buff outer cork plates
-        "inner_rgb":   (0.57, 0.36, 0.22),   # warm cinnamon-rust freshly shed inner rhytidome scales
-        "fissure_rgb": (0.14, 0.095, 0.068), # deep umber fibrous fissure bark (never flat black void!)
+        "outer_rgb":   (0.54, 0.39, 0.27),   # sunlit cinnamon-ochre jigsaw outer cork plates
+        "inner_rgb":   (0.64, 0.36, 0.19),   # warm cinnamon-rust freshly shed inner rhytidome scales
+        "fissure_rgb": (0.15, 0.092, 0.060), # deep umber fibrous fissure bark (never flat black void!)
         "aniso_ratio": 3.8,                  # tall interlocking jigsaw plates
         "plate_scale": 12.0,
         "fissure_mm":  16.5,                 # physical depth without stretched vertical wall spikes

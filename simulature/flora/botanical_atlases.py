@@ -32,9 +32,9 @@ def _render_redwood_quadrant(rng: np.random.Generator, variant: int, q_size: int
     S = float(q_size)
     tone = [0.90, 1.00, 1.08, 0.85][variant]
     c_stem = np.array([0.145, 0.068, 0.032], np.float32)
-    c_in = np.array([0.016, 0.056, 0.020], np.float32) * tone
-    c_mid = np.array([0.032, 0.095, 0.030], np.float32) * tone
-    c_tip = np.array([0.062, 0.142, 0.042], np.float32) * tone
+    c_in = np.array([0.024, 0.075, 0.026], np.float32) * tone
+    c_mid = np.array([0.048, 0.132, 0.040], np.float32) * tone
+    c_tip = np.array([0.095, 0.195, 0.058], np.float32) * tone
 
     # Main arching branchlet + 4 paired flat lateral sprays
     b0 = (S * 0.50, S * 0.94)
@@ -334,16 +334,16 @@ def make_global_tree_atlases(cache_dir: Path | None = None) -> dict[str, tuple[b
     out: dict[str, tuple[bytes, bytes]] = {}
     for tag, fn, seed, bcol, nstr in specs:
         if cache_dir is not None:
-            pa = cache_dir / f"botanical_ext_v1_{tag}_rgba.png"
-            pn = cache_dir / f"botanical_ext_v1_{tag}_nrm.png"
+            pa = cache_dir / f"botanical_ext_v2_{tag}_rgba.png"
+            pn = cache_dir / f"botanical_ext_v2_{tag}_nrm.png"
             if pa.is_file() and pn.is_file():
                 out[tag] = (pa.read_bytes(), pn.read_bytes())
                 continue
         ab, nb = _build_species_atlas(fn, seed, bcol, nstr, None, tag)
         if cache_dir is not None:
             cache_dir.mkdir(parents=True, exist_ok=True)
-            (cache_dir / f"botanical_ext_v1_{tag}_rgba.png").write_bytes(ab)
-            (cache_dir / f"botanical_ext_v1_{tag}_nrm.png").write_bytes(nb)
+            (cache_dir / f"botanical_ext_v2_{tag}_rgba.png").write_bytes(ab)
+            (cache_dir / f"botanical_ext_v2_{tag}_nrm.png").write_bytes(nb)
         out[tag] = (ab, nb)
     return out
 
@@ -701,8 +701,8 @@ def make_cactus_and_plant_pbr_maps(res: int = 512) -> dict[str, tuple[Image.Imag
     g_mid = np.exp(-(((xx - 0.5) / 0.10) ** 2))
     g_mic = 0.5 * _n2(64, 16) + 0.5 * _n2(140, 28)
     h_gr = 0.35 + 0.36 * g_rib + 0.22 * g_mid + 0.06 * g_mic
-    c_gr0 = np.array([0.042, 0.098, 0.020], np.float32)
-    c_gr1 = np.array([0.138, 0.215, 0.046], np.float32)
+    c_gr0 = np.array([0.11, 0.18, 0.055], np.float32)
+    c_gr1 = np.array([0.24, 0.30, 0.095], np.float32)
     alb_gr = (c_gr0 * (1.0 - yy[..., None]) + c_gr1 * yy[..., None]) * (0.86 + 0.22 * g_rib[..., None] + 0.06 * np.clip(g_mic, -1.0, 1.0)[..., None])
     alb_gr = alb_gr + np.array([0.025, 0.032, 0.008], np.float32) * g_mid[..., None]
     rgh_gr = np.clip(0.50 + 0.14 * (1.0 - g_mid) + 0.06 * np.clip(g_mic, -0.5, 0.5), 0.46, 0.70)
@@ -773,27 +773,27 @@ def build_global_bough_prototypes(
 
     rng = np.random.default_rng(seed + abs(hash(species_key)) % 997)
     palettes = {
-        "redwood":  [(np.array([0.26, 0.34, 0.26], np.float32), np.array([0.42, 0.52, 0.38], np.float32)),
-                     (np.array([0.32, 0.42, 0.30], np.float32), np.array([0.52, 0.62, 0.44], np.float32)),
-                     (np.array([0.22, 0.30, 0.24], np.float32), np.array([0.38, 0.46, 0.34], np.float32))],
-        "acacia":   [(np.array([0.42, 0.48, 0.32], np.float32), np.array([0.62, 0.68, 0.44], np.float32)),
-                     (np.array([0.46, 0.52, 0.34], np.float32), np.array([0.68, 0.72, 0.48], np.float32)),
-                     (np.array([0.36, 0.42, 0.28], np.float32), np.array([0.54, 0.60, 0.38], np.float32))],
-        "aspen":    [(np.array([0.52, 0.58, 0.36], np.float32), np.array([0.78, 0.80, 0.42], np.float32)),
-                     (np.array([0.66, 0.64, 0.30], np.float32), np.array([0.92, 0.84, 0.36], np.float32)),
-                     (np.array([0.44, 0.52, 0.34], np.float32), np.array([0.66, 0.72, 0.40], np.float32))],
-        "willow":   [(np.array([0.40, 0.50, 0.36], np.float32), np.array([0.60, 0.70, 0.48], np.float32)),
-                     (np.array([0.46, 0.56, 0.40], np.float32), np.array([0.68, 0.76, 0.54], np.float32)),
-                     (np.array([0.34, 0.44, 0.32], np.float32), np.array([0.52, 0.62, 0.44], np.float32))],
-        "maple":    [(np.array([0.58, 0.24, 0.20], np.float32), np.array([0.82, 0.36, 0.26], np.float32)),
-                     (np.array([0.66, 0.28, 0.22], np.float32), np.array([0.90, 0.44, 0.28], np.float32)),
-                     (np.array([0.46, 0.20, 0.18], np.float32), np.array([0.68, 0.30, 0.22], np.float32))],
-        "bamboo":   [(np.array([0.38, 0.48, 0.32], np.float32), np.array([0.58, 0.68, 0.42], np.float32)),
-                     (np.array([0.44, 0.54, 0.34], np.float32), np.array([0.66, 0.74, 0.46], np.float32)),
-                     (np.array([0.32, 0.42, 0.28], np.float32), np.array([0.50, 0.60, 0.38], np.float32))],
-        "mangrove": [(np.array([0.32, 0.44, 0.30], np.float32), np.array([0.50, 0.62, 0.40], np.float32)),
-                     (np.array([0.38, 0.50, 0.34], np.float32), np.array([0.58, 0.70, 0.44], np.float32)),
-                     (np.array([0.26, 0.38, 0.26], np.float32), np.array([0.42, 0.54, 0.34], np.float32))],
+        "redwood":  [(np.array([0.56, 0.68, 0.54], np.float32), np.array([0.80, 0.94, 0.70], np.float32)),
+                     (np.array([0.64, 0.76, 0.58], np.float32), np.array([0.88, 0.98, 0.74], np.float32)),
+                     (np.array([0.56, 0.66, 0.52], np.float32), np.array([0.76, 0.88, 0.66], np.float32))],
+        "acacia":   [(np.array([0.72, 0.78, 0.56], np.float32), np.array([0.96, 1.04, 0.72], np.float32)),
+                     (np.array([0.78, 0.84, 0.60], np.float32), np.array([1.04, 1.08, 0.76], np.float32)),
+                     (np.array([0.68, 0.74, 0.52], np.float32), np.array([0.88, 0.94, 0.66], np.float32))],
+        "aspen":    [(np.array([0.76, 0.82, 0.56], np.float32), np.array([1.02, 1.08, 0.66], np.float32)),
+                     (np.array([0.88, 0.86, 0.52], np.float32), np.array([1.14, 1.10, 0.62], np.float32)),
+                     (np.array([0.72, 0.78, 0.52], np.float32), np.array([0.94, 1.00, 0.62], np.float32))],
+        "willow":   [(np.array([0.70, 0.82, 0.60], np.float32), np.array([0.96, 1.04, 0.76], np.float32)),
+                     (np.array([0.76, 0.88, 0.64], np.float32), np.array([1.02, 1.06, 0.80], np.float32)),
+                     (np.array([0.66, 0.76, 0.56], np.float32), np.array([0.86, 0.96, 0.70], np.float32))],
+        "maple":    [(np.array([0.84, 0.42, 0.34], np.float32), np.array([1.10, 0.56, 0.42], np.float32)),
+                     (np.array([0.92, 0.48, 0.36], np.float32), np.array([1.18, 0.64, 0.44], np.float32)),
+                     (np.array([0.78, 0.36, 0.30], np.float32), np.array([0.98, 0.48, 0.38], np.float32))],
+        "bamboo":   [(np.array([0.70, 0.82, 0.58], np.float32), np.array([0.96, 1.02, 0.70], np.float32)),
+                     (np.array([0.76, 0.88, 0.62], np.float32), np.array([1.02, 1.04, 0.74], np.float32)),
+                     (np.array([0.66, 0.76, 0.54], np.float32), np.array([0.88, 0.96, 0.66], np.float32))],
+        "mangrove": [(np.array([0.64, 0.78, 0.56], np.float32), np.array([0.88, 0.96, 0.68], np.float32)),
+                     (np.array([0.70, 0.84, 0.60], np.float32), np.array([0.94, 0.98, 0.72], np.float32)),
+                     (np.array([0.60, 0.72, 0.52], np.float32), np.array([0.80, 0.90, 0.64], np.float32))],
     }
     tints = palettes.get(species_key, palettes["mangrove"])
     is_weeping = (species_key == "willow")
@@ -828,20 +828,20 @@ def build_global_bough_prototypes(
                     flip_u=bool(rng.integers(0, 2)), weeping_uv=True,
                 )
         else:
-            n_forks = 5 if is_flat else 4
+            n_forks = 6 if species_key == "redwood" else (5 if is_flat else 4)
             for fk in range(n_forks):
                 az = fk * (2.0 * math.pi / n_forks) + float(rng.uniform(-0.32, 0.32))
                 el = float(rng.uniform(-0.06, 0.22)) if is_flat else float(rng.uniform(0.10, 0.55))
                 tdir = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], np.float32)
                 tlen = float(rng.uniform(0.32, 0.44))
                 _, d, u_a, v_a = _add_woody_twig(pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen, 0.007, 0.0026, rng, np.array([0.52, 0.46, 0.40], np.float32))
-                n_spr = 5 if species_key in ("redwood", "acacia") else 4
+                n_spr = 6 if species_key == "redwood" else (5 if species_key == "acacia" else 4)
                 for si in range(n_spr):
                     tf = 0.16 + 0.80 * (si / float(max(1, n_spr - 1)))
                     s_root = d * (tlen * tf)
                     yaw = (si - 0.5 * (n_spr - 1)) * float(rng.uniform(0.34, 0.58))
                     roll = float(rng.uniform(-0.55, 0.55)) if is_flat else float(rng.uniform(-0.85, 0.85))
-                    dz_bias = -0.14 if species_key == "redwood" else (0.04 if species_key == "acacia" else float(rng.uniform(-0.18, 0.24)))
+                    dz_bias = -0.04 if species_key == "redwood" else (0.04 if species_key == "acacia" else float(rng.uniform(-0.18, 0.24)))
                     fwd = d * math.cos(yaw) + u_a * math.sin(yaw) + np.array([0.0, 0.0, dz_bias], np.float32)
                     fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
                     lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
@@ -849,12 +849,14 @@ def build_global_bough_prototypes(
                     up0 = np.cross(lat0, fwd)
                     side = lat0 * math.cos(roll) + up0 * math.sin(roll)
                     up = np.cross(side, fwd)
-                    s_len = float(rng.uniform(0.36, 0.50))
-                    s_wid = s_len * (0.72 if species_key in ("redwood", "bamboo") else 0.92)
+                    s_len = float(rng.uniform(0.24, 0.34)) if species_key == "redwood" else float(rng.uniform(0.36, 0.50))
+                    s_wid = s_len * (0.56 if species_key == "redwood" else (0.72 if species_key == "bamboo" else 0.92))
                     _add_curved_sprig(
                         pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
                         length=s_len, width=s_wid, arch=0.14 if is_flat else 0.10, camber=0.07,
                         quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
                     )
-        out_protos.append(_finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.18, sky_bias=0.16))
+        b_rad = 0.36 if species_key == "redwood" else 0.28
+        s_bias = 0.28 if species_key == "redwood" else 0.22
+        out_protos.append(_finalize_volumetric_bough(pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=b_rad, sky_bias=s_bias))
     return out_protos

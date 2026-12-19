@@ -345,17 +345,21 @@ class WorldLightPreset:
     cloud_cover: float
     sky_exposure: float
     exp_comp: float
+    tone_mapper: str = "agx"
+    contrast: float = 1.05
+    saturation: float = 1.02
+    fog_density: float = 0.0024
 
 
 WORLD_LIGHTS: dict[str, WorldLightPreset] = {
-    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.68,0.46,0.56", 98000.0, "1.00,0.88,0.74", 0.22, 1.15, 0.35),
-    "clear_day":        WorldLightPreset("clear_day",        "0.42,0.82,0.39", 104000.0, "1.00,0.97,0.93", 0.14, 1.25, 0.25),
-    "desert_sun":       WorldLightPreset("desert_sun",       "-0.74,0.50,0.45", 108000.0, "1.00,0.91,0.78", 0.08, 1.10, 0.22),
-    "tropical_canopy":  WorldLightPreset("tropical_canopy",  "0.26,0.88,0.39", 106000.0, "1.00,0.96,0.89", 0.34, 1.38, 0.55),
-    "pnw_dappled":      WorldLightPreset("pnw_dappled",      "-0.52,0.62,0.58",  82000.0, "0.96,0.97,1.00", 0.48, 1.55, 0.65),
-    "arctic_low":       WorldLightPreset("arctic_low",       "-0.78,0.28,0.56",  74000.0, "0.94,0.96,1.00", 0.30, 1.20, 0.20),
-    "winter_crisp":     WorldLightPreset("winter_crisp",     "-0.60,0.42,0.68",  84000.0, "0.95,0.96,1.00", 0.24, 1.15, 0.18),
-    "autumn_gold":      WorldLightPreset("autumn_gold",      "-0.76,0.34,0.55",  92000.0, "1.00,0.78,0.54", 0.22, 1.05, 0.42),
+    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.74,0.40,0.54", 128000.0, "1.00,0.90,0.76", 0.36, 1.45, 0.95, "agx", 1.06, 1.02, 0.0024),
+    "clear_day":        WorldLightPreset("clear_day",        "0.42,0.76,0.49",  124000.0, "1.00,0.97,0.93", 0.24, 1.40, 0.82, "agx", 1.05, 1.02, 0.0020),
+    "desert_sun":       WorldLightPreset("desert_sun",       "-0.76,0.42,0.49", 132000.0, "1.00,0.92,0.80", 0.22, 1.35, 0.78, "agx", 1.06, 1.00, 0.0022),
+    "tropical_canopy":  WorldLightPreset("tropical_canopy",  "0.26,0.84,0.47",  122000.0, "1.00,0.96,0.89", 0.36, 1.48, 1.08, "agx", 1.05, 1.03, 0.0038),
+    "pnw_dappled":      WorldLightPreset("pnw_dappled",      "-0.58,0.48,0.66", 118000.0, "1.00,0.95,0.88", 0.42, 1.55, 1.12, "agx", 1.05, 1.02, 0.0040),
+    "arctic_low":       WorldLightPreset("arctic_low",       "-0.78,0.28,0.56",  92000.0, "0.94,0.96,1.00", 0.30, 1.30, 0.52, "agx", 1.05, 1.02, 0.0030),
+    "winter_crisp":     WorldLightPreset("winter_crisp",     "-0.60,0.42,0.68", 100000.0, "0.95,0.96,1.00", 0.26, 1.30, 0.52, "agx", 1.05, 1.02, 0.0026),
+    "autumn_gold":      WorldLightPreset("autumn_gold",      "-0.76,0.34,0.55", 118000.0, "1.00,0.80,0.58", 0.28, 1.35, 0.92, "agx", 1.06, 1.04, 0.0026),
 }
 
 
@@ -411,7 +415,11 @@ def run_world_rt_shots(
         "--sun-dir", light.sun_dir, "--sun-intensity", str(light.sun_intensity),
         "--sun-color", light.sun_color, "--cloud-cover", str(light.cloud_cover),
         "--sky-exposure", str(light.sky_exposure), "--exp-comp", str(light.exp_comp),
+        "--tone-mapper", light.tone_mapper, "--contrast", str(light.contrast),
+        "--saturation", str(light.saturation),
     ]
+    if light.fog_density > 0.0:
+        cmd.extend(["--fog", str(light.fog_density)])
     proc = subprocess.run(cmd, input="\n".join(lines) + "\n", text=True, capture_output=True, cwd=str(exe.parent))
     if proc.returncode != 0:
         raise RuntimeError(f"World RT pass '{light.key}' failed:\n{proc.stderr[-1500:]}\n{proc.stdout[-1500:]}")

@@ -28,6 +28,13 @@ from simulature.flora.botanical_plants import (
     BiophysicalPlantMesh,
     build_botanical_plant,
 )
+from simulature.flora.ground_cover import (
+    build_creeping_groundcover_mat_variants,
+    build_fallen_deadwood_variants,
+    build_fallen_leaf_mound_variants,
+    build_ground_grass_carpet_variants,
+    build_ground_pebble_cluster_variants,
+)
 
 __all__ = [
     "build_botanical_bough_prototypes",
@@ -51,4 +58,9 @@ __all__ = [
     "SUPPORTED_BOTANICAL_PLANTS",
     "BiophysicalPlantMesh",
     "build_botanical_plant",
+    "build_creeping_groundcover_mat_variants",
+    "build_ground_grass_carpet_variants",
+    "build_fallen_deadwood_variants",
+    "build_ground_pebble_cluster_variants",
+    "build_fallen_leaf_mound_variants",
 ]

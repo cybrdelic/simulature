@@ -20,9 +20,9 @@ strictly on CUDA from peer-reviewed materials-science & computational-mechanics 
       contact-settled polyhedral mineral clasts (zero interpenetration, 3-point resting tilt)
       on oxidized tar flood coat
   - cast_iron_2k:
-      Green-sand foundry DEM dimple imprint + Dorsey gravity moisture-film runoff +
-      Merillou/Jain chloride pitting PDE + Pilling-Bedworth (PBR = 2.14) oxide buckling &
-      brittle delamination + Kubelka-Munk multi-layer iron-oxide patina
+      Green-sand foundry mold dimple skin + 85-step electrochemical pitting corrosion &
+      dendritic rust-front PDE on a 384x384 torus + oxide spalling & multi-phase Fe-oxide
+      chemistry (magnetite mill-scale, mahogany hematite, powdery ochre goethite)
   - coastal_sand_2k:
       Duran / Nishimori-Ouchi polydisperse 2-species (light quartz vs heavy lag) Aeolian
       saltation + impact-splash reptation + BCRE 33-deg avalanche PDE + packed sub-mm DEM
@@ -48,11 +48,11 @@ from simulature.matter._viscoplastic import (
     _axes,
     _multiscale,
     _periodic_blur,
+    _periodic_laplacian,
     _sample_periodic,
     _smoothstep,
     simulate_bingham_broom_mortar,
     simulate_bingham_stucco_mpm,
-    simulate_pilling_bedworth_corrosion,
     simulate_polydisperse_aeolian_sand,
     solve_phase_field_fracture,
 )
@@ -255,7 +255,7 @@ def gen_asphalt_weathered(out_dir: Path, res: int = 2048, seed: int = 101):
     # Subtle wheel-track rubber darkening & aggregate exposure contrast
     albedo = albedo * (1.0 - 0.13 * wheel_track[..., None] * (1.0 - 0.55 * exposed_stone[..., None]))
     albedo = torch.lerp(albedo, torch.tensor([0.024, 0.025, 0.028], device=DEVICE), (tar_seal * 0.84)[..., None])
-    albedo = (albedo * (1.0 - 0.62 * crack_open[..., None])).clamp(0.022, 1.0)
+    albedo = (albedo * (1.0 - 0.68 * crack_open[..., None]) * (0.58 + 0.42 * ao[..., None])).clamp(0.020, 0.88)
 
     rough = 0.86 - 0.22 * exposed_stone - 0.11 * wheel_track * exposed_stone + 0.06 * silt_w
     rough = torch.lerp(rough, torch.full_like(rough, 0.26), tar_seal * 0.84)
@@ -402,7 +402,7 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expan
     albedo = torch.lerp(albedo, torch.tensor([0.21, 0.185, 0.148], device=DEVICE), (tannin * 0.30)[..., None])
     albedo = torch.lerp(albedo, torch.tensor([0.23, 0.215, 0.195], device=DEVICE), (spall_chip * 0.55)[..., None])
     albedo = torch.lerp(albedo, torch.tensor([0.055, 0.052, 0.046], device=DEVICE), (joint * 0.92)[..., None])
-    albedo = (albedo * (1.0 - 0.36 * hairline[..., None])).clamp(0.04, 1.0)
+    albedo = (albedo * (1.0 - 0.42 * hairline[..., None]) * (0.58 + 0.42 * ao[..., None])).clamp(0.024, 0.88)
 
     rough = (
         0.86
@@ -489,7 +489,7 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     rain_streak = _multiscale(res, [(22, 4, 0.55), (54, 9, 0.45)], gen)
     drip_src = _periodic_blur(lip, sigma_y=max(2.0, 16.0 * px_per_mm), sigma_x=max(0.8, 3.0 * px_per_mm))
     drip_stain = _smoothstep(0.08, 0.42, drip_src) * _smoothstep(-0.2, 1.2, rain_streak) * 0.16
-    albedo = (albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.38 * hairline[..., None])).clamp(0.04, 1.0)
+    albedo = (albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.45 * hairline[..., None]) * (0.54 + 0.46 * ao[..., None])).clamp(0.028, 0.88)
 
     rough = (0.91 - 0.22 * flatness - 0.36 * silica_glint + 0.06 * recess_w * sand_grit.clamp_min(0.0) + 0.05 * plowed_groove.clamp(0, 1)).clamp(0.42, 0.97)
     metal = torch.zeros_like(rough)
@@ -598,7 +598,7 @@ def gen_roof_gravel(out_dir: Path, res: int = 2048, seed: int = 505):
     deep_cav = 1.0 - _smoothstep(h_low - 1.0, h_low + 4.8, h_mm)
     albedo = torch.where((cid > 0)[..., None], stone_rgb, tar_rgb)
     albedo = torch.lerp(albedo, silt_rgb, (deep_cav * 0.48)[..., None])
-    albedo = albedo.clamp(0.04, 1.0)
+    albedo = (albedo * (0.34 + 0.66 * ao[..., None])).clamp(0.020, 0.88)
 
     rough = torch.where(is_qtz | is_cht, 0.44 + 0.16 * tc[cid], 0.74 + 0.16 * tc[cid])
     rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.36))
@@ -612,93 +612,113 @@ def gen_roof_gravel(out_dir: Path, res: int = 2048, seed: int = 505):
 
 
 # ---------------------------------------------------------------------------
-# 5. Foundry Cast Iron: Pilling-Bedworth (PBR=2.14) Delamination + Dorsey Wash + Kubelka-Munk Patina
+# 5. Foundry Cast Iron: 85-Step Electrochemical Pitting Corrosion PDE & Fe-Oxide Chemistry
 # ---------------------------------------------------------------------------
 
 def gen_cast_iron(out_dir: Path, res: int = 1024, seed: int = 606):
-    """Sand-cast foundry iron: Dorsey moisture wash + chloride pitting + Pilling-Bedworth (PBR=2.14) oxide flaking."""
+    """Sand-cast foundry iron: 85-step electrochemical pitting corrosion PDE, oxide spalling & multi-phase Fe-oxide chemistry."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    tile_mm = 320.0
+    tile_mm = 320.0  # 32 cm x 32 cm cast-iron plate / manhole cover face
     y_g, x_g = _axes(res)
 
-    # 1. Green-sand foundry mold micro-dimple skin + molten chill ripples + entrapped gas pin-pores
+    # 1. Green-sand mold casting fine granular skin + subtle molten chill ripples + gas pin-pores
     cast_dimple = _multiscale(res, [(120, 120, 0.38), (280, 280, 0.36), (560, 560, 0.26)], gen)
     chill_wave = _multiscale(res, [(4, 4, 0.48), (11, 11, 0.34), (26, 26, 0.18)], gen)
     gas_pore = _smoothstep(1.90, 2.65, _multiscale(res, [(110, 110, 0.55), (260, 260, 0.45)], gen))
-    cast_h = 0.40 * chill_wave + 0.18 * cast_dimple - 0.72 * gas_pore
 
-    # 2. Dorsey Gravity Moisture Runoff + Chloride Pitting PDE + Pilling-Bedworth (PBR = 2.14) Oxide Spalling!
-    corr = simulate_pilling_bedworth_corrosion(res, cast_h, gen)
-    d_fe = corr["d_fe"]
-    anodic = corr["anodic"]
-    wet_runoff = corr["wet_runoff"]
-    spall = corr["spall"]
-    curl_lip = corr["curl_lip"]
-    oxide_micro = corr["oxide_micro"]
+    # 2. 85-step Electrochemical Pitting Corrosion & Dendritic Rust-Front PDE (on 384x384 torus)
+    sim_r = 384
+    # Sharp grain-boundary permeability drives jagged dendritic rust boundaries (never smooth oil droplets!)
+    grain_perm = _smoothstep(-1.2, 1.2, _multiscale(sim_r, [(22, 22, 0.34), (58, 58, 0.34), (135, 135, 0.32)], gen))
+    hollows = _smoothstep(-1.1, 1.1, -_multiscale(sim_r, [(3, 3, 0.50), (9, 9, 0.32), (22, 22, 0.18)], gen))
+    nuc_rand = _multiscale(sim_r, [(16, 16, 0.36), (48, 48, 0.34), (120, 120, 0.30)], gen)
+    pit_nuclei = _smoothstep(1.20, 1.95, nuc_rand + 0.62 * hollows)
 
-    # 3. Directional Foundry Grinder / Foot-Contact Abrasion Polish on Proud Cast Ridges
-    ang_w = 0.26
+    ox = (pit_nuclei * 0.48).clone()
+    front = pit_nuclei.clone()
+    for _ in range(85):
+        lap_f = _periodic_laplacian(front)
+        # Heterogeneous dendritic reaction-diffusion: rust fingers spread preferentially along porous micro-grain boundaries
+        growth = (0.09 + 0.28 * grain_perm + 0.16 * hollows) * front * (1.0 - ox * 0.86)
+        diff = (0.10 + 0.28 * grain_perm) * lap_f
+        front = (front + 0.26 * diff + 0.14 * growth - 0.042 * front * (ox > 0.70).float()).clamp(0.0, 1.0)
+        ox = (ox + 0.030 * front + 0.006 * _periodic_laplacian(ox).clamp_min(0.0)).clamp(0.0, 1.0)
+
+    ox_hi = _sample_periodic(ox, x_g, y_g).clamp(0.0, 1.0)
+    front_hi = _sample_periodic(front, x_g, y_g).clamp(0.0, 1.0)
+    hollow_hi = _sample_periodic(hollows, x_g, y_g).clamp(0.0, 1.0)
+
+    # 3. Crusty Granular Oxide Blistering & Irregular Brittle Flaking (NO artificial contour outline ring!)
+    flake_hi = _multiscale(res, [(36, 36, 0.38), (96, 96, 0.34), (240, 240, 0.28)], gen)
+    oxide_grain = _multiscale(res, [(160, 160, 0.42), (360, 360, 0.36), (680, 680, 0.22)], gen)
+    # Jagged crust edge modulated strongly by micro-flaking & foundry sand pits
+    rust_field = ox_hi + 0.24 * flake_hi + 0.10 * oxide_grain - 0.08 * cast_dimple
+    rust_crust = _smoothstep(0.24, 0.68, rust_field)
+    # Irregular localized scale-spall pits deep inside heavily corroded pockets
+    spall_crater = _smoothstep(0.68, 0.80, ox_hi + 0.26 * flake_hi) * _smoothstep(0.35, 0.75, rust_crust)
+
+    # 4. Directional Mechanical Abrasion / Handling Wear (exposes gleaming iron on proud cast ridges!)
+    ang_w = 0.28
     u_w = x_g * math.cos(ang_w) + y_g * math.sin(ang_w)
     v_w = -x_g * math.sin(ang_w) + y_g * math.cos(ang_w)
     scratches = _sample_periodic(torch.randn((320, 20), generator=gen, device=DEVICE), u_w, v_w)
-    scratches2 = _sample_periodic(torch.randn((520, 32), generator=gen, device=DEVICE), u_w + 0.31, v_w + 0.14)
-    wear_scuff = _smoothstep(0.75, 2.2, scratches) * 0.6 + _smoothstep(0.95, 2.4, scratches2) * 0.4
+    scratches2 = _sample_periodic(torch.randn((520, 32), generator=gen, device=DEVICE), u_w + 0.3, v_w + 0.1)
+    wear_scuff = (_smoothstep(0.8, 2.2, scratches) * 0.6 + _smoothstep(1.0, 2.4, scratches2) * 0.4)
 
-    proud_ridge = _smoothstep(-0.25, 1.05, chill_wave * 0.70 + cast_dimple * 0.30 - 0.55 * wet_runoff)
-    worn_bare = (proud_ridge * (1.0 - _smoothstep(0.18, 0.58, d_fe)) * (0.48 + 0.52 * wear_scuff)).clamp(0.0, 1.0)
+    proud_iron = _smoothstep(-0.35, 0.90, chill_wave * 0.65 + cast_dimple * 0.35 - 0.60 * hollow_hi)
+    worn_bare = (proud_iron * (1.0 - 0.92 * rust_crust) * (0.52 + 0.48 * wear_scuff)).clamp(0.0, 1.0)
 
-    h_mm = cast_h + corr["delta_h_mm"] - 0.06 * wear_scuff * worn_bare
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.18, max_radius_mm=9.0)
+    # Physical heightfield (mm): fine sand-cast skin + crusty oxide blisters - jagged spall craters - gas pores
+    h_mm = (
+        0.42 * chill_wave
+        + 0.20 * cast_dimple * (1.0 - 0.60 * worn_bare)
+        - 0.75 * gas_pore
+        + 0.52 * rust_crust * (1.0 - spall_crater)
+        - 0.72 * spall_crater
+        + 0.28 * oxide_grain * rust_crust
+        - 0.06 * wear_scuff * worn_bare
+    )
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.25, hbao_strength=1.15, max_radius_mm=8.5)
 
-    # 4. Kubelka-Munk Continuous Multi-Layer Iron-Oxide Patina (eliminates harsh binary grey-vs-orange noise islands!)
-    #    Physical progression across depth & hydration:
-    #      Bare worn iron -> dark charcoal Fe3O4 magnetite mill-scale -> smoked chocolate/umber Fe2O3 patina
-    #      -> warm burnt-sienna active hematite -> powdery ochre FeO(OH) lepidocrocite blooms + gravity wash streaks!
-    c_iron      = torch.tensor([0.36, 0.365, 0.38], device=DEVICE)
-    c_magnetite = torch.tensor([0.072, 0.074, 0.080], device=DEVICE)
-    c_umber_ox  = torch.tensor([0.115, 0.062, 0.036], device=DEVICE)  # thin smoked brown oxide patina
-    c_hematite  = torch.tensor([0.175, 0.058, 0.024], device=DEVICE)  # dense mahogany-sienna Fe2O3 scale
-    c_goethite  = torch.tensor([0.315, 0.125, 0.034], device=DEVICE)  # powdery hydrated FeO(OH) bloom
+    # 5. Authentic Multi-Phase Iron-Oxide Chemistry Stratification (linear RGB)
+    c_bare_iron = torch.tensor([0.38, 0.39, 0.41], device=DEVICE)     # bright gunmetal worn metallic iron
+    c_magnetite = torch.tensor([0.072, 0.076, 0.084], device=DEVICE)  # dark blue-black Fe3O4 foundry mill-scale
+    c_hematite  = torch.tensor([0.145, 0.048, 0.022], device=DEVICE)  # deep dark mahogany-brown Fe2O3 scale
+    c_goethite  = torch.tensor([0.335, 0.125, 0.032], device=DEVICE)  # powdery ochre-orange FeO(OH) bloom
 
-    # Continuous thin-film oxide patina covers unbuffed foundry cast iron smoothly (real weathered patina!)
-    metal_base = torch.lerp(c_magnetite, c_iron, worn_bare[..., None])
-    metal_base = metal_base * (1.0 + 0.13 * wear_scuff[..., None] * worn_bare[..., None] + 0.07 * cast_dimple[..., None])
+    metal_col = torch.lerp(c_magnetite, c_bare_iron, worn_bare[..., None])
+    metal_col = metal_col * (1.0 + 0.14 * wear_scuff[..., None] * worn_bare[..., None] + 0.07 * cast_dimple[..., None])
 
-    # Layer 1: Gravity moisture-runoff thin smoked-umber oxide patina (Kubelka-Munk absorption film)
-    thin_patina = (_smoothstep(0.06, 0.42, d_fe) * 0.72 + wet_runoff * 0.45 * (1.0 - worn_bare)).clamp(0.0, 0.88)
-    surf_col = torch.lerp(metal_base, c_umber_ox * (0.82 + 0.36 * _smoothstep(-1.4, 1.4, oxide_micro)[..., None]), thin_patina[..., None])
+    # Organic powdery goethite blooms inside crusty high-roughness rust pockets & active fissures (NEVER a uniform ring!)
+    goethite_w = (
+        _smoothstep(0.32, 0.92, front_hi * 0.65 + 0.45 * oxide_grain + 0.30 * flake_hi)
+        * _smoothstep(0.28, 0.78, rust_crust)
+        + 0.40 * spall_crater * _smoothstep(-0.2, 1.1, oxide_grain)
+    ).clamp(0.0, 0.92)
+    rust_col = torch.lerp(c_hematite, c_goethite, goethite_w[..., None])
+    rust_col = rust_col * (0.76 + 0.44 * _smoothstep(-1.4, 1.4, oxide_grain)[..., None])
 
-    # Layer 2: Thick Pilling-Bedworth Fe2O3 hematite crust
-    thick_crust = _smoothstep(0.28, 0.72, d_fe + 0.12 * oxide_micro) * (1.0 - 0.75 * spall)
-    hem_col = c_hematite * (0.78 + 0.42 * _smoothstep(-1.4, 1.4, oxide_micro)[..., None])
-    surf_col = torch.lerp(surf_col, hem_col, thick_crust[..., None])
+    # Soft organic rust-stain wash bleeding softly outward onto adjacent porous magnetite
+    rust_halo = _periodic_blur(rust_crust, sigma_y=max(2.5, res / 95.0), sigma_x=max(2.5, res / 95.0)) * (1.0 - rust_crust)
+    albedo = torch.lerp(metal_col, torch.tensor([0.125, 0.062, 0.032], device=DEVICE), (rust_halo * 0.55 * (1.0 - worn_bare))[..., None])
+    albedo = torch.lerp(albedo, rust_col, _smoothstep(0.12, 0.62, rust_crust)[..., None])
+    albedo = (albedo * (1.0 - 0.52 * gas_pore[..., None]) * (0.50 + 0.50 * ao[..., None])).clamp(0.020, 0.88)
 
-    # Layer 3: Active powdery FeO(OH) ochre-orange bloom on anodic fronts, spalled fracture lips & damp cavities
-    bloom_w = (
-        _smoothstep(0.32, 0.88, anodic * 0.65 + 0.35 * wet_runoff + 0.35 * oxide_micro) * _smoothstep(0.26, 0.72, d_fe)
-        + 0.16 * curl_lip
-        + 0.24 * spall * _smoothstep(-0.3, 1.1, oxide_micro)
-    ).clamp(0.0, 0.82)
-    surf_col = torch.lerp(surf_col, c_goethite * (0.84 + 0.32 * _smoothstep(-1.3, 1.3, oxide_micro)[..., None]), bloom_w[..., None])
-
-    # Spalled cavities expose darker inner magnetite/iron pitting beneath the flaked crust!
-    surf_col = torch.lerp(surf_col, c_magnetite * 1.15, (spall * 0.55)[..., None])
-    albedo = (surf_col * (1.0 - 0.38 * gas_pore[..., None])).clamp(0.022, 1.0)
-
-    # Continuous physical metallic & roughness stratification (bare abraded iron = 0.96 metallic, 0.18 rgh; mill-scale = 0.46; powdery rust = 0.96!)
-    ox_dielectric = (thick_crust * 0.94 + thin_patina * 0.56 + bloom_w * 0.52).clamp(0.0, 1.0)
-    metallic = torch.lerp(0.66 + 0.30 * worn_bare, torch.zeros_like(worn_bare), ox_dielectric).clamp(0.0, 0.96)
+    # Physically accurate Metallic & Roughness maps (critical for realistic cast iron!)
+    # Bare iron = metallic 0.94 / rough 0.24-0.36; mill-scale Fe3O4 = metallic 0.58 / rough 0.56; powdery rust = metallic 0.0 / rough 0.88-0.96!
+    ox_mask = _smoothstep(0.14, 0.52, rust_crust)
+    metallic = torch.lerp(0.56 + 0.38 * worn_bare, torch.zeros_like(worn_bare), ox_mask).clamp(0.0, 0.95)
     rough = torch.lerp(
-        0.52 - 0.30 * worn_bare - 0.06 * wear_scuff * worn_bare,
-        0.80 + 0.16 * bloom_w + 0.06 * spall - 0.10 * curl_lip,
-        ox_dielectric,
-    ).clamp(0.17, 0.97)
+        0.58 - 0.30 * worn_bare - 0.06 * wear_scuff * worn_bare,
+        0.84 + 0.11 * goethite_w + 0.05 * spall_crater,
+        ox_mask,
+    ).clamp(0.20, 0.96)
 
     _save_triplet(out_dir, "cast_iron_2k", albedo, normal, ao, rough, metallic)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
-    print(f"  cast_iron_2k          {time.perf_counter()-t0:.2f}s (Pilling-Bedworth PBR=2.14 + Dorsey wash + K-M patina)")
+    print(f"  cast_iron_2k          {time.perf_counter()-t0:.2f}s (85-step corrosion PDE + spalling + Fe-oxides)")
 
 
 # ---------------------------------------------------------------------------
@@ -715,12 +735,17 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
     # 1. Polydisperse 2-Species Aeolian Saltation + Impact-Splash Reptation + BCRE 33-deg Avalanche PDE
     sim_r = 160
     h_rip_sim, heavy_sim, slip_sim = simulate_polydisperse_aeolian_sand(sim_r, gen, steps=165)
-    h_ripple = _sample_periodic(h_rip_sim, x_g, y_g)
-    heavy_sort = _sample_periodic(heavy_sim, x_g, y_g).clamp(0.0, 1.0)
-    slip_mask = _sample_periodic(slip_sim, x_g, y_g).clamp(0.0, 1.0)
 
-    # Gentle beach-scale wind undulation (breaks unnatural long-range periodicity)
+    # Gentle beach-scale wind undulation & ripple domain-meander warp (breaks unnatural REPEAT_PEAK periodicity!)
     macro = _multiscale(res, [(2, 2, 0.52), (5, 5, 0.32), (11, 11, 0.16)], gen)
+    warp_x = 0.018 * _multiscale(res, [(2, 3, 0.60), (5, 7, 0.40)], gen)
+    warp_y = 0.024 * _multiscale(res, [(2, 2, 0.55), (4, 6, 0.45)], gen)
+    xw = (x_g + warp_x).remainder(1.0)
+    yw = (y_g + warp_y).remainder(1.0)
+    rip_mod = (0.74 + 0.36 * _smoothstep(-1.2, 1.2, macro))
+    h_ripple = _sample_periodic(h_rip_sim, xw, yw) * rip_mod
+    heavy_sort = _sample_periodic(heavy_sim, xw, yw).clamp(0.0, 1.0)
+    slip_mask = _sample_periodic(slip_sim, xw, yw).clamp(0.0, 1.0)
 
     # 2. Packed Sub-Millimeter DEM Mineral Sand Grains (coarse shell fragments, rounded quartz, dark heavy basalt lag!)
     lag_packed = pack_z_id(torch.zeros((res, res), device=DEVICE, dtype=torch.float32), torch.zeros((res, res), device=DEVICE, dtype=torch.int64))
@@ -771,7 +796,7 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
     albedo = torch.lerp(albedo, c_heavy, heavy_speck[..., None])
     shell_w = (is_shell.float() * (0.65 + 0.25 * lag_tb) + (grain_u > 0.955).float() * 0.22).clamp(0.0, 0.86)
     albedo = torch.lerp(albedo, c_shell, shell_w[..., None])
-    albedo = albedo.clamp(0.04, 1.0)
+    albedo = (albedo * (0.78 + 0.22 * ao[..., None])).clamp(0.028, 0.88)
 
     # Individual micro-facet quartz & biotite crystal glints (breaks plastic/carved-wax wave look under raking light!)
     quartz_glint = (grain_u > 0.952).float() * (0.55 + 0.45 * crest_norm)
@@ -839,7 +864,7 @@ def gen_wood_fence_and_shakes(out_dir: Path, scratch_dir: Path, res: int = 2048,
     bevel = (1.0 - ((edge - 0.032) / 0.045).clamp(0.0, 1.0)) * (1.0 - gap)
     h_fence_mm = (f_h * 2.2 - bevel * 1.4 - gap * 9.5)
     n_fence, ao_fence = _height_to_normal_hbao(h_fence_mm, tile_mm=1900.0, normal_blur_px=0.35, hbao_strength=1.1, max_radius_mm=22.0)
-    f_col = (f_col * (1.0 - 0.65 * gap[..., None])).clamp(0.022, 1.0)
+    f_col = (f_col * (1.0 - 0.65 * gap[..., None]) * (0.52 + 0.48 * ao_fence[..., None])).clamp(0.022, 0.88)
     f_r = (0.72 + 0.22 * f_r + 0.10 * gap).clamp(0.55, 0.96)
     _save_triplet(out_dir, "wood_fence_weathered_2k", f_col, n_fence, ao_fence, f_r, torch.zeros_like(f_r))
 
@@ -876,7 +901,7 @@ def gen_wood_fence_and_shakes(out_dir: Path, scratch_dir: Path, res: int = 2048,
     h_shake_mm = r_loc * 9.0 + s_h * 2.8 - v_gap * 8.0 - butt_drop * 6.0
     n_shake, ao_shake = _height_to_normal_hbao(h_shake_mm, tile_mm=1600.0, normal_blur_px=0.35, hbao_strength=1.15, max_radius_mm=26.0)
     ao_shake = (ao_shake * (1.0 - 0.52 * undercut_shadow) * (1.0 - 0.65 * v_gap)).clamp(0.10, 1.0)
-    s_col = s_col.clamp(0.04, 1.0)
+    s_col = (s_col * (0.48 + 0.52 * ao_shake[..., None])).clamp(0.022, 0.88)
     s_r = (0.74 + 0.20 * s_r + 0.08 * undercut_shadow).clamp(0.58, 0.96)
     _save_triplet(out_dir, "cedar_shake_2k", s_col, n_shake, ao_shake, s_r, torch.zeros_like(s_r))
     if torch.cuda.is_available():

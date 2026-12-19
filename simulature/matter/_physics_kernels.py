@@ -437,81 +437,86 @@ def _make_botanical_leaf_sprite(
         # 5 pointed palmate lobes spanning top & sides
         lobe_r = 0.48 + 0.24 * torch.cos(ang * 5.0 - 0.5 * math.pi).clamp(-0.6, 1.0) + 0.08 * torch.cos(ang * 15.0)
         lobe_r = lobe_r * _smoothstep(-0.78, -0.35, yy)
-        in_blade = _smoothstep(0.04, -0.02, rad - lobe_r)
+        in_blade = _smoothstep(0.022, -0.014, rad - lobe_r)
         half_w = torch.zeros_like(xx)
         vein_ang = 3.0
 
     if kind != 2:
-        in_blade = _smoothstep(0.045, -0.02, ax - half_w) * _smoothstep(0.0, 0.06, u) * _smoothstep(1.0, 0.94, u)
+        in_blade = _smoothstep(0.022, -0.014, ax - half_w) * _smoothstep(0.0, 0.04, u) * _smoothstep(1.0, 0.96, u)
     # Woody petiole stem extending below blade base
-    petiole = _smoothstep(0.042, 0.015, ax) * _smoothstep(-0.96, -0.88, yy) * _smoothstep(0.18, -0.05, yy)
+    petiole = _smoothstep(0.036, 0.012, ax) * _smoothstep(-0.96, -0.88, yy) * _smoothstep(0.18, -0.05, yy)
     mask = torch.maximum(in_blade, petiole)
 
-    # Raised midrib + pinnate secondary venation (genuine anatomical relief!)
-    midrib_w = 0.036 * (1.0 - 0.72 * u)
-    midrib = _smoothstep(midrib_w, midrib_w * 0.25, ax) * _smoothstep(-0.92, -0.78, yy) * _smoothstep(0.96, 0.86, u)
-    sec_phase = (u * 7.5 - ax * vein_ang) * math.pi
+    # Raised midrib + pinnate secondary venation (strong anatomical relief!)
+    midrib_w = 0.038 * (1.0 - 0.70 * u)
+    midrib = _smoothstep(midrib_w, midrib_w * 0.22, ax) * _smoothstep(-0.92, -0.78, yy) * _smoothstep(0.96, 0.86, u)
+    sec_phase = (u * 8.0 - ax * vein_ang) * math.pi
     sec_vein = (torch.cos(sec_phase).abs() ** 14.0) * _smoothstep(0.06, 0.18, u) * _smoothstep(0.94, 0.80, u) * in_blade
-    vein = (midrib + 0.55 * sec_vein).clamp(0.0, 1.0)
+    vein = (midrib + 0.65 * sec_vein).clamp(0.0, 1.0)
 
     # 3D moisture drying curl (edges curl upward as dead leaves desiccate!) + slight blade camber
     edge_frac = (ax / half_w.clamp_min(0.18)).clamp(0.0, 1.0) if kind != 2 else (torch.sqrt(xx * xx + yy * yy) / 0.72).clamp(0.0, 1.0)
-    cup_mm = curl * 3.8 * (edge_frac ** 2.1) + 0.8 * torch.sin(u * math.pi)
+    cup_mm = curl * 4.2 * (edge_frac ** 2.0) + 0.95 * torch.sin(u * math.pi)
     # Decay gnawing / insect micro-perforation holes on aged dark leaves
     if decay > 0.55:
         hole = torch.sin(xx * 11.0 + 1.3) * torch.cos(yy * 13.0 - 0.7)
         mask = mask * _smoothstep(-0.85, -0.62, hole)
-    h_mm = mask * (0.45 + cup_mm + 0.65 * midrib + 0.24 * sec_vein)
+    h_mm = mask * (0.50 + cup_mm + 1.15 * midrib + 0.45 * sec_vein)
     return mask.clamp(0.0, 1.0), h_mm, vein
 
 
 def deposit_botanical_litter_3d(
     res: int,
     tile_mm: float = 950.0,
-    n_leaves: int = 340,
+    n_leaves: int = 780,
     *,
     gen: torch.Generator | None = None,
     device: torch.device = DEVICE,
 ) -> dict[str, torch.Tensor]:
-    """Batched GPU 3D thin-shell PBD leaf draping + twigs over humus (ZERO baked albedo drop-shadows!)."""
+    """Batched GPU 3D thin-shell PBD leaf draping + granular loam + fibrous twigs (ZERO baked drop-shadows!)."""
     gen = gen or torch.Generator(device=device).manual_seed(9005)
-    # 1. Damp decomposed forest humus bed with micro soil crumbs
-    bed_mac = _multiscale(res, [(4, 4, 0.50), (10, 10, 0.32), (24, 24, 0.18)], gen)
-    bed_crumb = _multiscale(res, [(70, 70, 0.45), (170, 170, 0.35), (360, 360, 0.20)], gen)
-    h_bed = 3.2 + 2.2 * bed_mac + 0.85 * bed_crumb
+    # 1. Rich granular forest humus, decayed leaf-mulch fragments & fine quartz grit
+    bed_mac = _multiscale(res, [(5, 5, 0.45), (14, 14, 0.35), (36, 36, 0.20)], gen)
+    bed_crumb = _multiscale(res, [(80, 80, 0.36), (190, 190, 0.34), (400, 400, 0.30)], gen)
+    mottle_hi = _multiscale(res, [(48, 48, 0.45), (140, 140, 0.35), (320, 320, 0.20)], gen)
+    h_bed = 3.2 + 2.0 * bed_mac + 0.95 * bed_crumb
 
     alb = torch.empty((res, res, 3), device=device)
-    c_humus = torch.tensor([0.062, 0.044, 0.028], device=device)
-    alb[:] = c_humus * (0.78 + 0.42 * _smoothstep(-1.4, 1.4, bed_crumb))[..., None]
-    rough = torch.full((res, res), 0.90, device=device)
+    c_humus_d = torch.tensor([0.052, 0.036, 0.022], device=device)
+    c_humus_l = torch.tensor([0.115, 0.082, 0.048], device=device)
+    alb[:] = torch.lerp(c_humus_d, c_humus_l, _smoothstep(-1.3, 1.3, bed_mac * 0.4 + bed_crumb * 0.6)[..., None])
+    grit_q = _smoothstep(1.55, 2.35, bed_crumb)
+    alb[:] = torch.lerp(alb, torch.tensor([0.24, 0.20, 0.145], device=device), (grit_q * 0.35)[..., None])
+    rough = torch.full((res, res), 0.91, device=device)
     vein_map = torch.zeros((res, res), device=device)
     leaf_cov = torch.zeros((res, res), device=device)
 
-    # Pre-build bank of 9 botanical leaf prototypes (3 species x 3 curl/decay stages)
-    sp_sz = max(48, min(88, res // 12))
+    # Pre-build bank of 12 botanical leaf prototypes (3 species x 4 curl/decay stages)
+    sp_sz = max(56, min(96, res // 10))
     bank = []
     for k in range(3):
-        for curl, dec in ((0.35, 0.12), (0.78, 0.42), (1.15, 0.72)):
+        for curl, dec in ((0.25, 0.78), (0.58, 0.54), (0.92, 0.28), (1.30, 0.08)):
             bank.append(_make_botanical_leaf_sprite(sp_sz, k, curl, dec, device))
     bank_m = torch.stack([b[0] for b in bank], dim=0)
     bank_h = torch.stack([b[1] for b in bank], dim=0)
     bank_v = torch.stack([b[2] for b in bank], dim=0)
 
+    # Richer contrast: dark wet skeletal bottom leaves vs crisp dry russet/ochre/chestnut top leaves!
     pal_decay = torch.tensor([
-        [0.075, 0.046, 0.026],  # decomposed bottom layer
-        [0.115, 0.064, 0.028],  # weathered oak brown
-        [0.175, 0.095, 0.036],  # chestnut russet
-        [0.245, 0.135, 0.044],  # golden-ochre autumn leaf
-        [0.205, 0.078, 0.030],  # dried maple crimson-russet
-        [0.155, 0.126, 0.052],  # olive-tan beech/alder leaf
+        [0.042, 0.026, 0.015],  # dark wet skeletal humus leaf
+        [0.072, 0.040, 0.018],  # decayed deep umber
+        [0.145, 0.074, 0.026],  # weathered oak brown
+        [0.245, 0.115, 0.036],  # crisp dry chestnut russet
+        [0.315, 0.185, 0.052],  # warm golden-ochre fallen leaf
+        [0.165, 0.118, 0.042],  # weathered olive-bronze alder/beech
     ], device=device)
 
     # 2. Batched GPU 3D thin-shell PBD leaf draping (9x9 elastic control grid per leaf, 4 Jacobi relax iters!)
     G = 9
     g_ax = torch.linspace(-0.5, 0.5, G, device=device, dtype=torch.float32)
     gy_c, gx_c = torch.meshgrid(g_ax, g_ax, indexing="ij")
-    batch_sz = 32
-    max_box = max(24, min(res // 3, int(round(125.0 * res / tile_mm))))
+    batch_sz = 36
+    max_box = max(24, min(res // 3, int(round(108.0 * res / tile_mm))))
     if max_box % 2 == 1:
         max_box += 1
     hb = max_box // 2
@@ -521,10 +526,10 @@ def deposit_botanical_litter_3d(
     for b0 in range(0, n_leaves, batch_sz):
         B = min(batch_sz, n_leaves - b0)
         layer_frac = (torch.arange(b0, b0 + B, device=device, dtype=torch.float32)) / float(max(n_leaves - 1, 1))
-        leaf_mm = 55.0 + 70.0 * torch.rand((B,), generator=gen, device=device)
+        leaf_mm = 32.0 + 56.0 * torch.rand((B,), generator=gen, device=device)
         scale_f = (leaf_mm * res / tile_mm) / float(max_box)
         ang = torch.rand((B,), generator=gen, device=device) * (2.0 * math.pi)
-        aspect = 0.84 + 0.32 * torch.rand((B,), generator=gen, device=device)
+        aspect = 0.80 + 0.36 * torch.rand((B,), generator=gen, device=device)
         cx = torch.randint(0, res, (B,), generator=gen, device=device).float()
         cy = torch.randint(0, res, (B,), generator=gen, device=device).float()
         ca, sa = torch.cos(ang), torch.sin(ang)
@@ -534,31 +539,27 @@ def deposit_botanical_litter_3d(
         wy_c = cy[:, None, None] + (gx_c[None] * sa[:, None, None] + gy_c[None] * ca[:, None, None]) * (leaf_mm[:, None, None] * res / tile_mm)
         ix_c = wx_c.round().long().remainder(res)
         iy_c = wy_c.round().long().remainder(res)
-        z_bed_c = h_bed[iy_c, ix_c]  # (B, G, G)
+        z_bed_c = h_bed[iy_c, ix_c]
 
-        # Rest drying-curl target shape (free margins curl upward with drying moisture gradient!)
+        # Rest drying-curl target shape
         edge_r2 = (gx_c * gx_c + gy_c * gy_c)[None]
-        curl_amp = (0.8 + 2.8 * layer_frac)[:, None, None] * (0.65 + 0.70 * torch.rand((B, 1, 1), generator=gen, device=device))
+        curl_amp = (0.7 + 3.5 * layer_frac)[:, None, None] * (0.65 + 0.70 * torch.rand((B, 1, 1), generator=gen, device=device))
         z_rest = curl_amp * (edge_r2 * 4.0)
-        # Initialize thin shell hovering slightly above highest contact, then relax via 4 Jacobi bending+contact steps!
-        z_sh = z_bed_c.amax(dim=(1, 2), keepdim=True) + 0.55 + z_rest
+        z_sh = z_bed_c.amax(dim=(1, 2), keepdim=True) + 0.50 + z_rest
         for _ in range(4):
             zp = F.pad(z_sh[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
             avg4 = 0.25 * (zp[:, 1:-1, :-2] + zp[:, 1:-1, 2:] + zp[:, :-2, 1:-1] + zp[:, 2:, 1:-1])
             rp = F.pad(z_rest[:, None], (1, 1, 1, 1), mode="replicate")[:, 0]
             r_avg4 = 0.25 * (rp[:, 1:-1, :-2] + rp[:, 1:-1, 2:] + rp[:, :-2, 1:-1] + rp[:, 2:, 1:-1])
-            # Match discrete Laplacian curvature of rest curl while relaxing onto bed under gravity!
             z_bend = avg4 + (z_rest - r_avg4) - 0.14
-            z_sh = torch.maximum(z_bed_c + 0.28, 0.35 * z_sh + 0.65 * z_bend)
+            z_sh = torch.maximum(z_bed_c + 0.24, 0.35 * z_sh + 0.65 * z_bend)
 
-        # Upsample solved 9x9 thin-shell displacement onto the raster patch grid (B, 1, max_box, max_box)
         z_sh_hi = F.interpolate(z_sh[:, None], size=(max_box, max_box), mode="bicubic", align_corners=False)[:, 0]
 
-        # Rotate prototype bank textures onto patch coordinates in one batched grid_sample
         kind = torch.randint(0, 3, (B,), generator=gen, device=device)
-        dec_idx = torch.where(layer_frac < 0.34, 2, torch.where(layer_frac < 0.70, 1, 0))
-        b_idx = kind * 3 + dec_idx
-        sprites_b = torch.stack([bank_m[b_idx], bank_h[b_idx], bank_v[b_idx]], dim=1)  # (B, 3, sp_sz, sp_sz)
+        dec_idx = (layer_frac * 3.99).long().clamp(0, 3)
+        b_idx = kind * 4 + dec_idx
+        sprites_b = torch.stack([bank_m[b_idx], bank_h[b_idx], bank_v[b_idx]], dim=1)
 
         inv_s = 1.0 / scale_f.clamp_min(0.18)
         u_rot = (lx_p[None] * ca[:, None, None] + ly_p[None] * sa[:, None, None]) * (inv_s[:, None, None] / hb) / aspect[:, None, None]
@@ -566,12 +567,11 @@ def deposit_botanical_litter_3d(
         grid_b = torch.stack([u_rot, v_rot], dim=-1)
         warped = F.grid_sample(sprites_b, grid_b, mode="bilinear", padding_mode="zeros", align_corners=False)
 
-        # Chronological pigment & roughness per leaf
-        p_idx = torch.where(layer_frac < 0.22, torch.zeros_like(kind), torch.randint(1, len(pal_decay), (B,), generator=gen, device=device))
-        c_leaf = pal_decay[p_idx] * (0.82 + 0.36 * torch.rand((B, 3), generator=gen, device=device))
-        r_base = torch.where(layer_frac > 0.65, 0.76, 0.58 + 0.26 * (1.0 - layer_frac))
+        p_idx = torch.where(layer_frac < 0.26, torch.zeros_like(kind), torch.randint(1, len(pal_decay), (B,), generator=gen, device=device))
+        c_leaf = pal_decay[p_idx] * (0.76 + 0.44 * torch.rand((B, 3), generator=gen, device=device))
+        r_base = torch.where(layer_frac > 0.68, 0.72, 0.56 + 0.28 * (1.0 - layer_frac))
 
-        # Deposit batch chronologically (clean un-shadowed pigment — HBAO provides ALL contact occlusion!)
+        # Deposit batch chronologically with blotchy fungal decay & soil dusting (kills flat sticker fills!)
         for bi in range(B):
             lm = warped[bi, 0].clamp(0.0, 1.0)
             if float(lm.max().item()) < 0.05:
@@ -582,21 +582,30 @@ def deposit_botanical_litter_3d(
             ys = (torch.arange(cyi - hb, cyi + hb, device=device) % res)
             xs = (torch.arange(cxi - hb, cxi + hb, device=device) % res)
             patch_h = h_bed[ys[:, None], xs[None, :]]
-            z_leaf = torch.maximum(patch_h + 0.12, z_sh_hi[bi]) + lh * 0.55
-            col_p = c_leaf[bi].view(1, 1, 3) * (0.92 + 0.26 * lv[..., None])
-            r_leaf = (r_base[bi] + 0.10 * (1.0 - lv)).clamp(0.45, 0.92)
-            # Clean lerp with ZERO baked shadow darkening
+            patch_m = mottle_hi[ys[:, None], xs[None, :]]
+            patch_cr = bed_crumb[ys[:, None], xs[None, :]]
+            z_leaf = torch.maximum(patch_h + 0.12, z_sh_hi[bi]) + lh * 0.72 + 0.14 * patch_cr
+            # Fungal decay blotches + soil dusting + crisp darker vein/midrib + curled-edge rim highlight & outline darkening
+            lf_val = float(layer_frac[bi].item())
+            fung_spot = _smoothstep(0.68, 1.55, patch_m + 0.45 * (1.0 - lf_val))
+            soil_dust = _smoothstep(0.65, 1.65, patch_cr) * (0.10 + 0.28 * (1.0 - lf_val))
+            rim_edge = _smoothstep(0.85, 0.25, lm) * (lm > 0.08).float()
+            rim_hi = _smoothstep(0.5, 2.8, lh) * (0.20 * lf_val)
+            col_p = c_leaf[bi].view(1, 1, 3) * (0.84 + 0.30 * patch_m.clamp(-1.0, 1.0)[..., None] * 0.5 + rim_hi[..., None])
+            col_p = col_p * (1.0 - 0.34 * fung_spot[..., None]) * (1.0 - 0.28 * lv[..., None]) * (1.0 - 0.28 * rim_edge[..., None])
+            col_p = torch.lerp(col_p, c_humus_l.view(1, 1, 3), soil_dust[..., None])
+            r_leaf = (r_base[bi] + 0.12 * soil_dust + 0.08 * (1.0 - lv)).clamp(0.42, 0.94)
             alb[ys[:, None], xs[None, :]] = torch.lerp(alb[ys[:, None], xs[None, :]], col_p, lm[..., None])
             h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_leaf, lm)
             rough[ys[:, None], xs[None, :]] = torch.lerp(rough[ys[:, None], xs[None, :]], r_leaf, lm)
             vein_map[ys[:, None], xs[None, :]] = torch.maximum(vein_map[ys[:, None], xs[None, :]], lv * lm)
             leaf_cov[ys[:, None], xs[None, :]] = torch.maximum(leaf_cov[ys[:, None], xs[None, :]], lm)
 
-    # 3. Fallen woody twigs conformally draped along 3-point bed support
-    n_twigs = max(14, n_leaves // 16)
+    # 3. Fallen woody twigs with longitudinal bark-fiber grain conformally draped along 3-point bed support
+    n_twigs = max(24, n_leaves // 16)
     for _ in range(n_twigs):
-        tw_len = max(18, int(round(float(75.0 + 95.0 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)))
-        tw_rad = max(1.6, float(2.2 + 2.6 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)
+        tw_len = max(18, int(round(float(60.0 + 95.0 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)))
+        tw_rad = max(1.4, float(1.8 + 2.5 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)
         ang_t = float(torch.rand((), generator=gen, device=device).item() * 2.0 * math.pi)
         cx_t = int(torch.randint(0, res, (), generator=gen, device=device).item())
         cy_t = int(torch.randint(0, res, (), generator=gen, device=device).item())
@@ -608,21 +617,21 @@ def deposit_botanical_litter_3d(
         gy, gx = torch.meshgrid(g, g, indexing="ij")
         ca_t, sa_t = math.cos(ang_t), math.sin(ang_t)
         u_t = gx * ca_t + gy * sa_t
-        v_t = -gx * sa_t + gy * ca_t - 0.04 * (u_t * u_t) / max(tw_len, 1.0)
-        t_mask = _smoothstep(tw_rad + 1.0, tw_rad * 0.4, v_t.abs()) * _smoothstep(tw_len * 0.52, tw_len * 0.44, u_t.abs())
-        cyl_h = torch.sqrt((1.0 - (v_t / max(tw_rad, 1.0)).clamp(-1.0, 1.0) ** 2).clamp_min(0.0)) * (tw_rad * tile_mm / res)
+        v_t = -gx * sa_t + gy * ca_t - 0.06 * (u_t * u_t) / max(tw_len, 1.0)
+        t_mask = _smoothstep(tw_rad + 0.9, tw_rad * 0.35, v_t.abs()) * _smoothstep(tw_len * 0.52, tw_len * 0.44, u_t.abs())
+        bark_fib = (0.86 + 0.22 * torch.sin(v_t * 1.4 + 1.2 * torch.sin(u_t * 0.19))).clamp(0.68, 1.12)
+        cyl_h = torch.sqrt((1.0 - (v_t / max(tw_rad, 1.0)).clamp(-1.0, 1.0) ** 2).clamp_min(0.0)) * (tw_rad * tile_mm / res) * bark_fib
         ys = (torch.arange(cy_t - ht, cy_t + ht, device=device) % res)
         xs = (torch.arange(cx_t - ht, cx_t + ht, device=device) % res)
         patch_h = h_bed[ys[:, None], xs[None, :]]
-        # 2-end + center bed bridging height
         z0 = float(h_bed[(cy_t - int(sa_t * tw_len * 0.45)) % res, (cx_t - int(ca_t * tw_len * 0.45)) % res].item())
         zm = float(h_bed[cy_t, cx_t].item())
         z1 = float(h_bed[(cy_t + int(sa_t * tw_len * 0.45)) % res, (cx_t + int(ca_t * tw_len * 0.45)) % res].item())
         z_line = zm + ((z1 - z0) / max(tw_len * 0.9, 1.0)) * u_t
         z_sup = torch.maximum(patch_h, torch.full_like(patch_h, max(z0, z1, zm) * 0.45 + 0.55 * zm) + (z_line - zm))
-        c_twig = torch.tensor([0.125, 0.095, 0.068], device=device) * (0.8 + 0.35 * torch.rand((3,), generator=gen, device=device))
-        h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_sup + cyl_h + 0.6, t_mask)
-        alb[ys[:, None], xs[None, :]] = torch.lerp(alb[ys[:, None], xs[None, :]], c_twig.view(1, 1, 3), t_mask[..., None])
+        c_twig = torch.tensor([0.115, 0.088, 0.062], device=device) * (0.8 + 0.35 * torch.rand((3,), generator=gen, device=device))
+        h_bed[ys[:, None], xs[None, :]] = torch.lerp(patch_h, z_sup + cyl_h + 0.5, t_mask)
+        alb[ys[:, None], xs[None, :]] = torch.lerp(alb[ys[:, None], xs[None, :]], c_twig.view(1, 1, 3) * bark_fib[..., None], t_mask[..., None])
         rough[ys[:, None], xs[None, :]] = torch.lerp(rough[ys[:, None], xs[None, :]], torch.full_like(t_mask, 0.88), t_mask)
 
     return {"height_mm": h_bed, "albedo_lin": alb, "roughness": rough, "leaf_cov": leaf_cov, "veins": vein_map}
@@ -640,28 +649,23 @@ def simulate_odla_moss_carpet(
     gen: torch.Generator | None = None,
     device: torch.device = DEVICE,
 ) -> dict[str, torch.Tensor]:
-    """Grow a dense bryophyte moss carpet via vectorized GPU ODLA + Gray-Scott/Meinhardt reaction-diffusion.
-
-    Replaces sequential polar-star sprite stamping and fake albedo drop-shadows with coupled
-    activator-inhibitor gametophyte tuft morphogenesis biased toward moist humus cushions!
-    """
+    """Grow plush 3D bryophyte moss cushions via vectorized GPU ODLA + Gray-Scott/Meinhardt RD + micro-tuft spikes."""
     del tile_mm, n_shoots  # kept in signature for backward compatibility
     gen = gen or torch.Generator(device=device).manual_seed(9006)
-    # 1. Multi-scale damp humus cushion hummocks (higher frequencies prevent macro tile autocorrelation!)
+    # 1. Rounded pillowed bryophyte cushion mounds covering ~75-85% of tile with deep dark-humus crevices
     hummock = _multiscale(res, [(6, 6, 0.38), (13, 13, 0.36), (27, 27, 0.26)], gen)
-    cushion = torch.sigmoid(hummock * 1.15)
-    micro_soil = _multiscale(res, [(80, 80, 0.5), (200, 200, 0.5)], gen)
+    pillow = 1.0 - (hummock.abs().clamp(0.0, 1.8) / 1.8).pow(1.6)
+    cushion = (0.55 * torch.sigmoid(hummock * 1.35) + 0.45 * pillow).clamp(0.0, 1.0)
+    micro_soil = _multiscale(res, [(90, 90, 0.45), (240, 240, 0.55)], gen)
 
     # 2. Vectorized 48-step GPU Gray-Scott/Meinhardt activator-inhibitor tuft colony RD at sim_r
     sim_r = min(384, res)
     cush_s = F.interpolate(cushion[None, None], size=(sim_r, sim_r), mode="area")[0, 0]
     seed_n = _multiscale(sim_r, [(18, 18, 0.35), (46, 46, 0.35), (96, 96, 0.30)], gen)
-    # Activator A = shoot tuft density, Inhibitor I = apical shading / nutrient depletion
-    A = ((seed_n + 0.45 * cush_s - 0.35) * 2.2).clamp(0.0, 1.0)
-    I = torch.full_like(A, 0.35)
-    moist_nutr = (0.55 + 0.65 * cush_s).clamp(0.35, 1.25)
+    A = ((seed_n + 0.62 * cush_s - 0.18) * 2.2).clamp(0.0, 1.0)
+    I = torch.full_like(A, 0.32)
+    moist_nutr = (0.65 + 0.65 * cush_s).clamp(0.40, 1.30)
 
-    # Anisotropic radial growth bias along dome slope normals (ODLA-like sunlit tuft divergence!)
     gx_c = 0.5 * (torch.roll(cush_s, -1, dims=1) - torch.roll(cush_s, 1, dims=1))
     gy_c = 0.5 * (torch.roll(cush_s, -1, dims=0) - torch.roll(cush_s, 1, dims=0))
     for _ in range(48):
@@ -674,36 +678,53 @@ def simulate_odla_moss_carpet(
         lap_i = (
             0.25 * (torch.roll(I, 1, 0) + torch.roll(I, -1, 0) + torch.roll(I, 1, 1) + torch.roll(I, -1, 1)) - I
         )
-        # Mild uphill advection toward sunlit cushion crowns (phototropic ODLA clustering)
         adv = gx_c * (torch.roll(A, -1, 1) - torch.roll(A, 1, 1)) + gy_c * (torch.roll(A, -1, 0) - torch.roll(A, 1, 0))
-        auto_prod = 0.22 * (A * A) / (I + 0.22) * moist_nutr
-        A = (A + 0.14 * lap_a + 0.10 * adv + auto_prod - 0.11 * A).clamp(0.0, 1.4)
+        auto_prod = 0.24 * (A * A) / (I + 0.22) * moist_nutr
+        A = (A + 0.14 * lap_a + 0.10 * adv + auto_prod - 0.10 * A).clamp(0.0, 1.4)
         I = (I + 0.34 * lap_i + 0.20 * (A * A) - 0.16 * I + 0.04).clamp(0.05, 1.8)
 
     col_norm = (A / A.quantile(0.95).clamp_min(1e-3)).clamp(0.0, 1.2) if hasattr(A, "quantile") else (A / A.max().clamp_min(1e-3))
     tuft_hi = F.interpolate(col_norm[None, None], size=(res, res), mode="bicubic", align_corners=False)[0, 0].clamp(0.0, 1.2)
 
-    # 3. Crisp high-frequency gametophyte shoot micro-relief (pure heightfield, ZERO star stamps!)
-    shoot_c = _multiscale(res, [(42, 42, 0.35), (108, 108, 0.38), (240, 240, 0.27)], gen)
-    shoot_f = _multiscale(res, [(180, 180, 0.45), (380, 380, 0.55)], gen)
-    filaments = (0.55 * (1.0 - shoot_c.abs().clamp(0.0, 1.6) / 1.6) + 0.45 * (0.5 + 0.5 * torch.tanh(shoot_f * 1.4))).clamp(0.0, 1.0)
-    moss_cov = torch.sigmoid((tuft_hi * 0.72 + 0.36 * cushion + 0.24 * filaments - 0.52) * 9.5).clamp(0.0, 1.0)
-    shoot_tip = (moss_cov * filaments * (0.45 + 0.55 * cushion)).clamp(0.0, 1.0)
-    h_mm = 6.2 * cushion + 0.65 * micro_soil + moss_cov * (1.8 + 3.4 * filaments + 1.1 * tuft_hi.clamp(0.0, 1.0))
+    # 3. Distinct multi-scale radial leafy bryophyte gametophyte star-rosettes (54 & 112 cells!)
+    from simulature.matter.geology_soils import _periodic_voronoi_crystals
 
-    # 4. Clean un-shadowed pigment (HBAO in _height_to_normal_hbao computes ALL crevice occlusion!)
-    c_humus = torch.tensor([0.056, 0.044, 0.026], device=device) * (0.78 + 0.44 * _smoothstep(-1.3, 1.3, micro_soil))[..., None]
-    c_deep = torch.tensor([0.052, 0.105, 0.028], device=device)
-    c_mid  = torch.tensor([0.105, 0.198, 0.044], device=device)
-    c_tip  = torch.tensor([0.235, 0.320, 0.072], device=device)
-    c_dry  = torch.tensor([0.185, 0.150, 0.054], device=device)
+    y_g, x_g = _axes(res)
+    w_m = 0.004 * _multiscale(res, [(24, 24, 0.6), (64, 64, 0.4)], gen)
+    gap_a, cid_a, ori_a = _periodic_voronoi_crystals(res, cells=54, jitter=0.88, gen=gen, device=device, warp_xy=(w_m, w_m))
+    gap_b, _, ori_b = _periodic_voronoi_crystals(res, cells=112, jitter=0.88, gen=gen, device=device, warp_xy=(w_m * 0.6, -w_m * 0.6))
+    # Radial 5-7 pointed star-leaf petal profile inside every bryophyte shoot rosette
+    ua = ((x_g + w_m) * 54.0 + 0.5).remainder(1.0) - 0.5
+    va = ((y_g + w_m) * 54.0 + 0.5).remainder(1.0) - 0.5
+    ang_r = torch.atan2(va, ua) + ori_a * (2.0 * math.pi)
+    petals_a = (0.5 + 0.5 * torch.cos(ang_r * (5.0 + 2.0 * (cid_a > 0.5).float()))).pow(1.25)
+    ub = ((x_g + w_m * 0.6) * 112.0 + 0.5).remainder(1.0) - 0.5
+    vb = ((y_g - w_m * 0.6) * 112.0 + 0.5).remainder(1.0) - 0.5
+    petals_b = (0.5 + 0.5 * torch.cos((torch.atan2(vb, ub) + ori_b * 6.283) * 6.0)).pow(1.3)
+    star_a = _smoothstep(0.02, 0.34, gap_a) * (0.48 + 0.52 * petals_a)
+    star_b = _smoothstep(0.02, 0.36, gap_b) * (0.45 + 0.55 * petals_b)
 
-    dry_spor = _smoothstep(1.35, 2.15, _multiscale(res, [(28, 28, 0.5), (72, 72, 0.5)], gen))
-    base_m = torch.lerp(c_deep.view(1, 1, 3), c_mid.view(1, 1, 3), (0.30 + 0.70 * cushion)[..., None])
-    tip_m = torch.lerp(c_mid.view(1, 1, 3), c_tip.view(1, 1, 3), (0.35 + 0.65 * cushion)[..., None])
-    tip_m = torch.lerp(tip_m, c_dry.view(1, 1, 3), (dry_spor * 0.55)[..., None])
+    t_a = _multiscale(res, [(64, 64, 0.30), (160, 160, 0.35), (360, 360, 0.35)], gen)
+    spikes = (0.44 * star_a + 0.34 * star_b + 0.22 * (1.0 - t_a.abs().clamp(0.0, 1.6) / 1.6).pow(1.3)).clamp(0.0, 1.0)
+    # 75-85% dense lush cushion cover with deep crevices between rounded lobes
+    moss_cov = torch.sigmoid((tuft_hi * 0.62 + 0.56 * cushion + 0.26 * spikes - 0.44) * 11.0).clamp(0.0, 1.0)
+    shoot_tip = (moss_cov * spikes * (0.38 + 0.62 * cushion)).clamp(0.0, 1.0)
+    # Tiny amber bryophyte spore-capsule specks on sunlit cushion crests
+    spor_tip = _smoothstep(0.76, 0.96, shoot_tip) * _smoothstep(0.85, 1.65, _multiscale(res, [(120, 120, 0.5), (280, 280, 0.5)], gen))
+    h_mm = 6.8 * cushion * moss_cov + 0.65 * micro_soil + moss_cov * (1.6 + 4.8 * spikes + 1.2 * tuft_hi.clamp(0.0, 1.0))
+
+    # 4. Plush forest-moss palette (dark peaty humus -> deep emerald -> olive star-tips -> tiny amber spores!)
+    c_humus = torch.tensor([0.042, 0.032, 0.019], device=device) * (0.74 + 0.50 * _smoothstep(-1.3, 1.3, micro_soil))[..., None]
+    c_deep = torch.tensor([0.034, 0.082, 0.020], device=device)
+    c_mid  = torch.tensor([0.092, 0.192, 0.038], device=device)
+    c_tip  = torch.tensor([0.265, 0.355, 0.068], device=device)
+    c_spor = torch.tensor([0.42, 0.28, 0.065], device=device)
+
+    base_m = torch.lerp(c_deep.view(1, 1, 3), c_mid.view(1, 1, 3), (0.25 + 0.75 * cushion)[..., None])
+    tip_m = torch.lerp(c_mid.view(1, 1, 3), c_tip.view(1, 1, 3), (0.28 + 0.72 * cushion)[..., None])
     moss_col = torch.lerp(base_m, tip_m, shoot_tip[..., None])
-    alb = torch.lerp(c_humus, moss_col, moss_cov[..., None]).clamp(0.022, 0.85)
+    moss_col = torch.lerp(moss_col, c_spor.view(1, 1, 3), (spor_tip * 0.68)[..., None])
+    alb = torch.lerp(c_humus, moss_col, moss_cov[..., None]).clamp(0.020, 0.85)
     return {"height_mm": h_mm, "albedo_lin": alb, "shoot_tip": shoot_tip, "cushion": cushion}
 
 
