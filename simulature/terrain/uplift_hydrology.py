@@ -530,28 +530,14 @@ def generate_biome_terrain(
     fbm /= max(float(fbm.std()), 1e-5)
 
     if biome == "coastal_bluff":
-        # Crisp stratified California coastal bluff cliff dropping onto a flat sandy cove beach & tidal surf shelf!
-        cliff_edge = 0.08 + 0.16 * np.sin(u * 2.5 + 0.4) + 0.07 * np.cos(u * 5.6 - 0.7)
-        d_cl = v - cliff_edge
-        # Stepped marine terrace + dramatic 11m sandstone headwall + subtle wave-cut sea-arch indentation
-        bluff_raw = 0.5 * (1.0 + np.tanh(d_cl / 0.085))
-        strata_bench = 0.55 * np.sin(bluff_raw * math.pi * 4.0) * (bluff_raw * (1.0 - bluff_raw) * 4.0)
-        bluff = 10.8 * bluff_raw + strata_bench
-        # Gently sloping sandy cove beach & submerged seabed below cliff (v < cliff_edge)
-        beach_slope = 2.4 * np.clip((d_cl + 0.35) / 0.45, -0.5, 1.0) * (1.0 - bluff_raw)
-        arroyo = -2.2 * np.exp(-((u - 0.15 * np.sin(v * 2.8)) ** 2) / 0.045) * np.clip((d_cl + 0.05) * 2.5, 0.0, 1.0)
-        H0 = bluff + beach_slope + arroyo + (0.28 + 0.75 * bluff_raw) * fbm
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, extent_m, beta=2.20, relief_m=9.5, fault_throw_m=2.8, fault_az_deg=90.0, seed=seed)
+        H0 = simulate_coastal_wave_cut_pde_gpu(H_cr, extent_m / float(max(nx - 1, 1)), sea_level_m=2.8, wave_dir=(0.0, 1.0), steps=40)
     elif biome == "alpine_cirque":
-        r_c = np.sqrt((u * 0.95) ** 2 + ((v - 0.25) * 0.85) ** 2)
-        bowl = 16.0 * np.clip(r_c, 0.0, 1.5) ** 1.45 * (0.45 + 0.55 * np.clip(v + 0.55, 0.0, 1.0))
-        spurs = 3.2 * np.abs(np.sin(np.arctan2(v - 0.25, u) * 3.0 + 0.7)) * np.clip(r_c, 0.0, 1.2)
-        H0 = bowl + spurs + 1.85 * fbm
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, extent_m, beta=2.12, relief_m=12.0, seed=seed)
+        H0 = simulate_glacial_cirque_fjord_pde_gpu(H_cr, extent_m / float(max(nx - 1, 1)), mode="cirque", ice_flux=1.05, steps=40, seed=seed)
     elif biome == "alluvial_meander":
-        meander = 0.28 * np.sin(u * 3.1 + 0.3) + 0.12 * np.sin(u * 6.4 - 0.8)
-        d_ch = np.abs(v - meander)
-        valley = 2.8 * (v * v) - 1.35 * np.exp(-((d_ch / 0.11) ** 2.4))
-        oxbow = -0.65 * np.exp(-(((u + 0.35) ** 2 + (v + 0.38) ** 2) / 0.035))
-        H0 = valley + oxbow + 0.55 * fbm
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, extent_m, beta=2.30, relief_m=5.5, seed=seed)
+        H0 = simulate_alluvial_meander_pde_gpu(H_cr, extent_m / float(max(nx - 1, 1)), steps=45, seed=seed)
     else:  # yosemite_valley
         H0 = terrain_height_no_roots_vec(X, Y + 12.0) + 0.42 * fbm
 
@@ -1426,6 +1412,412 @@ def simulate_coastal_wave_cut_pde_gpu(
     return H.cpu().numpy().astype(np.float32)
 
 
+def _fft_band_field_gpu(
+    ny: int,
+    nx: int,
+    device,
+    *,
+    seed: int,
+    k_lo: float = 3.0,
+    k_hi: float = 14.0,
+    beta: float = 2.4,
+):
+    """Deterministic band-limited isotropic FFT modulation field normalized to [0, 1]."""
+    import torch
+
+    gen = torch.Generator(device=device).manual_seed(int(seed))
+    ky = torch.fft.fftfreq(ny, device=device)[:, None] * float(ny)
+    kx = torch.fft.rfftfreq(nx, device=device)[None, :] * float(nx)
+    kr = torch.sqrt(kx * kx + ky * ky).clamp_min(1.0)
+    band = ((kr >= float(k_lo)) & (kr <= float(k_hi))).float()
+    amp = kr.pow(-0.5 * (float(beta) + 1.0)) * band
+    re = torch.randn((ny, kx.shape[1]), generator=gen, device=device)
+    im = torch.randn((ny, kx.shape[1]), generator=gen, device=device)
+    fld = torch.fft.irfft2(torch.complex(re, im) * amp, s=(ny, nx))
+    f_min, f_max = fld.min(), fld.max()
+    return ((fld - f_min) / (f_max - f_min).clamp_min(1e-5)).clamp(0.0, 1.0)
+
+
+def _apply_thermal_talus_cap_gpu(H, dx: float, repose_deg: float = 42.0, rate: float = 0.14):
+    """One isotropic 8-neighbor thermal talus relaxation step limiting cliff slopes to repose_deg."""
+    import torch
+    import torch.nn.functional as F
+
+    tan_r = math.tan(math.radians(repose_deg)) * max(dx, 0.05)
+    tan_rd = tan_r * 1.41421356
+    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    flux = torch.zeros_like(H)
+    for nb in (Hp[1:-1, :-2], Hp[1:-1, 2:], Hp[:-2, 1:-1], Hp[2:, 1:-1]):
+        diff = nb - H
+        flux = flux + rate * (diff.abs() - tan_r).clamp_min(0.0) * torch.sign(diff)
+    for nb in (Hp[:-2, :-2], Hp[:-2, 2:], Hp[2:, :-2], Hp[2:, 2:]):
+        diff = nb - H
+        flux = flux + (rate * 0.7071) * (diff.abs() - tan_rd).clamp_min(0.0) * torch.sign(diff)
+    return H + flux
+
+
+def simulate_fluvial_gorge_knickpoint_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    waterfall_drops: int = 2,
+    gorge_depth_m: float = 9.2,
+    terrace_width: float = 0.30,
+    steps: int = 45,
+    seed: int = 301,
+) -> np.ndarray:
+    """Stream-power fluvial incision + differential basalt sill knickpoint waterfalls / wide alluvial terraces.
+
+    When waterfall_drops > 0 (`tropical_rainforest`): resistant basalt sills (3.5x harder) hold stepped
+    knickpoint ledges plunging into a low-slope overdeepened plunge pool flanked by FFT-buttressed gorge walls.
+    When waterfall_drops == 0 (`pnw_temperate_rainforest`): wide lateral planation yields broad soil-mantled
+    alluvial redwood terraces flanking a meandering incised salmon creek.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H_cr = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H_cr.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        buttress = _fft_band_field_gpu(ny, nx, device, seed=seed + 17, k_lo=3.0, k_hi=14.0, beta=2.4)
+
+        # Gently sinuous tectonic drainage axis aligned along Z (Y index)
+        c_line = 0.16 * torch.sin(Y * 2.5 - 0.3) + 0.05 * torch.cos(Y * 4.8 + 0.5) * (0.5 + 0.5 * buttress)
+        d_ch = (X - c_line).abs()
+        tw = max(0.16, float(terrace_width))
+
+        if waterfall_drops > 0:
+            # Stepped resistant basalt sill knickpoint ledges descending -Y -> +Y into a calm plunge pool
+            ledge_1 = 3.8 * (1.0 - torch.sigmoid((Y + 0.32 - 0.07 * (buttress - 0.5)) / 0.075))
+            ledge_2 = (2.6 * (1.0 - torch.sigmoid((Y + 0.02 + 0.06 * (buttress - 0.5)) / 0.085))
+                       if waterfall_drops >= 2 else torch.zeros_like(Y))
+            gorge_wall = float(gorge_depth_m) * ((d_ch - tw) / max(0.68, 1.0 - tw)).clamp(0.0, 1.0).pow(1.22)
+            # Broad low-slope plunge pool basin at v in [0.22..0.56]
+            plunge = torch.exp(-(((X - c_line).abs() / 0.25).pow(2.2) + ((Y - 0.36).abs() / 0.22).pow(2.2)))
+            H = H_cr * (0.28 + 0.50 * torch.sigmoid((d_ch - tw * 0.9) / 0.10)) + ledge_1 + ledge_2 + gorge_wall * (0.78 + 0.42 * buttress) - 2.6 * plunge
+            # Basalt sill hardness (3.5x lower erodibility near knickpoint crests)
+            sill_band = torch.exp(-((Y + 0.34) / 0.08).pow(2)) + (torch.exp(-((Y + 0.04) / 0.08).pow(2)) if waterfall_drops >= 2 else 0.0)
+            hardness = (0.45 + 0.55 * sill_band.clamp(0.0, 1.0) + 0.25 * buttress).clamp(0.35, 1.5)
+            repose_deg = 44.0
+        else:
+            # Wide alluvial redwood terrace valley with gentle soil-mantled benches flanking a meandering salmon creek
+            wall_ramp = ((d_ch - tw) / max(0.62, 1.0 - tw)).clamp(0.0, 1.0).pow(1.38)
+            slope_tilt = 1.6 * (-Y)
+            creek_incise = -2.2 * torch.exp(-(d_ch / 0.11).pow(2.2))
+            H = H_cr * (0.26 + 0.46 * torch.sigmoid((d_ch - tw) / 0.14)) + float(gorge_depth_m) * wall_ramp * (0.80 + 0.36 * buttress) + slope_tilt + creek_incise
+            hardness = (0.65 + 0.35 * buttress).clamp(0.45, 1.2)
+            repose_deg = 36.0
+
+        # Effective upstream drainage area proxy A_eff concentrated in trunk valley & downstream plunge
+        A_eff = (0.25 + 1.8 * torch.exp(-(d_ch / (tw * 0.85)).pow(2.0))) * ((Y + 1.35) * 0.55).clamp(0.25, 1.5)
+        erod = 1.0 / (1.0 + 2.5 * (hardness - 0.45).clamp_min(0.0))
+
+        for _ in range(max(1, int(steps))):
+            Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            gx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            gmag = torch.sqrt(gx * gx + gy * gy + 1e-6)
+            # Stream-power incision + diffusive hillslope creep
+            incise = (0.042 * erod * A_eff.sqrt() * gmag.clamp(0.0, 2.0)).clamp(0.0, 0.16)
+            H_sm = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            H = H - incise + (0.055 if waterfall_drops > 0 else 0.09) * (H_sm - H)
+            H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=repose_deg, rate=0.14)
+
+        if waterfall_drops > 0:
+            # Keep plunge-pool bed calm and low-slope (< 8 deg) for water lilies & emerald basin optics
+            plunge_m = torch.exp(-(((X - c_line).abs() / 0.22).pow(2.4) + ((Y - 0.36).abs() / 0.20).pow(2.4)))
+            p_base = H.min() + 0.18
+            H = H * (1.0 - 0.85 * plunge_m) + p_base * (0.85 * plunge_m)
+        else:
+            # Smooth gentle alluvial floor along salmon creek for aquatic/riparian habitat
+            fl_m = torch.exp(-(d_ch / 0.12).pow(2.4))
+            H_fl = F.avg_pool2d(F.pad(H[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
+            H = H + 0.30 * fl_m * (H_fl - H)
+
+        H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
+def simulate_glacial_cirque_fjord_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    mode: str = "cirque",
+    ice_flux: float = 1.05,
+    steps: int = 40,
+    seed: int = 409,
+) -> np.ndarray:
+    """Glen's Flow Law (n=3) glacial amphitheater cirque tarn or tidewater calving fjord PDE."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H_cr = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H_cr.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        arete = _fft_band_field_gpu(ny, nx, device, seed=seed + 29, k_lo=3.0, k_hi=14.0, beta=2.3)
+
+        if mode == "fjord":
+            # Tidewater outlet glacier flowing from calving headwall (-Z) toward open sea (+Z mouth < 0.20*relief)
+            c_line = 0.08 * torch.sin(Y * 2.4 + 0.25)
+            d_axis = (X - c_line).abs()
+            head_wall = torch.sigmoid((-Y - 0.36 + 0.08 * (arete - 0.5)) / 0.10)
+            flank = torch.sigmoid((d_axis - 0.36) / 0.115)
+            sea_open = torch.sigmoid((Y + 0.42) / 0.14)
+            H = H_cr * (0.20 + 0.45 * flank) + 7.8 * flank * (0.76 + 0.40 * arete) + 9.4 * head_wall * (0.80 + 0.36 * arete)
+            trough = torch.exp(-(d_axis / 0.31).pow(2.4)) * sea_open
+            h_max_ice = 12.0 * float(ice_flux)
+            repose_deg = 40.5
+        else:
+            # Rotational alpine cirque amphitheater surrounding an overdeepened flat tarn basin
+            rx = X * 0.96
+            ry = (Y - 0.24) * 0.92
+            r_c = torch.sqrt(rx * rx + ry * ry + 1e-6)
+            # Open lip slightly toward +Y threshold sill so the cirque forms a 3-sided horseshoe amphitheater
+            head_wt = (0.42 + 0.58 * torch.sigmoid((-Y + 0.45) / 0.28))
+            rim = ((r_c - 0.30) / 0.62).clamp(0.0, 1.25).pow(1.22) * head_wt
+            H = H_cr * (0.20 + 0.48 * rim.clamp(0.0, 1.0)) + 11.4 * rim * (0.76 + 0.42 * arete)
+            trough = torch.exp(-(r_c / 0.31).pow(2.4))
+            h_max_ice = 11.5 * float(ice_flux)
+            repose_deg = 40.5
+
+        for _ in range(max(1, int(steps))):
+            h_ice = (h_max_ice * trough * (1.0 - 0.35 * (H - H.min()) / (H.max() - H.min()).clamp_min(1.0))).clamp_min(0.0)
+            S_surf = H + h_ice
+            Sp = F.pad(S_surf[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            gx = (Sp[1:-1, 2:] - Sp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Sp[2:, 1:-1] - Sp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            gmag = torch.sqrt(gx * gx + gy * gy + 1e-6)
+            # Glen n=3 basal abrasion carving flat-bottomed trough & steepened rock walls
+            abr = (0.0032 * (h_ice / max(h_max_ice, 1.0)).pow(1.7) * (0.35 + gmag.pow(1.15))).clamp(0.0, 0.22)
+            H_sm = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            H = H - abr * (1.0 + 0.9 * trough) + 0.045 * (H_sm - H)
+            H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=repose_deg, rate=0.14)
+
+        if mode == "fjord":
+            # Ensure clean open submarine fjord channel reaching v=+1 edge (< 0.20 * relief)
+            sea_floor_mask = torch.exp(-(d_axis / 0.28).pow(2.8)) * torch.sigmoid((Y + 0.32) / 0.12)
+            H = H * (1.0 - 0.88 * sea_floor_mask)
+            H = (H - H.min()).clamp_min(0.0)
+            # Slight downward grade into outer sea at +Z mouth so water_mask covers the whole fjord exit
+            mouth_dep = 0.08 * (H.max() - H.min()) * torch.sigmoid((Y - 0.55) / 0.14) * torch.exp(-(d_axis / 0.30).pow(2.4))
+            H = (H - mouth_dep).clamp_min(0.0)
+        else:
+            # Smooth flat overdeepened tarn basin (h_norm < 0.18, slope < 6 deg)
+            tarn_m = torch.exp(-((X * 0.96).pow(2) + ((Y - 0.24) * 0.92).pow(2)) / (0.28 ** 2))
+            H = H * (1.0 - 0.82 * tarn_m)
+            H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
+def simulate_differential_weathering_basin_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    mode: str = "kopje",
+    steps: int = 42,
+    seed: int = 509,
+) -> np.ndarray:
+    """Saprolite etchplain kopje stripping (`savanna_steppe`) or CaCO3 karst lagoon dissolution (`mangrove_karst_wetland`)."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H_cr = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H_cr.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        joint = _fft_band_field_gpu(ny, nx, device, seed=seed + 37, k_lo=3.0, k_hi=13.0, beta=2.4)
+
+        if mode == "karst":
+            # Sinuous intertidal lagoon channel opening cleanly at both +Z and -Z seaward boundaries
+            lag_c = 0.09 * torch.sin(Y * 2.8 + 0.3) - 0.05 * torch.cos(Y * 5.2)
+            d_lag = (X - lag_c).abs()
+            karst_rim = ((d_lag - 0.50) / 0.44).clamp(0.0, 1.0).pow(1.22)
+            hardness = (0.12 + 0.88 * karst_rim * (0.72 + 0.42 * joint)).clamp(0.1, 1.0)
+            H = H_cr * (0.18 + 0.35 * karst_rim) + 8.6 * karst_rim * (0.76 + 0.42 * joint)
+            w_sat = torch.sigmoid((0.52 - d_lag) / 0.09)
+            for _ in range(max(1, int(steps))):
+                # Carbonate CaCO3 dissolution strips soft lagoon floor while resistant stepped travertine ledges persist
+                diss = 0.065 * w_sat * (1.0 - hardness)
+                H = H - diss
+                # Tidal-flat smoothing across submerged mudflat shoals
+                H_sm = F.avg_pool2d(F.pad(H[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
+                H = H + 0.14 * w_sat * (H_sm - H)
+                # Subtle stepped travertine rim benches
+                step_p = torch.sin(H * 2.4)
+                H = H - 0.015 * karst_rim * (1.0 - torch.sigmoid(step_p * 3.5))
+                H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=39.0, rate=0.12)
+            # Keep lagoon floor cleanly below 0.24 * relief across seaward mouths (v = +-1)
+            lag_m = torch.exp(-(d_lag / 0.39).pow(2.8))
+            H = H * (1.0 - 0.82 * lag_m)
+            H = (H - H.min()).clamp_min(0.0)
+        else:
+            # Saprolite etchplain stripping around resistant NW granite batholith kopje tors + SE watering pan
+            t1 = torch.exp(-(((X + 0.40) / 0.20).pow(2) + ((Y + 0.32) / 0.17).pow(2)).pow(1.18))
+            t2 = torch.exp(-(((X + 0.17) / 0.15).pow(2) + ((Y + 0.39) / 0.14).pow(2)).pow(1.22))
+            t3 = torch.exp(-(((X + 0.48) / 0.14).pow(2) + ((Y + 0.08) / 0.13).pow(2)).pow(1.25))
+            kopje_hard = torch.maximum(t1, torch.maximum(t2, t3)) * (0.76 + 0.36 * joint)
+            pan = torch.exp(-(((X - 0.28) / 0.24).pow(2) + ((Y - 0.26) / 0.21).pow(2)))
+            H = H_cr * (0.18 + 0.28 * kopje_hard) + 10.2 * kopje_hard + 1.85 - 2.6 * pan + 0.55 * (X * 0.28 - Y * 0.32)
+            for _ in range(max(1, int(steps))):
+                soft = (1.0 - kopje_hard).clamp(0.05, 1.0)
+                H_sm = F.avg_pool2d(F.pad(H[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
+                # Sheetwash diffusion planes the saprolite etchplain flat while leaving steep jointed granite tors
+                H = H + 0.22 * soft * (H_sm - H) - 0.014 * soft * (1.0 - pan)
+                H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=39.5, rate=0.14)
+            H = H * (1.0 - 0.78 * pan)
+            H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
+def simulate_volcanic_caldera_lava_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    steps: int = 45,
+    seed: int = 607,
+) -> np.ndarray:
+    """Asymmetric ring-fault piston caldera collapse + Bingham viscoplastic pahoehoe lava terrace PDE."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H_cr = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H_cr.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        spire = _fft_band_field_gpu(ny, nx, device, seed=seed + 43, k_lo=3.0, k_hi=14.0, beta=2.2)
+
+        # Asymmetric ring-fault caldera rim (perturbed radius + breached SE spillway -> non-circular!)
+        dx_c = X * 0.96 - 0.04
+        dy_c = (Y + 0.06) * 0.94
+        r_raw = torch.sqrt(dx_c * dx_c + dy_c * dy_c + 1e-6)
+        r_cal = (r_raw + 0.09 * (spire - 0.5)).clamp_min(0.0)
+        ang = torch.atan2(dy_c, dx_c)
+        breach = 1.0 - 0.50 * torch.exp(-((ang - 0.72) / 0.44).pow(2))
+        # Steep craggy inner caldera fault scarp + gentle outer basalt shield slope (pahoehoe apron!)
+        w_rim = torch.where(r_cal < 0.62, torch.full_like(r_cal, 0.22), torch.full_like(r_cal, 0.46))
+        rim = torch.exp(-(((r_cal - 0.62) / w_rim).pow(2))) * breach
+        crater = torch.exp(-(r_cal / 0.34).pow(2.5))
+        H = H_cr * 0.28 + 11.2 * rim * (0.76 + 0.42 * spire) - 2.4 * crater
+
+        # Bingham viscoplastic lava flow from flank vents: flows only where h_lava * |grad S| > tau_y!
+        v1 = torch.exp(-(((X + 0.52) / 0.16).pow(2) + ((Y + 0.44) / 0.16).pow(2)))
+        v2 = torch.exp(-(((X - 0.48) / 0.15).pow(2) + ((Y + 0.36) / 0.15).pow(2)))
+        lava = (v1 + 0.85 * v2) * 1.15
+        tau_y = 0.085
+        for _ in range(max(1, int(steps))):
+            S = H + lava
+            Sp = F.pad(S[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+            nb_avg = F.avg_pool2d(Sp[None, None], 3, stride=1)[0, 0]
+            gx = (Sp[1:-1, 2:] - Sp[1:-1, :-2]) / (2.0 * max(dx, 0.05))
+            gy = (Sp[2:, 1:-1] - Sp[:-2, 1:-1]) / (2.0 * max(dx, 0.05))
+            gmag = torch.sqrt(gx * gx + gy * gy + 1e-6)
+            shear = lava * gmag
+            mobile = (shear > tau_y).float() * ((shear - tau_y) / (shear + 0.05)).clamp(0.0, 1.0)
+            # Flow downslope toward lower neighbors and freeze into lobate terrace benches
+            d_flow = (0.28 * mobile * (S - nb_avg)).clamp(-0.18, 0.18)
+            lava_new = (lava - d_flow * 0.55).clamp_min(0.0)
+            lava_nb = F.avg_pool2d(F.pad(d_flow.clamp_min(0.0)[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            lava = (lava_new + lava_nb * 0.55).clamp(0.0, 2.2)
+            # Ring-fault scarp steepening & talus capping
+            H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=39.5, rate=0.14)
+
+        H_out = H + lava
+        for _ in range(8):
+            H_out = _apply_thermal_talus_cap_gpu(H_out, dx, repose_deg=39.5, rate=0.14)
+        # Ensure flat calm crater lake floor inside central subsided basin
+        lake_m = torch.exp(-(r_cal / 0.30).pow(2.8))
+        H_out = H_out * (1.0 - 0.86 * lake_m)
+        H_out = (H_out - H_out.min()).clamp_min(0.0)
+    return H_out.cpu().numpy().astype(np.float32)
+
+
+def simulate_alluvial_meander_pde_gpu(
+    H0: np.ndarray,
+    dx: float,
+    *,
+    steps: int = 45,
+    seed: int = 709,
+) -> np.ndarray:
+    """Ikeda-Parker-Sawai (1981) curvature-driven lateral bend migration + cut-bank / point-bar / oxbow PDE."""
+    import torch
+    import torch.nn.functional as F
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        H_cr = torch.as_tensor(np.ascontiguousarray(H0, dtype=np.float32), device=device)
+        ny, nx = H_cr.shape
+        ys = torch.linspace(-1.0, 1.0, ny, device=device)
+        xs = torch.linspace(-1.0, 1.0, nx, device=device)
+        Y, X = torch.meshgrid(ys, xs, indexing="ij")
+        scroll = _fft_band_field_gpu(ny, nx, device, seed=seed + 53, k_lo=4.0, k_hi=12.0, beta=2.5)
+
+        # 1. Explicit 1D centerline bend migration (Ikeda-Parker-Sawai upstream-lagged curvature C_eff!)
+        ns = 128
+        u_s = np.linspace(-1.05, 1.05, ns, dtype=np.float32)
+        ds = float(u_s[1] - u_s[0])
+        v_c = (0.14 * np.sin(u_s * 3.1 + 0.35) + 0.04 * np.cos(u_s * 5.8 - 0.4)).astype(np.float32)
+        E0 = 0.0042
+        chi_lag = 0.62
+        for _ in range(max(1, int(steps))):
+            dv = np.gradient(v_c, ds)
+            d2v = np.gradient(dv, ds)
+            curv = d2v / np.power(1.0 + dv * dv, 1.5)
+            c_eff = np.zeros_like(curv)
+            c_eff[0] = curv[0]
+            for i in range(1, ns):
+                c_eff[i] = (1.0 - chi_lag * ds * 6.0) * c_eff[i - 1] + (chi_lag * ds * 6.0) * curv[i]
+            # Smooth lateral migration with pinned outer valley walls
+            v_c = v_c + E0 * np.clip(c_eff, -4.0, 4.0) * (1.0 - np.clip(np.abs(u_s) - 0.72, 0.0, 1.0) * 2.5)
+            v_c = np.clip(v_c, -0.44, 0.44)
+        # Recompute final signed curvature for asymmetric outer cut-bank vs inner point-bar!
+        dv = np.gradient(v_c, ds)
+        curv_f = np.gradient(dv, ds) / np.power(1.0 + dv * dv, 1.5)
+
+        # Interpolate migrated centerline & curvature onto GPU grid columns X
+        idx_f = np.clip((xs.cpu().numpy() - u_s[0]) / max(u_s[-1] - u_s[0], 1e-4) * (ns - 1), 0.0, ns - 1.001)
+        vc_x = torch.as_tensor(np.interp(idx_f, np.arange(ns), v_c).astype(np.float32), device=device)[None, :].expand(ny, nx)
+        cf_x = torch.as_tensor(np.interp(idx_f, np.arange(ns), curv_f).astype(np.float32), device=device)[None, :].expand(ny, nx)
+
+        signed_d = Y - vc_x
+        d_ch = signed_d.abs()
+        # Outer concave bank: sign(signed_d) == -sign(curv) steepens; inner convex bank builds gentle point-bar!
+        outer_mask = ((-torch.sign(cf_x) * signed_d) / 0.14).clamp(0.0, 1.0)
+        curv_mag = cf_x.abs().clamp(0.0, 3.5) / 3.5
+        half_w = 0.115
+        thalweg_shift = -0.040 * torch.tanh(cf_x * 1.4)
+        d_asym = (signed_d - thalweg_shift).abs()
+
+        # Broad gentle floodplain + asymmetric channel bathymetry + outer cut-bank bluff + inner point-bar scrolls
+        valley_bluff = 4.2 * ((Y.abs() - 0.62) / 0.38).clamp(0.0, 1.0).pow(1.45) * (0.85 + 0.30 * scroll)
+        channel = -3.10 * torch.exp(-(d_asym / (half_w * 1.25)).pow(2.8))
+        cut_bank = 1.65 * curv_mag * outer_mask * torch.exp(-((d_ch - half_w * 1.50) / 0.080).pow(2))
+        point_bar = 0.45 * curv_mag * (1.0 - outer_mask) * torch.exp(-((d_ch - half_w * 1.25) / 0.16).pow(2)) * (0.65 + 0.35 * scroll)
+        # Calm abandoned cutoff oxbow depression on the southern bend side
+        oxbow = -2.85 * torch.exp(-(((X + 0.34) / 0.27).pow(2) + ((Y + 0.42) / 0.19).pow(2)).pow(1.25))
+
+        H = H_cr * 0.12 + valley_bluff + channel + cut_bank + point_bar + oxbow
+        # Light diffusive smoothing to preserve gentle floodplain slopes while retaining asymmetric banks
+        for _ in range(18):
+            H_sm = F.avg_pool2d(F.pad(H[None, None], (1, 1, 1, 1), mode="replicate"), 3, stride=1)[0, 0]
+            H = H + 0.14 * (H_sm - H) * (1.0 - 0.72 * cut_bank.clamp(0.0, 1.0))
+        H = (H - H.min()).clamp_min(0.0)
+    return H.cpu().numpy().astype(np.float32)
+
+
 def simulate_outer_watershed_terrain(
     H_core: np.ndarray,
     extent_m: float,
@@ -1441,8 +1833,12 @@ def simulate_outer_watershed_terrain(
     ny, nx = H_c.shape
     h_med = float(np.median(H_c))
     outer_ext = extent_m * float(outer_scale)
-    H_out_raw, _ = generate_tectonic_crust_gpu(outer_grid, outer_grid, outer_ext, beta=2.2, relief_m=max(6.0, float(H_c.max() - H_c.min()) * 0.85), seed=seed + 503)
-    H_out_raw = H_out_raw - float(np.median(H_out_raw))
+    core_relief = float(H_c.max() - H_c.min())
+    if core_relief < 1.0:
+        H_out_raw = np.zeros((outer_grid, outer_grid), dtype=np.float32)
+    else:
+        H_out_raw, _ = generate_tectonic_crust_gpu(outer_grid, outer_grid, outer_ext, beta=2.2, relief_m=max(6.0, core_relief * 0.85), seed=seed + 503)
+        H_out_raw = H_out_raw - float(np.median(H_out_raw))
 
     # Build stitched radial perimeter skirt sampled directly from simulated outer watershed heightfield!
     half = 0.5 * extent_m

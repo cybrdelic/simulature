@@ -380,17 +380,6 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     u = X / (0.5 * L)
     v = Z / (0.5 * L)
 
-    rng = np.random.default_rng(seed)
-    fbm = np.zeros((ny, nx), dtype=np.float32)
-    for freq, amp in ((2.0, 1.0), (4.5, 0.52), (9.0, 0.25), (19.0, 0.12)):
-        px = float(rng.uniform(0, 2 * math.pi))
-        pz = float(rng.uniform(0, 2 * math.pi))
-        ang = float(rng.uniform(0, math.pi))
-        xr = u * math.cos(ang) - v * math.sin(ang)
-        zr = u * math.sin(ang) + v * math.cos(ang)
-        fbm += amp * np.sin(xr * freq * math.pi + px) * np.cos(zr * freq * math.pi + pz)
-    fbm /= max(float(fbm.std()), 1e-4)
-
     b = spec.name
     dx = L / float(max(nx - 1, 1))
     if b == "yosemite_valley":
@@ -404,65 +393,51 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
         H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.05, relief_m=11.0, fault_throw_m=2.4, fault_az_deg=18.0, seed=seed)
         H0 = simulate_stratified_cliff_retreat_gpu(H_cr, dx, strata_period_m=3.2, caprock_ratio=3.6, steps=45)
     elif b == "tropical_rainforest":
-        # Dramatic stepped basalt waterfall gorge plunging into a deep emerald plunge-pool & lush humid riverbanks!
-        chan_c = 0.14 * np.sin(v * 2.6 - 0.3)
-        d_ch = np.abs(u - chan_c)
-        # Upper cliff bench at v < -0.22 plunging over stepped basalt waterfall ledges into lower valley basin!
-        step1 = 6.2 * 0.5 * (1.0 + np.tanh((-v - 0.25) / 0.09))
-        step2 = 3.8 * 0.5 * (1.0 + np.tanh((-v + 0.08) / 0.11))
-        gorge_walls = 9.5 * (np.clip((d_ch - 0.16) / 0.72, 0.0, 1.0) ** 1.35)
-        plunge = -2.2 * np.exp(-(((u - chan_c) / 0.24) ** 2 + ((v - 0.32) / 0.26) ** 2))
-        H0 = step1 + step2 + gorge_walls + plunge + 1.15 * fbm
+        # Tectonic basalt block -> stream-power knickpoint waterfall gorge & plunge pool!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_fluvial_gorge_knickpoint_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.15, relief_m=10.5, fault_throw_m=2.2, fault_az_deg=90.0, seed=seed)
+        H0 = simulate_fluvial_gorge_knickpoint_pde_gpu(H_cr, dx, waterfall_drops=2, gorge_depth_m=9.2, terrace_width=0.28, steps=45, seed=seed)
     elif b == "pnw_temperate_rainforest":
-        # Deep mossy old-growth redwood ravine with broad alluvial terraces flanking a clear meandering salmon creek!
-        creek_c = 0.20 * np.sin(v * 2.4 + 0.5)
-        d_cr = np.abs(u - creek_c)
-        terrace = 10.5 * (np.clip((d_cr - 0.14) / 0.78, 0.0, 1.0) ** 1.35)
-        creek_cut = -1.8 * np.exp(-((d_cr / 0.11) ** 2.2))
-        slope_tilt = 2.4 * (-v)
-        H0 = terrace + creek_cut + slope_tilt + 0.95 * fbm
+        # Tectonic coastal range -> wide lateral-planation alluvial redwood terraces & salmon creek!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_fluvial_gorge_knickpoint_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.18, relief_m=10.0, seed=seed)
+        H0 = simulate_fluvial_gorge_knickpoint_pde_gpu(H_cr, dx, waterfall_drops=0, gorge_depth_m=7.8, terrace_width=0.40, steps=45, seed=seed)
     elif b == "coastal_bluff":
         # Tectonic coastal crust -> wave-energy refraction, headland cliff-toe notching & pocket-cove sand PDE!
         from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_coastal_wave_cut_pde_gpu
         H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.20, relief_m=9.5, fault_throw_m=2.8, fault_az_deg=90.0, seed=seed)
         H0 = simulate_coastal_wave_cut_pde_gpu(H_cr, dx, sea_level_m=2.8, wave_dir=(0.0, 1.0), steps=40)
     elif b == "arctic_tundra_fjord":
-        # Glacial U-fjord water channel flanked by permafrost tundra headland & steep calving ice wall!
-        fjord = -3.8 * np.exp(-(np.abs((u + 0.10 * np.sin(v * 2.5)) / 0.36) ** 2.4)) * np.clip((v + 0.45) * 1.8, 0.0, 1.0)
-        headland = 9.5 * np.clip((np.abs(u) - 0.25) / 0.65, 0.0, 1.0) ** 1.35
-        glacier_wall = 11.5 * 0.5 * (1.0 + np.tanh((-v - 0.34 + 0.10 * np.sin(u * 4.2)) / 0.07))
-        H0 = headland + glacier_wall + fjord + 0.95 * fbm
+        # Tectonic permafrost block -> Glen n=3 tidewater outlet glacier fjord & calving headwall!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_glacial_cirque_fjord_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.15, relief_m=10.5, fault_throw_m=2.4, fault_az_deg=90.0, seed=seed)
+        H0 = simulate_glacial_cirque_fjord_pde_gpu(H_cr, dx, mode="fjord", ice_flux=1.10, steps=40, seed=seed)
     elif b == "savanna_steppe":
-        # Broad gently rolling golden Serengeti steppe with weathered multi-tor granite kopje & seasonal watering pan!
-        k1 = 7.4 * np.exp(-(((u + 0.38) / 0.22) ** 2 + ((v + 0.30) / 0.18) ** 2) ** 1.15)
-        k2 = 5.2 * np.exp(-(((u + 0.16) / 0.17) ** 2 + ((v + 0.36) / 0.16) ** 2) ** 1.20)
-        k3 = 3.8 * np.exp(-(((u + 0.46) / 0.16) ** 2 + ((v + 0.08) / 0.15) ** 2) ** 1.25)
-        kopje = np.maximum(k1, np.maximum(k2, k3))
-        pan = -1.45 * np.exp(-(((u - 0.26) / 0.24) ** 2 + ((v - 0.24) / 0.22) ** 2))
-        H0 = 1.6 * (u * 0.3 - v * 0.4) + kopje + pan + (0.65 + 0.55 * np.clip(kopje / 5.0, 0.0, 1.0)) * fbm
+        # Tectonic shield -> saprolite etchplain stripping around granite kopje tors & deflation pan!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_differential_weathering_basin_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.25, relief_m=6.5, seed=seed)
+        H0 = simulate_differential_weathering_basin_pde_gpu(H_cr, dx, mode="kopje", steps=42, seed=seed)
     elif b == "mangrove_karst_wetland":
-        # Shallow turquoise tidal lagoon rimmed by raised karst travertine ledges & muddy intertidal mangrove shoals!
-        lagoon = -2.8 * np.exp(-(np.abs((u - 0.08 * np.sin(v * 3.0)) / 0.46) ** 2.2))
-        karst_rim = 7.8 * np.clip((np.hypot(u * 0.9, v * 0.85) - 0.52) / 0.45, 0.0, 1.0) ** 1.25
-        H0 = karst_rim + lagoon + 0.55 * fbm
+        # Tectonic carbonate shelf -> CaCO3 karst dissolution lagoon & travertine ledges!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_differential_weathering_basin_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.20, relief_m=7.0, seed=seed)
+        H0 = simulate_differential_weathering_basin_pde_gpu(H_cr, dx, mode="karst", steps=42, seed=seed)
     elif b == "volcanic_basalt_field":
-        # Collapsed volcanic caldera rim + ropy pahoehoe lava terrace + crater lake basin!
-        r_cal = np.hypot(u * 0.92, (v + 0.08) * 0.92)
-        rim = 13.5 * np.exp(-(((r_cal - 0.64) / 0.24) ** 2))
-        crater = -2.8 * np.exp(-((r_cal / 0.34) ** 2.4))
-        H0 = rim + crater + 0.95 * fbm
+        # Tectonic basalt dome -> ring-fault caldera collapse & Bingham viscoplastic lava terraces!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_volcanic_caldera_lava_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.10, relief_m=11.0, seed=seed)
+        H0 = simulate_volcanic_caldera_lava_pde_gpu(H_cr, dx, steps=45, seed=seed)
     elif b == "alpine_cirque":
-        r_c = np.sqrt((u * 0.95) ** 2 + ((v - 0.25) * 0.85) ** 2)
-        bowl = 16.5 * np.clip(r_c, 0.0, 1.5) ** 1.45 * (0.45 + 0.55 * np.clip(v + 0.55, 0.0, 1.0))
-        spurs = 3.2 * np.abs(np.sin(np.arctan2(v - 0.25, u) * 3.0 + 0.7)) * np.clip(r_c, 0.0, 1.2)
-        H0 = bowl + spurs + 1.65 * fbm
+        # Tectonic alpine massif -> Glen n=3 rotational cirque amphitheater & overdeepened tarn!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_glacial_cirque_fjord_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.12, relief_m=12.0, seed=seed)
+        H0 = simulate_glacial_cirque_fjord_pde_gpu(H_cr, dx, mode="cirque", ice_flux=1.05, steps=40, seed=seed)
     elif b == "alluvial_meander":
-        meander = 0.28 * np.sin(u * 3.1 + 0.3) + 0.12 * np.sin(u * 6.4 - 0.8)
-        d_ch = np.abs(v - meander)
-        valley = 3.2 * (v * v) - 1.85 * np.exp(-((d_ch / 0.12) ** 2.4))
-        oxbow = -0.95 * np.exp(-(((u + 0.35) ** 2 + (v + 0.38) ** 2) / 0.04))
-        H0 = valley + oxbow + 0.55 * fbm
-    else:  # urban_street_courtyard
+        # Tectonic floodplain -> Ikeda-Parker-Sawai curvature-migrated meander & cutoff oxbow!
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_alluvial_meander_pde_gpu
+        H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.30, relief_m=5.5, seed=seed)
+        H0 = simulate_alluvial_meander_pde_gpu(H_cr, dx, steps=45, seed=seed)
+    else:  # urban_street_courtyard (engineered civil road crown & 16 cm curb)
         in_road = np.abs(u) <= 0.34
         road_crown = 0.08 * np.maximum(0.0, 1.0 - (u / 0.34) ** 2) * in_road
         curb = 0.16 * 0.5 * (1.0 + np.tanh((np.abs(u) - 0.34) / 0.015))

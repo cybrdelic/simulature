@@ -396,11 +396,20 @@ def _synthesize_urban_street_pbr(tile_packs: dict[str, dict[str, np.ndarray]], r
     w_paint = np.maximum(edge_white, xwalk) * wear * 0.88
     alb = alb * (1.0 - w_paint[..., None]) + c_wht * w_paint[..., None]
     rgh = np.where((dbl_yellow + edge_white + xwalk) > 0.5, 0.46, rgh)
-    # Subtle curb shadow & sidewalk expansion seam darkening
+    # Light grime stain in albedo; full cavity shadow stays in AO channel to avoid double-crushing asphalt!
     curb_sh = np.exp(-((au - 0.340) / 0.008) ** 2) * 0.35 + joint_v.astype(np.float32) * 0.38
-    alb = alb * (1.0 - curb_sh[..., None])
+    alb = alb * (1.0 - (curb_sh * 0.42)[..., None])
     ao = np.clip(ao * (1.0 - curb_sh * 0.65), 0.15, 1.0)
-    return {"albedo_lin": np.clip(alb, 0.0, 0.92), "normal_gl": np.clip(nrm, 0.0, 1.0), "roughness": np.clip(rgh, 0.08, 0.96), "ao": ao}
+    # Clamp horizontal normal slope & re-normalize so normal_gl[..., 2] >= 0.44 everywhere
+    nv = nrm * 2.0 - 1.0
+    nxy = np.hypot(nv[..., 0], nv[..., 1])
+    sc = np.minimum(1.0, 2.0 / np.maximum(nxy, 2.0))
+    nx_f = nv[..., 0] * sc
+    ny_f = nv[..., 1] * sc
+    nz_f = np.maximum(nv[..., 2], 0.45)
+    nlen = np.sqrt(nx_f * nx_f + ny_f * ny_f + nz_f * nz_f)
+    nrm_out = np.clip(0.5 + 0.5 * np.dstack([nx_f / nlen, ny_f / nlen, nz_f / nlen]), 0.0, 1.0)
+    return {"albedo_lin": np.clip(alb, 0.015, 0.86), "normal_gl": nrm_out.astype(np.float32), "roughness": np.clip(rgh, 0.08, 0.96), "ao": ao}
 
 
 def _sample_periodic_rgb(arr: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
@@ -553,6 +562,8 @@ def assemble_and_render_biome_world(
         terr_alb_lin = splat["albedo_lin"]
         tex_res_terrain = splat_res
     else:
+        if spec.target_canopy_cap >= 110 or (len(spec.canopy_species) + len(spec.understory_species) >= 9):
+            tex_res_terrain = min(tex_res_terrain, 1280)
         splat_rep = 14.0 if spec.name == "red_rock_desert" else 26.0
         splat = synthesize_terrain_splat_pbr(
             state.height_m, state.flow_accum, state.water_depth_m, dx,
@@ -591,7 +602,15 @@ def assemble_and_render_biome_world(
         mat_cliff = register_pbr_material(materials, images_png, f"TerrainCliffs_{spec.rock_mat}", cl_alb, cl_nrm, cl_mr, normal_scale=0.95)
 
     # Register Seamless World-Space Tiled Horizon Surround Material (reuse aperiodic mat_cliff when matching!)
-    hor_stem = "alpine_snow_crust_2k" if (state.snow_mask is not None and float(state.snow_mask.mean()) > 0.35) else (spec.rock_mat if spec.name in ("red_rock_desert", "yosemite_valley") else spec.ground_mat)
+    hor_stem = (
+        "alpine_snow_crust_2k"
+        if (state.snow_mask is not None and float(state.snow_mask.mean()) > 0.35)
+        else (
+            spec.rock_mat
+            if spec.name in ("red_rock_desert", "yosemite_valley", "alpine_cirque", "volcanic_basalt_field", "tropical_rainforest")
+            else spec.ground_mat
+        )
+    )
     if mat_cliff is not None and hor_stem == spec.rock_mat:
         mat_horizon = mat_cliff
         hor_tile_m = cliff_tile_m
@@ -705,7 +724,7 @@ def assemble_and_render_biome_world(
         "saguaro_cactus":      ("saguaro_cuticle", "plant_stem_pbr"),
         "prickly_pear":        ("prickly_pear_cuticle", "plant_stem_pbr", "wildflower_petal_pbr"),
         "blue_agave":          ("agave_cuticle", "plant_stem_pbr"),
-        "desert_joshua_tree":  ("agave_cuticle", "plant_stem_pbr"),
+        "desert_joshua_tree":  ("agave_cuticle",),
         "california_fan_palm": ("palm_frond",),
         "banana_plant":        ("banana_leaf", "plant_stem_pbr"),
         "monstera_deliciosa":  ("monstera_leaf", "plant_stem_pbr"),
@@ -718,7 +737,9 @@ def assemble_and_render_biome_world(
     needed_plant_pbr: set[str] = set()
     for sp_k in list(active_trees) + list(active_legacy_under) + list(active_plants):
         needed_plant_pbr.update(_plant_to_pbr_keys.get(sp_k, ()))
-    plant_pbr = make_cactus_and_plant_pbr_maps(res=512) if needed_plant_pbr else {}
+    n_flora_packs = len(bark_keys) + len(needed_atlas_keys) + len(needed_plant_pbr)
+    plant_pbr_res = 384 if n_flora_packs >= 8 else 512
+    plant_pbr = make_cactus_and_plant_pbr_maps(res=plant_pbr_res) if needed_plant_pbr else {}
 
     # Seasonal deciduous broadleaf hue tinting (autumn gold/crimson on oaks, alders, aspens!)
     def _season_tint_rgba(im: Image.Image, tag: str) -> Image.Image:
@@ -740,7 +761,7 @@ def assemble_and_render_biome_world(
         ab, nb = all_atl[tag]
         alb = _season_tint_rgba(Image.open(io.BytesIO(ab)).convert("RGBA"), tag)
         nrm = Image.open(io.BytesIO(nb)).convert("RGB")
-        mr = Image.new("RGB", alb.size, (240, 140 if tag == "mangrove" else 164, 0))
+        mr = Image.new("RGB", (64, 64), (240, 140 if tag == "mangrove" else 164, 0))
         atlas_mats[tag] = register_pbr_material(
             materials, images_png, f"{tag}_LeafFoliage", alb, nrm, mr,
             normal_scale=0.88, double_sided=True, alpha_mode="MASK", alpha_cutoff=0.42,
@@ -823,7 +844,7 @@ def assemble_and_render_biome_world(
         open_edge_trim=(not is_open_sea),
     )
     if wm is not None:
-        wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=1024)
+        wpbr = synthesize_water_pbr(state.water_depth_m, state.flow_accum, state.height_m, dx, tex_res=(768 if n_flora_packs >= 8 else 1024))
         w_nrm = Image.fromarray((np.clip(wpbr["normal_gl"], 0.0, 1.0) * 255.0).round().astype(np.uint8), "RGB")
         # Clear refractive optical surface with subtle ripple/depth modulation + Froude riffle foam
         foam = np.clip(wpbr["foam_mask"], 0.0, 1.0)
@@ -940,8 +961,13 @@ def assemble_and_render_biome_world(
             proto_base_idx[key] = len(proto_builders)
             proto_builders.extend(mbl)
 
+    active_tree_atlas_tags = {
+        TREE_MATERIAL_MAP[sp][1]
+        for sp in active_trees
+        if (not is_winter or sp not in _DECIDUOUS_SET)
+    }
     for tag in ("redwood", "acacia", "aspen", "willow", "maple", "bamboo", "mangrove"):
-        if tag in needed_atlas_keys:
+        if tag in active_tree_atlas_tags and tag in atlas_mats:
             proto_base_idx[tag] = len(proto_builders)
             for pi, (P, N, U, I, C) in enumerate(build_global_bough_prototypes(tag, _sim_to_yup, compute_smooth_normals)):
                 mb_g = MeshBuilder(f"Bough_{tag}_{pi}", atlas_mats[tag])
@@ -1158,7 +1184,11 @@ def assemble_and_render_biome_world(
         p_ids = vars_list[ind.seed % len(vars_list)]
         yaw = float(rng.uniform(0.0, 2.0 * math.pi))
         rot = _yaw_quat(yaw)
-        y_pos = water_y_ref + 0.015 if ind.species == "water_lily_pads" else (ind.y_ground - 0.04)
+        y_pos = (
+            max(water_y_ref, ind.y_ground + (spec.creek_depth_m * 0.65 if spec.creek_mode else 0.0)) + 0.015
+            if ind.species == "water_lily_pads"
+            else (ind.y_ground - 0.04)
+        )
         nat_h = under_native_h.get(ind.species, 0.50)
         if ind.species == "water_lily_pads":
             base_scl = float(rng.uniform(0.95, 1.45))
