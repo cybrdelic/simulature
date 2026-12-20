@@ -227,16 +227,20 @@ def write_glb(
         return idx
 
     gltf_images, gltf_textures = [], []
+    image_bytes = 0
     for img_b in images_png:
+        image_bytes += len(img_b)
         bv_idx = append_bytes(img_b)
         gltf_images.append({"bufferView": bv_idx, "mimeType": "image/png"})
         gltf_textures.append({"source": len(gltf_images) - 1, "sampler": 0})
 
     gltf_meshes, gltf_nodes = [], []
+    unique_verts = 0
     unique_tris = 0
+    geometry_bytes = 0
 
     def emit_mesh(mb: MeshBuilder) -> tuple[int | None, int, list[float] | None]:
-        nonlocal unique_tris
+        nonlocal unique_verts, unique_tris, geometry_bytes
         res = mb.finalize()
         if res is None:
             return None, 0, None
@@ -247,12 +251,15 @@ def write_glb(
             P = (P - center[None, :]).astype(np.float32)
             trans = [float(center[0]), float(center[1]), float(center[2])]
         ntris = len(I) // 3
+        unique_verts += len(P)
         unique_tris += ntris
-        bv_p = append_bytes(P.tobytes(), target=34962)
-        bv_n = append_bytes(N.tobytes(), target=34962)
-        bv_u = append_bytes(U.tobytes(), target=34962)
-        bv_c = append_bytes(C.tobytes(), target=34962)
-        bv_i = append_bytes(I.tobytes(), target=34963)
+        raw_p, raw_n, raw_u, raw_c, raw_i = P.tobytes(), N.tobytes(), U.tobytes(), C.tobytes(), I.tobytes()
+        geometry_bytes += len(raw_p) + len(raw_n) + len(raw_u) + len(raw_c) + len(raw_i)
+        bv_p = append_bytes(raw_p, target=34962)
+        bv_n = append_bytes(raw_n, target=34962)
+        bv_u = append_bytes(raw_u, target=34962)
+        bv_c = append_bytes(raw_c, target=34962)
+        bv_i = append_bytes(raw_i, target=34963)
         acc_p = len(accessors)
         accessors.append({
             "bufferView": bv_p, "componentType": 5126, "count": len(P), "type": "VEC3",
@@ -328,12 +335,48 @@ def write_glb(
         f.write(json_bytes)
         f.write(struct.pack("<II", len(bin_blob), 0x004E4942))
         f.write(bin_blob)
+    primitive_instances = 0
+    opaque_primitive_instances = 0
+    masked_primitive_instances = 0
+    for nd in gltf_nodes:
+        mi = nd.get("mesh")
+        if mi is None:
+            continue
+        for prim in gltf_meshes[mi].get("primitives", []):
+            primitive_instances += 1
+            mat_i = prim.get("material")
+            amode = materials[mat_i].get("alphaMode") if (mat_i is not None and 0 <= mat_i < len(materials)) else None
+            if amode == "MASK":
+                masked_primitive_instances += 1
+            else:
+                opaque_primitive_instances += 1
+
     mb_sz = out_path.stat().st_size / 1e6
     print(
         f"[World GLB] Wrote {out_path.name} ({mb_sz:.2f} MB, {len(gltf_meshes)} BLAS, "
         f"{len(gltf_nodes)} nodes, {unique_tris + inst_eff:,} effective RT tris)"
     )
-    return {"mb": round(mb_sz, 2), "blas": len(gltf_meshes), "nodes": len(gltf_nodes), "effective_tris": unique_tris + inst_eff}
+    print(
+        f"  [Payload] geo={geometry_bytes/1e6:.2f}MB img={image_bytes/1e6:.2f}MB json={len(json_bytes)/1e6:.2f}MB | "
+        f"uniq={unique_verts:,}V/{unique_tris:,}T | prim_inst={primitive_instances:,} "
+        f"(opaque={opaque_primitive_instances:,}, mask={masked_primitive_instances:,})"
+    )
+    return {
+        "mb": round(mb_sz, 2),
+        "blas": len(gltf_meshes),
+        "nodes": len(gltf_nodes),
+        "effective_tris": unique_tris + inst_eff,
+        "total_bytes": total_len,
+        "json_bytes": len(json_bytes),
+        "bin_bytes": len(bin_blob),
+        "geometry_bytes": geometry_bytes,
+        "image_bytes": image_bytes,
+        "unique_verts": unique_verts,
+        "unique_tris": unique_tris,
+        "primitive_instances": primitive_instances,
+        "opaque_primitive_instances": opaque_primitive_instances,
+        "masked_primitive_instances": masked_primitive_instances,
+    }
 
 
 @dataclass(frozen=True)
@@ -352,7 +395,7 @@ class WorldLightPreset:
 
 
 WORLD_LIGHTS: dict[str, WorldLightPreset] = {
-    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.74,0.40,0.54", 128000.0, "1.00,0.90,0.76", 0.36, 1.45, 0.95, "agx", 1.06, 1.02, 0.0024),
+    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.74,0.40,0.54", 128000.0, "1.00,0.90,0.76", 0.36, 1.62, 1.08, "agx", 1.06, 1.02, 0.0024),
     "clear_day":        WorldLightPreset("clear_day",        "0.42,0.76,0.49",  124000.0, "1.00,0.97,0.93", 0.24, 1.40, 0.82, "agx", 1.05, 1.02, 0.0020),
     "desert_sun":       WorldLightPreset("desert_sun",       "-0.76,0.42,0.49", 132000.0, "1.00,0.92,0.80", 0.22, 1.35, 0.78, "agx", 1.06, 1.00, 0.0022),
     "tropical_canopy":  WorldLightPreset("tropical_canopy",  "0.26,0.84,0.47",  122000.0, "1.00,0.96,0.89", 0.36, 1.48, 1.08, "agx", 1.05, 1.03, 0.0038),

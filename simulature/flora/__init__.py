@@ -5,6 +5,7 @@ from simulature.flora.foliage import (
     build_understory_flora_variants,
     make_botanical_foliage_atlases,
 )
+from simulature.flora.pine_shoots import build_ponderosa_pine_shoot_prototypes
 from simulature.flora.botanical_atlases import (
     build_global_bough_prototypes,
     make_cactus_and_plant_pbr_maps,
@@ -29,15 +30,22 @@ from simulature.flora.botanical_plants import (
     build_botanical_plant,
 )
 from simulature.flora.ground_cover import (
+    GroundProto,
     build_creeping_groundcover_mat_variants,
     build_fallen_deadwood_variants,
     build_fallen_leaf_mound_variants,
+    build_fallen_needle_duff_variants,
+    build_grass_hierarchy_prototypes,
     build_ground_grass_carpet_variants,
     build_ground_pebble_cluster_variants,
+    build_herb_hierarchy_prototypes,
+    compile_adaptive_ground_placement,
 )
 
 __all__ = [
+    "GroundProto",
     "build_botanical_bough_prototypes",
+    "build_ponderosa_pine_shoot_prototypes",
     "build_understory_flora_prototypes",
     "build_understory_flora_variants",
     "make_botanical_foliage_atlases",
@@ -60,7 +68,11 @@ __all__ = [
     "build_botanical_plant",
     "build_creeping_groundcover_mat_variants",
     "build_ground_grass_carpet_variants",
+    "build_grass_hierarchy_prototypes",
+    "build_herb_hierarchy_prototypes",
     "build_fallen_deadwood_variants",
+    "build_fallen_needle_duff_variants",
     "build_ground_pebble_cluster_variants",
     "build_fallen_leaf_mound_variants",
+    "compile_adaptive_ground_placement",
 ]

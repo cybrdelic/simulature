@@ -363,10 +363,30 @@ def _sweep_tube(
     flute_phase: float = 0.0,
     ao_base: float = 0.72,
     tint_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    bark_height_map: np.ndarray | None = None,
+    bark_disp_m: float = 0.0,
+    n_sub: int = 0,
+    root_flare_lobes: bool = False,
+    char_h_m: float = 0.0,
+    moss_strength: float = 0.0,
+    wolf_lichen_strength: float = 0.0,
+    y_ground: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Sweep a smooth parallel-transport circular/fluted tube along a 3D Y-up polyline."""
+    """Sweep a smooth parallel-transport circular/fluted tube with optional 3D bark height displacement."""
+    pts = np.asarray(pts, dtype=np.float32)
+    rads = np.asarray(rads, dtype=np.float32)
     K = len(pts)
     assert K >= 2
+    if n_sub > K:
+        seg_l0 = np.linalg.norm(pts[1:] - pts[:-1], axis=-1)
+        s0 = np.concatenate([[0.0], np.cumsum(seg_l0)]).astype(np.float32)
+        s_tot = max(float(s0[-1]), 1e-5)
+        u0 = s0 / s_tot
+        u_new = np.linspace(0.0, 1.0, int(n_sub), dtype=np.float32)
+        pts = np.stack([np.interp(u_new, u0, pts[:, a]) for a in range(3)], axis=-1).astype(np.float32)
+        rads = np.interp(u_new, u0, rads).astype(np.float32)
+        K = int(n_sub)
+
     tang = np.zeros_like(pts, dtype=np.float32)
     tang[0] = _norm(pts[1] - pts[0])
     tang[-1] = _norm(pts[-1] - pts[-2])
@@ -387,38 +407,110 @@ def _sweep_tube(
     for i in range(1, K):
         s_len[i] = s_len[i - 1] + float(np.linalg.norm(pts[i] - pts[i - 1]))
 
+    do_disp = bark_height_map is not None and bark_disp_m > 0.0
+    if do_disp:
+        # Force integer circumferential tile count so periodic UV seam s=0 and s=n_sides sample identical heights
+        uv_u_scale = float(max(1, int(round(uv_u_scale))))
+        bh = np.asarray(bark_height_map, dtype=np.float32)
+        IH, IW = bh.shape
+        uu_arr = np.linspace(0.0, 1.0, n_sides + 1, dtype=np.float32)
+        fx_arr = (uu_arr * uv_u_scale * IW) % IW
+        x0_arr = fx_arr.astype(np.int32) % IW
+        x1_arr = (x0_arr + 1) % IW
+        wx_arr = fx_arr - np.floor(fx_arr)
+
+    yg_ref = float(pts[0, 1]) if y_ground is None else float(y_ground)
     stride = n_sides + 1
     P = np.empty((K * stride, 3), dtype=np.float32)
     N = np.empty((K * stride, 3), dtype=np.float32)
     U = np.empty((K * stride, 2), dtype=np.float32)
     C = np.ones((K * stride, 4), dtype=np.float32)
 
+    angs = np.linspace(0.0, 2.0 * math.pi, stride, dtype=np.float32)
+    ca_arr = np.cos(angs)
+    sa_arr = np.sin(angs)
+    uu_vals = np.linspace(0.0, 1.0, stride, dtype=np.float32)
+
     for i in range(K):
         frac = i / float(max(1, K - 1))
         r0 = float(rads[i])
-        fl_env = flute_amp * math.exp(-frac * 4.5)
+        y_above = float(pts[i, 1]) - yg_ref
+        if root_flare_lobes and y_above < 2.6:
+            root_t = max(0.0, 1.0 - max(0.0, y_above) / 2.6) ** 1.55
+            lobe_wave = np.cos(flute_n * angs + flute_phase)
+            fl = 1.0 + root_t * max(flute_amp, 0.14) * (0.45 + 0.55 * np.maximum(-0.35, lobe_wave))
+        else:
+            fl_env = flute_amp * math.exp(-frac * 4.5)
+            fl = 1.0 + fl_env * np.cos(flute_n * angs + flute_phase)
+        r_arr = r0 * fl
+        vv = float(s_len[i]) * uv_v_scale
+        if do_disp:
+            fy = (vv * IH) % IH
+            y0_i = int(fy) % IH
+            y1_i = (y0_i + 1) % IH
+            wy = fy - math.floor(fy)
+            h_row = (1.0 - wy) * ((1.0 - wx_arr) * bh[y0_i, x0_arr] + wx_arr * bh[y0_i, x1_arr]) + wy * ((1.0 - wx_arr) * bh[y1_i, x0_arr] + wx_arr * bh[y1_i, x1_arr])
+            # Clamp displacement relative to local radius to prevent self-intersection near upper taper
+            eff_amp = min(float(bark_disp_m), r0 * 0.09)
+            r_arr = r_arr + (h_row - 0.5) * eff_amp
+        radial_dir = u_vec[i][None, :] * ca_arr[:, None] + v_vec[i][None, :] * sa_arr[:, None]
+        i0 = i * stride
+        i1 = i0 + stride
+        P[i0:i1] = pts[i][None, :] + radial_dir * r_arr[:, None]
+        N[i0:i1] = radial_dir
+        U[i0:i1, 0] = uu_vals * uv_u_scale
+        U[i0:i1, 1] = vv
         ao = ao_base + (1.0 - ao_base) * min(1.0, frac * 2.5)
-        for s in range(stride):
-            uu = s / float(n_sides)
-            ang = uu * 2.0 * math.pi
-            ca, sa = math.cos(ang), math.sin(ang)
-            fl = 1.0 + fl_env * math.cos(flute_n * ang + flute_phase)
-            radial_dir = u_vec[i] * ca + v_vec[i] * sa
-            idx = i * stride + s
-            P[idx] = pts[i] + radial_dir * (r0 * fl)
-            N[idx] = _norm(radial_dir)
-            U[idx] = [uu * uv_u_scale, float(s_len[i]) * uv_v_scale]
-            C[idx, 0] = ao * tint_rgb[0]
-            C[idx, 1] = ao * tint_rgb[1]
-            C[idx, 2] = ao * tint_rgb[2]
+        C[i0:i1, 0] = ao * tint_rgb[0]
+        C[i0:i1, 1] = ao * tint_rgb[1]
+        C[i0:i1, 2] = ao * tint_rgb[2]
 
-    tris = []
-    for i in range(K - 1):
-        row0, row1 = i * stride, (i + 1) * stride
-        for s in range(n_sides):
-            a, b, c, d = row0 + s, row0 + s + 1, row1 + s, row1 + s + 1
-            tris.extend([a, c, b, b, c, d])
-    return P, N, U, C, np.asarray(tris, dtype=np.uint32)
+    ii, jj = np.meshgrid(np.arange(K - 1, dtype=np.uint32), np.arange(n_sides, dtype=np.uint32), indexing="ij")
+    a = ii * stride + jj
+    b = a + 1
+    c = (ii + 1) * stride + jj
+    d = c + 1
+    I = np.stack([a, b, c, b, d, c], axis=-1).reshape(-1).astype(np.uint32)
+    N = _smooth_n(P, I)
+    # Weld periodic UV seam normals at s=0 and s=n_sides so cylindrical shading stays seamless (< 0.5 deg).
+    N_g = N.reshape(K, stride, 3)
+    sn = N_g[:, 0, :] + N_g[:, n_sides, :]
+    sn_l = np.linalg.norm(sn, axis=-1, keepdims=True)
+    sn = np.where(sn_l > 1e-7, sn / np.maximum(sn_l, 1e-7), N_g[:, 0, :])
+    N_g[:, 0, :] = sn
+    N_g[:, n_sides, :] = sn
+    N_out = N_g.reshape(-1, 3).astype(np.float32)
+
+    # Physical simulation-coupled bark coloration: wildfire char, thin young branch tint, basal moss & wolf lichen
+    if char_h_m > 0.15 or moss_strength > 0.01 or wolf_lichen_strength > 0.01 or float(rads.min()) < 0.16:
+        y_rel = P[:, 1] - yg_ref
+        r_vert = np.repeat(rads, stride)
+        # Cooler/darker bark on slender upper branches
+        young = np.clip((0.16 - r_vert) / 0.13, 0.0, 1.0)
+        C[:, 0] *= (1.0 - 0.18 * young)
+        C[:, 1] *= (1.0 - 0.12 * young)
+        C[:, 2] *= (1.0 - 0.06 * young)
+        if char_h_m > 0.15:
+            uphill = np.clip(-N_out[:, 2] * 0.35 + 0.65, 0.30, 1.0)
+            ch_eff = np.clip(1.0 - np.maximum(0.0, y_rel) / max(char_h_m * uphill.mean(), 0.45), 0.0, 1.0) ** 1.55
+            C[:, :3] *= (1.0 - 0.72 * ch_eff)[:, None]
+        if moss_strength > 0.01:
+            north_f = np.clip(-N_out[:, 2] * 0.75 + 0.35, 0.0, 1.0)
+            basal = np.clip(1.0 - np.maximum(0.0, y_rel) / 0.85, 0.0, 1.0)
+            m_b = np.clip(basal * north_f * moss_strength * 0.68, 0.0, 0.55)
+            C[:, 0] = C[:, 0] * (1.0 - m_b) + 0.14 * m_b
+            C[:, 1] = C[:, 1] * (1.0 - m_b) + 0.24 * m_b
+            C[:, 2] = C[:, 2] * (1.0 - m_b) + 0.08 * m_b
+        if wolf_lichen_strength > 0.01:
+            snow_m = np.clip((y_rel - 2.15) / 1.4, 0.0, 1.0) * np.clip((11.5 - y_rel) / 4.5, 0.25, 1.0)
+            north_l = np.clip(-N_out[:, 2] * 0.85 + 0.25, 0.0, 1.0)
+            patch_l = np.clip(np.sin(P[:, 0] * 3.1 + P[:, 1] * 2.4) * np.cos(P[:, 2] * 2.9 - P[:, 1] * 1.8), 0.0, 1.0)
+            wl = np.clip(snow_m * north_l * (patch_l ** 2.1) * wolf_lichen_strength * 0.55, 0.0, 0.62)
+            C[:, 0] = C[:, 0] * (1.0 - wl) + 0.44 * wl
+            C[:, 1] = C[:, 1] * (1.0 - wl) + 0.62 * wl
+            C[:, 2] = C[:, 2] * (1.0 - wl) + 0.10 * wl
+
+    return P, N_out, U, C, I
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +825,12 @@ def build_species_tree(
     moisture_stress: float = 0.0,
     snow_load_kg_m2: float = 0.0,
     lod_bg: bool = False,
+    bark_height_map: np.ndarray | None = None,
+    bark_fissure_mm: float = 0.0,
+    hero_detail: bool = False,
+    char_h_m: float = 0.0,
+    soil_moisture: float = 0.5,
+    y_ground: float | None = None,
 ) -> SpeciesTreeMesh:
     """Build any of Simulature's 14 biophysical 3D trees coupled to local wind, light gap & moisture stress."""
     if species not in SUPPORTED_TREE_SPECIES:
@@ -763,7 +861,7 @@ def build_species_tree(
     # Species Hallé-Oldeman architectural parameters
     # (crown_start, trunk_top_frac, n_protos, crown_rad_f, n_attr, photo_up, droop_w, flute_amp, bough_base, trunk_crook, excurrent)
     arch_table = {
-        "ponderosa_pine":     (0.40, 0.94, 6, 0.38, 340, 0.12, -0.04, 0.10, 1.04, 0.04, True),
+        "ponderosa_pine":     (0.40, 0.94, 6, 0.39, 360, 0.12, -0.04, 0.10, 1.34, 0.04, True),
         "incense_cedar":      (0.28, 0.95, 3, 0.29, 240, 0.05, -0.20, 0.18, 1.15, 0.09, True),
         "coast_redwood":      (0.38, 0.96, 3, 0.24, 300, 0.04, -0.22, 0.24, 1.32, 0.06, True),
         "quaking_aspen":      (0.34, 0.88, 3, 0.25, 220, 0.28,  0.02, 0.04, 0.94, 0.10, True),
@@ -927,11 +1025,29 @@ def build_species_tree(
     visited = [False] * N
     for i in range(n_trunk):
         visited[i] = True
+    has_disp = (not lod_bg) and (bark_height_map is not None) and (bark_fissure_mm > 0.0)
+    trunk_sides = 8 if lod_bg else (52 if (has_disp and hero_detail) else (24 if has_disp else 14))
+    trunk_sub = 0 if lod_bg else (60 if (has_disp and hero_detail) else (30 if has_disp else 0))
+    trunk_disp_m = (
+        min(0.022 if hero_detail else 0.018, r_base * (0.075 if hero_detail else 0.065), (bark_fissure_mm / 1000.0) * (1.05 if hero_detail else 0.85))
+        if has_disp
+        else 0.0
+    )
+    moss_str = float(np.clip((soil_moisture - 0.35) * 1.4, 0.0, 0.95)) if (not lod_bg and species != "dead_standing_snag") else 0.0
+    lichen_str = 0.72 if (not lod_bg and species in ("ponderosa_pine", "incense_cedar", "dead_standing_snag")) else 0.0
     push_tube(*_sweep_tube(
-        np.asarray(nodes_pos[:n_trunk], dtype=np.float32), rads[:n_trunk], n_sides=(8 if lod_bg else 14),
-        uv_u_scale=max(1.0, round(2.0 * math.pi * r_base / 0.65)), uv_v_scale=0.58,
-        flute_amp=flute_amp, flute_n=float(rng.integers(5, 9)), flute_phase=float(rng.uniform(0.0, 2.0 * math.pi)),
+        np.asarray(nodes_pos[:n_trunk], dtype=np.float32), rads[:n_trunk], n_sides=trunk_sides,
+        uv_u_scale=max(1.0, round(2.0 * math.pi * r_base / 0.90)), uv_v_scale=0.58,
+        flute_amp=flute_amp, flute_n=float(rng.integers(5, 8)), flute_phase=float(rng.uniform(0.0, 2.0 * math.pi)),
         ao_base=0.66, tint_rgb=wood_tint,
+        bark_height_map=(bark_height_map if has_disp else None),
+        bark_disp_m=trunk_disp_m,
+        n_sub=trunk_sub,
+        root_flare_lobes=(not lod_bg),
+        char_h_m=float(char_h_m),
+        moss_strength=moss_str,
+        wolf_lichen_strength=lichen_str,
+        y_ground=y_ground,
     ))
 
     if species == "red_mangrove":
@@ -1021,15 +1137,17 @@ def build_species_tree(
                     p_lo, p_hi = 2, 4
                 else:
                     p_lo, p_hi = 4, 6
-                for _ in range(n_cl):
+                for ci_b in range(n_cl):
                     j_dir = _norm(np.array([
-                        float(d[0]) + float(rng.uniform(-0.55, 0.55)),
-                        float(rng.uniform(-0.06, 0.16)),
-                        float(d[2]) + float(rng.uniform(-0.55, 0.55)),
+                        float(d[0]) + float(rng.uniform(-0.62, 0.62)),
+                        float(rng.uniform(0.06, 0.24)),
+                        float(d[2]) + float(rng.uniform(-0.62, 0.62)),
                     ], np.float32))
-                    j_pos = p + j_dir * float(rng.uniform(-0.22, 0.26))
-                    scl = bough_scale_base * float(rng.uniform(0.86, 1.18)) * (1.06 - 0.14 * h_u)
-                    boughs.append((int(rng.integers(p_lo, p_hi)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng, roll_jitter=0.24), scl))
+                    # Offset companion pads slightly backward/laterally along the horizontal limb plane
+                    off_d = -0.26 * ci_b if ci_b > 0 else float(rng.uniform(-0.08, 0.14))
+                    j_pos = p + j_dir * off_d
+                    scl = bough_scale_base * float(rng.uniform(0.98, 1.42)) * (1.08 - 0.15 * h_u)
+                    boughs.append((int(rng.integers(p_lo, p_hi)), j_pos.tolist(), _bough_quat_from_dir(j_dir, rng, roll_jitter=0.22), scl))
             elif species in ("incense_cedar", "coast_redwood"):
                 n_cl = 2 if is_tip else (1 if len(children[i]) <= 1 else 0)
                 for _ in range(n_cl):
@@ -1067,19 +1185,20 @@ def build_species_tree(
                 p_lo, p_hi = (0, 2) if h_u < 0.38 else (2, 4)
                 for k_w in range(2):
                     az_w = wi * 2.399963 + k_w * math.pi + float(rng.uniform(-0.28, 0.28))
-                    w_dir = _norm(np.array([math.cos(az_w), float(rng.uniform(-0.04, 0.12)), math.sin(az_w)], np.float32))
-                    w_pos = wp + w_dir * float(rng.uniform(0.18, 0.42))
-                    w_scl = bough_scale_base * max(0.62, 1.08 - 0.28 * h_u)
+                    w_dir = _norm(np.array([math.cos(az_w), float(rng.uniform(0.04, 0.20)), math.sin(az_w)], np.float32))
+                    w_pos = wp + w_dir * float(rng.uniform(0.20, 0.48))
+                    w_scl = bough_scale_base * max(0.76, 1.16 - 0.26 * h_u)
                     boughs.append((int(rng.integers(p_lo, p_hi)), w_pos.tolist(), _bough_quat_from_dir(w_dir, rng, roll_jitter=0.20), w_scl))
 
         # Apex rosette for excurrent conifers
         if species in ("ponderosa_pine", "incense_cedar", "coast_redwood"):
             apex = nodes_pos[n_trunk - 1]
-            for k_ap in range(6):
+            n_ap = 8 if species == "ponderosa_pine" else 6
+            for k_ap in range(n_ap):
                 az = k_ap * 2.39996 + float(rng.uniform(-0.2, 0.2))
-                ap_dir = _norm(np.array([0.48 * math.cos(az), 0.84, 0.48 * math.sin(az)], np.float32))
-                ap_p = apex + np.array([0.16 * math.cos(az), -0.22 + 0.12 * k_ap, 0.16 * math.sin(az)], np.float32)
-                boughs.append((int(rng.integers(0, n_protos)), ap_p.tolist(), _bough_quat_from_dir(ap_dir, rng), bough_scale_base * float(rng.uniform(0.80, 1.12))))
+                ap_dir = _norm(np.array([0.62 * math.cos(az), 0.72, 0.62 * math.sin(az)], np.float32))
+                ap_p = apex + np.array([0.16 * math.cos(az), -0.28 + 0.11 * k_ap, 0.16 * math.sin(az)], np.float32)
+                boughs.append((int(rng.integers(0, n_protos)), ap_p.tolist(), _bough_quat_from_dir(ap_dir, rng), bough_scale_base * float(rng.uniform(0.85, 1.18))))
 
     return SpeciesTreeMesh(
         species=species, height_m=H, dbh_m=dbh_m,

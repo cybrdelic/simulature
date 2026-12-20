@@ -850,83 +850,91 @@ def build_botanical_bough_prototypes(
     compute_smooth_normals_fn,
     *,
     crown_density: float = 1.0,
+    pine_mode: str = "geometric",
 ) -> None:
     """Populate all 15 3D botanical bough prototypes:
-      - 6 Ponderosa Pine: TRUE 3D opaque Cycles-exact 4-twig forked hairline curving pine needles + cones (ZERO flat cards!)
-      - 3 Incense Cedar: TRUE 3D opaque drooping feathered cedar scale-frond sprays (ZERO flat cards!)
-      - 3 Black Oak + 3 Riparian Alder: pure-procedural Ada OMM botanical lobed/serrated leaf branchlets
-        calibrated to deep natural Sierra woodland reflectance with real leaf-to-leaf shadow depth!
+      - 6 Ponderosa Pine: ``pine_mode="geometric"`` (default) recovers the 235bd70 opaque 3D hairline
+        curving pine needles + cones via ``pine_shoots.py``; ``pine_mode="atlas"`` preserves the masked
+        sprig-card variant strictly for controlled A/B comparisons.
+      - 3 Incense Cedar, 3 Black Oak, 3 Riparian Alder: pure-procedural Ada OMM botanical branchlets.
     """
     rng = np.random.default_rng(7709)
-    golden_angle = 2.399963229728653
 
-    # =========================================================================
-    # A) 6 LUSH MULTI-LAYER PONDEROSA PINE ATLAS BOUGH PROTOTYPES
-    #    Wide airy horizontal bough clouds (~1.8-2.1 m) built from true 1:1
-    #    biological-scale (0.24-0.34 m) feathery needle sprays (ZERO paddles!).
-    # =========================================================================
-    d_scale = float(max(0.5, min(2.0, crown_density)))
-    n_forks = max(5, int(round(6 * d_scale)))
-    n_sprigs = max(6, int(round(7 * d_scale)))
-    n_dome = max(4, int(round(5 * d_scale)))
-    pine_tints = [
-        # 0, 1: Shaded interior / lower crown tiers (lifted so undersides never black-crush!)
-        (np.array([0.58, 0.68, 0.50], np.float32), np.array([0.82, 0.94, 0.66], np.float32)),
-        (np.array([0.64, 0.74, 0.54], np.float32), np.array([0.88, 1.00, 0.70], np.float32)),
-        # 2, 3: Mid-crown lush pine tiers
-        (np.array([0.72, 0.84, 0.58], np.float32), np.array([0.98, 1.10, 0.74], np.float32)),
-        (np.array([0.78, 0.90, 0.62], np.float32), np.array([1.06, 1.16, 0.78], np.float32)),
-        # 4, 5: Sun-drenched outer / upper crown tips (warm olive-green highlights!)
-        (np.array([0.84, 0.96, 0.68], np.float32), np.array([1.14, 1.22, 0.82], np.float32)),
-        (np.array([0.88, 0.98, 0.70], np.float32), np.array([1.16, 1.24, 0.84], np.float32)),
-    ]
-    for pi, (c_in, c_out) in enumerate(pine_tints):
-        pts, uvs, cols, tris = [], [], [], []
-        for fk in range(n_forks):
-            az = fk * (2.0 * math.pi / float(n_forks)) + float(rng.uniform(-0.24, 0.24))
-            el = float(rng.uniform(-0.08, 0.20))
-            tdir = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], np.float32)
-            tlen = float(rng.uniform(0.46, 0.86))
-            _, d, u_a, v_a = _add_woody_twig(
-                pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen,
-                0.0090, 0.0028, rng, np.array([0.64, 0.52, 0.42], np.float32),
-            )
-            for si in range(n_sprigs):
-                tf = 0.16 + 0.82 * (si / float(max(1, n_sprigs - 1)))
-                s_root = d * (tlen * tf)
-                yaw_off = ((si % 2) * 2 - 1) * float(rng.uniform(0.28, 0.72)) + float(rng.uniform(-0.18, 0.18))
-                roll = float(rng.uniform(-0.85, 0.85))
-                fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, float(rng.uniform(-0.10, 0.22))], np.float32)
-                fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
-                lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
-                lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
-                up0 = np.cross(lat0, fwd)
-                side = lat0 * math.cos(roll) + up0 * math.sin(roll)
-                up = np.cross(side, fwd)
-                s_len = float(rng.uniform(0.24, 0.34))
-                s_wid = s_len * float(rng.uniform(0.76, 0.96))
-                _add_curved_sprig(
-                    pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
-                    length=s_len, width=s_wid, arch=float(rng.uniform(0.05, 0.11)), camber=float(rng.uniform(0.05, 0.09)),
-                    quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
-                )
-        for ui in range(n_dome):
-            az = ui * (2.0 * math.pi / float(n_dome)) + float(rng.uniform(-0.36, 0.36))
-            fwd = np.array([math.cos(az) * 0.84, math.sin(az) * 0.84, 0.54], np.float32)
-            fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
-            side = np.array([-math.sin(az), math.cos(az), 0.12], np.float32)
-            side /= max(float(np.linalg.norm(side)), 1e-6)
-            up = np.cross(side, fwd)
-            s_len = float(rng.uniform(0.26, 0.36))
-            _add_curved_sprig(
-                pts, uvs, cols, tris, np.array([0.0, 0.0, 0.06], np.float32), fwd, side, up,
-                length=s_len, width=s_len * 0.88, arch=0.08, camber=0.07,
-                quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.06, flip_u=bool(ui % 2),
-            )
-        P_b, N_b, U_b, I_b, C_b = _finalize_volumetric_bough(
-            pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.40, sky_bias=0.30,
+    if pine_mode == "geometric":
+        from simulature.flora.pine_shoots import build_ponderosa_pine_shoot_prototypes
+
+        build_ponderosa_pine_shoot_prototypes(
+            mb_pine_boughs,
+            sim_to_yup_fn,
+            compute_smooth_normals_fn,
+            crown_density=crown_density,
+            seed=7709,
         )
-        mb_pine_boughs[pi].add_chunk(P_b, N_b, U_b, I_b, C_b)
+    elif pine_mode == "atlas":
+        # =========================================================================
+        # A) 6 LUSH MULTI-LAYER PONDEROSA PINE ATLAS BOUGH PROTOTYPES (A/B baseline)
+        # =========================================================================
+        d_scale = float(max(0.5, min(2.0, crown_density)))
+        n_forks = max(5, int(round(6 * d_scale)))
+        n_sprigs = max(6, int(round(7 * d_scale)))
+        n_dome = max(4, int(round(5 * d_scale)))
+        pine_tints = [
+            (np.array([0.58, 0.68, 0.50], np.float32), np.array([0.82, 0.94, 0.66], np.float32)),
+            (np.array([0.64, 0.74, 0.54], np.float32), np.array([0.88, 1.00, 0.70], np.float32)),
+            (np.array([0.72, 0.84, 0.58], np.float32), np.array([0.98, 1.10, 0.74], np.float32)),
+            (np.array([0.78, 0.90, 0.62], np.float32), np.array([1.06, 1.16, 0.78], np.float32)),
+            (np.array([0.84, 0.96, 0.68], np.float32), np.array([1.14, 1.22, 0.82], np.float32)),
+            (np.array([0.88, 0.98, 0.70], np.float32), np.array([1.16, 1.24, 0.84], np.float32)),
+        ]
+        for pi, (c_in, c_out) in enumerate(pine_tints):
+            pts, uvs, cols, tris = [], [], [], []
+            for fk in range(n_forks):
+                az = fk * (2.0 * math.pi / float(n_forks)) + float(rng.uniform(-0.24, 0.24))
+                el = float(rng.uniform(-0.08, 0.20))
+                tdir = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], np.float32)
+                tlen = float(rng.uniform(0.46, 0.86))
+                _, d, u_a, v_a = _add_woody_twig(
+                    pts, uvs, cols, tris, np.zeros(3, np.float32), tdir, tlen,
+                    0.0090, 0.0028, rng, np.array([0.64, 0.52, 0.42], np.float32),
+                )
+                for si in range(n_sprigs):
+                    tf = 0.16 + 0.82 * (si / float(max(1, n_sprigs - 1)))
+                    s_root = d * (tlen * tf)
+                    yaw_off = ((si % 2) * 2 - 1) * float(rng.uniform(0.28, 0.72)) + float(rng.uniform(-0.18, 0.18))
+                    roll = float(rng.uniform(-0.85, 0.85))
+                    fwd = d * math.cos(yaw_off) + u_a * math.sin(yaw_off) + np.array([0.0, 0.0, float(rng.uniform(-0.10, 0.22))], np.float32)
+                    fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
+                    lat0 = np.cross(fwd, np.array([0.0, 0.0, 1.0], np.float32))
+                    lat0 = u_a if float(np.linalg.norm(lat0)) < 1e-4 else lat0 / float(np.linalg.norm(lat0))
+                    up0 = np.cross(lat0, fwd)
+                    side = lat0 * math.cos(roll) + up0 * math.sin(roll)
+                    up = np.cross(side, fwd)
+                    s_len = float(rng.uniform(0.24, 0.34))
+                    s_wid = s_len * float(rng.uniform(0.76, 0.96))
+                    _add_curved_sprig(
+                        pts, uvs, cols, tris, s_root - fwd * 0.04, fwd, side, up,
+                        length=s_len, width=s_wid, arch=float(rng.uniform(0.05, 0.11)), camber=float(rng.uniform(0.05, 0.09)),
+                        quad_idx=int(rng.integers(0, 4)), col_root=c_in, col_tip=c_out, flip_u=bool(rng.integers(0, 2)),
+                    )
+            for ui in range(n_dome):
+                az = ui * (2.0 * math.pi / float(n_dome)) + float(rng.uniform(-0.36, 0.36))
+                fwd = np.array([math.cos(az) * 0.84, math.sin(az) * 0.84, 0.54], np.float32)
+                fwd /= max(float(np.linalg.norm(fwd)), 1e-6)
+                side = np.array([-math.sin(az), math.cos(az), 0.12], np.float32)
+                side /= max(float(np.linalg.norm(side)), 1e-6)
+                up = np.cross(side, fwd)
+                s_len = float(rng.uniform(0.26, 0.36))
+                _add_curved_sprig(
+                    pts, uvs, cols, tris, np.array([0.0, 0.0, 0.06], np.float32), fwd, side, up,
+                    length=s_len, width=s_len * 0.88, arch=0.08, camber=0.07,
+                    quad_idx=int(rng.integers(0, 4)), col_root=c_in * 1.04, col_tip=c_out * 1.06, flip_u=bool(ui % 2),
+                )
+            P_b, N_b, U_b, I_b, C_b = _finalize_volumetric_bough(
+                pts, uvs, cols, tris, sim_to_yup_fn, compute_smooth_normals_fn, blend_radial=0.40, sky_bias=0.30,
+            )
+            mb_pine_boughs[pi].add_chunk(P_b, N_b, U_b, I_b, C_b)
+    else:
+        raise ValueError(f"Unknown pine_mode={pine_mode!r}; expected 'geometric' or 'atlas'")
 
     # =========================================================================
     # B) 3 INCENSE CEDAR LACY V-SCALE FAN BOUGHS (Ada OMM, deep velvety Sierra palette!)
@@ -1118,22 +1126,22 @@ def build_understory_flora_prototypes(
         for si in range(n_st - 1):
             a, b = st_vc + si * 2, st_vc + si * 2 + 1
             fi.extend([a, b, a + 3, a, a + 3, a + 2])
-        # 15 graceful arching, subdivided pinna pairs
+        # 15 graceful arching, subdivided pinna pairs (smooth sky-facing blades, zero origami ridge skew)
         n_pin = 15
         for pi in range(n_pin):
             tf = 0.16 + 0.82 * (pi / float(n_pin - 1))
             r_c = flen * tf
             y_c = arch_h * math.sin(tf * math.pi * 0.80) - 0.03 * tf * tf
-            pin_l = flen * 0.24 * (math.sin(tf * math.pi) ** 0.72)
-            pin_w = max(0.009, pin_l * 0.22)
+            pin_l = flen * 0.25 * (math.sin(tf * math.pi) ** 0.72)
+            pin_w = max(0.010, pin_l * 0.24)
             for sgn in (-1.0, 1.0):
                 dx = ca * 0.30 + sx * sgn * 0.94
                 dz = sa * 0.30 + sz * sgn * 0.94
                 p0 = np.array([ca * r_c, max(0.0, y_c), sa * r_c], np.float32)
-                p1 = p0 + np.array([dx * pin_l * 0.42, 0.018 * (1.0 - 0.4 * tf), dz * pin_l * 0.42], np.float32)
-                p2 = p0 + np.array([dx * pin_l * 0.78, 0.010 - 0.022 * tf, dz * pin_l * 0.78], np.float32)
-                pt = p0 + np.array([dx * pin_l, -0.018 - 0.028 * tf, dz * pin_l], np.float32)
-                side = np.array([ca * pin_w, 0.006, sa * pin_w], np.float32)
+                p1 = p0 + np.array([dx * pin_l * 0.42, 0.014 * (1.0 - 0.35 * tf), dz * pin_l * 0.42], np.float32)
+                p2 = p0 + np.array([dx * pin_l * 0.78, 0.008 - 0.018 * tf, dz * pin_l * 0.78], np.float32)
+                pt = p0 + np.array([dx * pin_l, -0.014 - 0.024 * tf, dz * pin_l], np.float32)
+                side = np.array([ca * pin_w, 0.0, sa * pin_w], np.float32)
                 ao_b = 0.78 + 0.14 * tf
                 c0 = np.array([ao_b, ao_b, ao_b, 1.0], np.float32)
                 cm = np.array([min(1.02, ao_b + 0.09), min(1.04, ao_b + 0.10), min(1.02, ao_b + 0.08), 1.0], np.float32)
@@ -1148,8 +1156,14 @@ def build_understory_flora_prototypes(
                 ])
                 vc += 6
     P_f = np.asarray(fp, np.float32)
+    P_f[:, 1] -= 0.015  # grounded basal root embed below y=0
     I_f = np.asarray(fi, np.uint32)
-    out["bracken_fern"] = (P_f, _smooth_n(P_f, I_f), np.asarray(fu, np.float32), np.asarray(fc, np.float32), I_f)
+    N_f = _smooth_n(P_f, I_f)
+    # Soft sky-facing hemisphere bias keeps fronds luminous without hard origami crease shading
+    N_f = np.where(N_f[:, 1:2] < 0.0, -N_f, N_f)
+    N_f = N_f * 0.62 + np.array([[0.0, 0.38, 0.0]], np.float32)
+    N_f /= np.maximum(np.linalg.norm(N_f, axis=-1, keepdims=True), 1e-6)
+    out["bracken_fern"] = (P_f, N_f.astype(np.float32), np.asarray(fu, np.float32), np.asarray(fc, np.float32), I_f)
 
     # 2. Drooping Sierra Meadow Bunchgrass (44 curved hairline tapering blades paired with `grass_blade_cuticle`)
     gp, gc, gu, gi = [], [], [], []

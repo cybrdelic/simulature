@@ -468,12 +468,6 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     if b == "urban_street_courtyard":
         # Paved asphalt/concrete strictly zero soil; tree-pit planters & courtyard beds hold fertile loam!
         soil_depth_m = np.where((np.abs(u) > 0.39) & (np.abs(u) < 0.72), 0.80, 0.0).astype(np.float32)
-    elif b == "yosemite_valley":
-        # Shallow granite-pavement glade / sunny rocky meadow bench (~20m x 17m in SE bench)
-        # where thin regolith (0.20 m) supports lush meadow grasses & herbs just below conifer root depth (0.28 m).
-        glade_d2 = ((X - 15.0) / 12.5) ** 2 + ((Z - 15.0) / 10.5) ** 2
-        glade_m = np.exp(-np.power(glade_d2, 1.35))
-        soil_depth_m = np.where(glade_m > 0.30, np.minimum(soil_depth_m, 0.20), soil_depth_m).astype(np.float32)
 
     hyd["slope_deg"] = slope_deg
     hyd["soil_depth_m"] = soil_depth_m
@@ -612,11 +606,19 @@ def simulate_biome_ecology(
     gx_t = torch.linspace(-half, half, nx, device=DEVICE, dtype=torch.float32)[None, :].expand(ny, nx)
     gz_t = torch.linspace(-half, half, ny, device=DEVICE, dtype=torch.float32)[:, None].expand(ny, nx)
 
-    # Helper to sample a 2D numpy field at world `(x, z)`
+    # Continuous bilinear field sampler at world `(x, z)` (eliminates grid-snap jumps)
     def _samp(arr: np.ndarray, x: float, z: float) -> float:
-        ix = int(np.clip((x / L + 0.5) * (nx - 1), 0, nx - 1))
-        iz = int(np.clip((z / L + 0.5) * (ny - 1), 0, ny - 1))
-        return float(arr[iz, ix])
+        fx = float(np.clip((x / L + 0.5) * (nx - 1), 0.0, float(nx - 1)))
+        fz = float(np.clip((z / L + 0.5) * (ny - 1), 0.0, float(ny - 1)))
+        x0 = min(int(math.floor(fx)), nx - 2)
+        z0 = min(int(math.floor(fz)), ny - 2)
+        tx = fx - x0
+        tz = fz - z0
+        v00 = float(arr[z0, x0])
+        v10 = float(arr[z0, x0 + 1])
+        v01 = float(arr[z0 + 1, x0])
+        v11 = float(arr[z0 + 1, x0 + 1])
+        return (v00 * (1.0 - tx) + v10 * tx) * (1.0 - tz) + (v01 * (1.0 - tx) + v11 * tx) * tz
 
     def _niche_fitness(tr: SpeciesTrait, par_v: float, moist_v: float, soil_v: float, sl_v: float, wm_v: float, nlog_v: float) -> float:
         if tr.aquatic_only:

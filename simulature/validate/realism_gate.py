@@ -382,6 +382,22 @@ def audit_world_glb_integrity(
     unused_images = max(0, len(images) - len(used_img_ids))
     size_mb = p.stat().st_size / 1e6
     images_mb = sum(int(bvs[im["bufferView"]]["byteLength"]) for im in images if "bufferView" in im) / 1e6
+    json_mb = j_len / 1e6
+    geom_bv_ids: set[int] = set()
+    for m in meshes:
+        for prim in m.get("primitives", []):
+            for acc_i in prim.get("attributes", {}).values():
+                if 0 <= acc_i < len(accs) and "bufferView" in accs[acc_i]:
+                    geom_bv_ids.add(int(accs[acc_i]["bufferView"]))
+            ind_i = prim.get("indices")
+            if ind_i is not None and 0 <= ind_i < len(accs) and "bufferView" in accs[ind_i]:
+                geom_bv_ids.add(int(accs[ind_i]["bufferView"]))
+    geometry_mb = sum(int(bvs[bi]["byteLength"]) for bi in geom_bv_ids if 0 <= bi < len(bvs)) / 1e6
+    primitive_instances = sum(
+        len(meshes[nd["mesh"]].get("primitives", []))
+        for nd in nodes
+        if "mesh" in nd and 0 <= nd["mesh"] < len(meshes)
+    )
 
     flags: list[str] = []
     if zero_uv_primitives > 0:
@@ -398,9 +414,169 @@ def audit_world_glb_integrity(
         "glb": p.name,
         "size_mb": round(size_mb, 2),
         "images_mb": round(images_mb, 2),
+        "geometry_mb": round(geometry_mb, 2),
+        "json_mb": round(json_mb, 2),
+        "primitive_instances": primitive_instances,
         "zero_uv_primitives": zero_uv_primitives,
         "solid_flat_materials": solid_flat_materials,
         "unused_images": unused_images,
+        "passed": len(flags) == 0,
+        "flags": flags,
+    }
+
+
+_ENGINE_VEG_TRANSLUCENCY_KEYS = (
+    "ivyleaf", "moss", "leaf", "leaves",
+    "frond", "foliage", "canopy", "hedge", "cypress", "oak", "pine", "maple", "agave", "bush",
+    "grass", "shrub", "sorrel",
+)
+
+
+def audit_mesh_geometry(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    uv: np.ndarray,
+    idx: np.ndarray,
+    *,
+    name: str = "mesh",
+    check_outward_from_axis: bool = False,
+    expect_seam_cols: int | None = None,
+) -> dict[str, Any]:
+    """Deterministic geometry gate: finiteness, bounds, degenerates, normal unit-length, winding & UV seam continuity."""
+    P = np.asarray(pos, dtype=np.float32).reshape(-1, 3)
+    N = np.asarray(nrm, dtype=np.float32).reshape(-1, 3)
+    U = np.asarray(uv, dtype=np.float32).reshape(-1, 2)
+    I = np.asarray(idx, dtype=np.int64).reshape(-1)
+    flags: list[str] = []
+
+    finite = bool(np.isfinite(P).all() and np.isfinite(N).all() and np.isfinite(U).all())
+    if not finite:
+        flags.append("NON_FINITE_ATTR")
+    if len(I) == 0 or (len(I) % 3) != 0:
+        return {"name": name, "passed": False, "flags": flags + ["INVALID_INDEX_COUNT"]}
+    if int(I.min()) < 0 or int(I.max()) >= len(P):
+        return {"name": name, "passed": False, "flags": flags + ["INDEX_OUT_OF_RANGE"]}
+
+    tri = I.reshape(-1, 3)
+    n_tris = len(tri)
+    e1 = P[tri[:, 1]] - P[tri[:, 0]]
+    e2 = P[tri[:, 2]] - P[tri[:, 0]]
+    fn = np.cross(e1, e2)
+    fn_len = np.linalg.norm(fn, axis=-1)
+    n_degen = int(np.sum(fn_len <= 1e-10))
+    valid_t = fn_len > 1e-10
+
+    n_lens = np.linalg.norm(N, axis=-1)
+    max_nrm_err = float(np.max(np.abs(n_lens - 1.0))) if len(n_lens) else 0.0
+    if max_nrm_err > 1e-3:
+        flags.append(f"NON_UNIT_NORMAL({max_nrm_err:.4f})")
+
+    winding_ok_frac = 1.0
+    n_inverted = 0
+    if bool(valid_t.any()):
+        fn_u = fn[valid_t] / fn_len[valid_t, None]
+        vn_avg = N[tri[valid_t]].mean(axis=1)
+        vn_l = np.linalg.norm(vn_avg, axis=-1, keepdims=True)
+        vn_u = vn_avg / np.maximum(vn_l, 1e-8)
+        dots = np.sum(fn_u * vn_u, axis=-1)
+        n_inverted = int(np.sum(dots <= 0.0))
+        winding_ok_frac = float(np.mean(dots > 0.0))
+        if n_inverted > 0:
+            flags.append(f"INVERTED_TRIS({n_inverted}/{int(valid_t.sum())})")
+
+    outward_ok_frac: float | None = None
+    if check_outward_from_axis and bool(valid_t.any()):
+        c_t = P[tri[valid_t]].mean(axis=1)
+        axis_xz = np.stack([c_t[:, 0] - float(P[:, 0].mean()), np.zeros(len(c_t), np.float32), c_t[:, 2] - float(P[:, 2].mean())], axis=-1)
+        fn_u = fn[valid_t] / fn_len[valid_t, None]
+        o_dots = np.sum(fn_u * axis_xz, axis=-1)
+        outward_ok_frac = round(float(np.mean(o_dots > 0.0)), 4)
+        if outward_ok_frac < 0.99:
+            flags.append(f"AXIS_INWARD({outward_ok_frac:.4f})")
+
+    seam_max_deg: float | None = None
+    if expect_seam_cols is not None and expect_seam_cols >= 3 and (len(N) % expect_seam_cols) == 0:
+        N_g = N.reshape(-1, expect_seam_cols, 3)
+        dots_s = np.clip(np.sum(N_g[:, 0, :] * N_g[:, -1, :], axis=-1), -1.0, 1.0)
+        seam_max_deg = round(float(np.degrees(np.arccos(dots_s)).max()), 4)
+        if seam_max_deg >= 1.0:
+            flags.append(f"SEAM_NORMAL_GAP({seam_max_deg:.2f}deg)")
+
+    if n_degen > 0:
+        flags.append(f"DEGEN_TRIS({n_degen})")
+
+    return {
+        "name": name,
+        "verts": int(len(P)),
+        "tris": int(n_tris),
+        "degen_tris": n_degen,
+        "inverted_tris": n_inverted,
+        "winding_ok_frac": round(winding_ok_frac, 4),
+        "max_normal_len_err": round(max_nrm_err, 6),
+        "outward_ok_frac": outward_ok_frac,
+        "seam_max_deg": seam_max_deg,
+        "passed": len(flags) == 0,
+        "flags": flags,
+    }
+
+
+def audit_material_name_routing(materials: list[dict]) -> dict[str, Any]:
+    """Verify glTF material names route cleanly through cybrvybe-engine's substring classifier."""
+    flags: list[str] = []
+    bark_checked = 0
+    pine_needles_checked = 0
+    for mat in materials:
+        mname = str(mat.get("name", ""))
+        low = mname.lower()
+        amode = mat.get("alphaMode")
+        if low.startswith(("bark_", "wood_")):
+            bark_checked += 1
+            bad_hits = [k for k in _ENGINE_VEG_TRANSLUCENCY_KEYS if k in low]
+            if bad_hits:
+                flags.append(f"BARK_LEAK({mname}:{','.join(bad_hits)})")
+        if mname == "PonderosaPineNeedles":
+            pine_needles_checked += 1
+            if "pine" not in low:
+                flags.append(f"NEEDLE_MISSING_PINE({mname})")
+            if amode == "MASK":
+                flags.append(f"NEEDLE_NOT_OPAQUE({mname})")
+    return {
+        "bark_checked": bark_checked,
+        "pine_needles_checked": pine_needles_checked,
+        "passed": len(flags) == 0,
+        "flags": flags,
+    }
+
+
+def audit_groundcover_root_contacts(
+    root_errors_m: list[float] | np.ndarray,
+    *,
+    max_allowed_mm: float = 5.0,
+) -> dict[str, Any]:
+    """Verify every groundcover root contact sits within ``max_allowed_mm`` of the terrain surface."""
+    arr = np.abs(np.asarray(root_errors_m, dtype=np.float64)) * 1000.0
+    if arr.size == 0:
+        return {
+            "count": 0,
+            "max_err_mm": 0.0,
+            "p99_err_mm": 0.0,
+            "gt_limit_count": 0,
+            "max_allowed_mm": float(max_allowed_mm),
+            "passed": True,
+            "flags": [],
+        }
+    max_mm = float(arr.max())
+    p99_mm = float(np.quantile(arr, 0.99))
+    gt_n = int(np.sum(arr > max_allowed_mm))
+    flags: list[str] = []
+    if gt_n > 0 or max_mm > max_allowed_mm:
+        flags.append(f"ROOT_CONTACT_ERR(max={max_mm:.2f}mm, gt_{max_allowed_mm:.1f}mm={gt_n})")
+    return {
+        "count": int(arr.size),
+        "max_err_mm": round(max_mm, 3),
+        "p99_err_mm": round(p99_mm, 3),
+        "gt_limit_count": gt_n,
+        "max_allowed_mm": float(max_allowed_mm),
         "passed": len(flags) == 0,
         "flags": flags,
     }

@@ -8,6 +8,7 @@ bipinnate acacia, palmate Japanese maple, feathery coast redwood, weeping willow
 from __future__ import annotations
 
 import math
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -771,7 +772,7 @@ def build_global_bough_prototypes(
     """
     from simulature.flora.foliage import _add_curved_sprig, _add_woody_twig, _finalize_volumetric_bough
 
-    rng = np.random.default_rng(seed + abs(hash(species_key)) % 997)
+    rng = np.random.default_rng(seed + (zlib.crc32(species_key.encode("utf-8")) % 997))
     palettes = {
         "redwood":  [(np.array([0.56, 0.68, 0.54], np.float32), np.array([0.80, 0.94, 0.70], np.float32)),
                      (np.array([0.64, 0.76, 0.58], np.float32), np.array([0.88, 0.98, 0.74], np.float32)),

@@ -893,7 +893,10 @@ def _synthesize_terrain_splat_pbr_impl(
     strata = torch.sin(H_hi * 3.8 + 0.85 * n_mac + 0.35 * n_med)
 
     def _ss(e0: float, e1: float, x: torch.Tensor) -> torch.Tensor:
-        t = ((x - e0) / max(e1 - e0, 1e-5)).clamp(0.0, 1.0)
+        diff = float(e1 - e0)
+        if abs(diff) < 1e-5:
+            return (x >= e1).float() if diff >= 0.0 else (x <= e1).float()
+        t = ((x - e0) / diff).clamp(0.0, 1.0)
         return t * t * (3.0 - 2.0 * t)
 
     # Physical geomorphological material weights (strided quantile avoids 16.7M-element GPU sort spikes at 4K!)
@@ -908,11 +911,12 @@ def _synthesize_terrain_splat_pbr_impl(
     # Continuous water ONLY inside genuine valley/basin bottoms or major incised drainage thalwegs (never dry ridges!)
     valley_gate = _ss(0.36, 0.12, h_norm)
     chan_flow = (_ss(0.75, 1.85, fl_norm) * _ss(0.58, 0.25, h_norm)).clamp(0.0, 1.0)
-    low_chan = _ss(0.16, 0.04, h_norm) * _ss(14.0, 4.0, macro_slope_deg)
-    water_drive = ((wd_norm * 0.85 + 0.65 * fl_norm) * valley_gate + chan_flow * 0.95 + low_chan * 1.15) * water_boost
-    del valley_gate, chan_flow
-    water_mask = (_ss(0.52, 1.08, water_drive) * _ss(20.0, 7.0, macro_slope_deg)).clamp(0.0, 1.0)
-    riparian = (_ss(0.16, 0.64, water_drive * 1.15 + 0.45 * low_chan) * (1.0 - 0.78 * water_mask) * _ss(28.0, 11.0, macro_slope_deg)).clamp(0.0, 1.0)
+    hyd_pres = _ss(0.30, 0.95, wd_norm + 0.55 * fl_norm)
+    low_chan = _ss(0.16, 0.04, h_norm) * _ss(14.0, 4.0, macro_slope_deg) * hyd_pres
+    water_drive = ((wd_norm * 0.90 + 0.55 * fl_norm) * valley_gate + chan_flow * 0.95 + low_chan * 0.85) * water_boost
+    del valley_gate, chan_flow, hyd_pres
+    water_mask = (_ss(0.76, 1.32, water_drive) * _ss(18.0, 6.0, macro_slope_deg)).clamp(0.0, 1.0)
+    riparian = (_ss(0.32, 0.84, water_drive * 1.05) * (1.0 - 0.82 * water_mask) * _ss(24.0, 10.0, macro_slope_deg)).clamp(0.0, 1.0)
     if biome == "red_rock_desert":
         water_mask = torch.zeros_like(water_mask)
         riparian = torch.zeros_like(riparian)
