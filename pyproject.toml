@@ -4,19 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "simulature"
-version = "0.3.0"
-description = "GPU-Accelerated Differentiable Multi-Physics World, Material & Ecology Simulation Engine"
+version = "2.0.0-dev"
+description = "Clean-slate real-time multi-physics world simulation and high-craft procedural asset pipeline for cybrvybe-engine"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "pillow>=10.0",
-    "opencv-python>=4.8",
     "torch>=2.1",
 ]
-
-[project.scripts]
-simulature = "simulature.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["simulature*"]
