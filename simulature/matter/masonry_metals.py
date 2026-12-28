@@ -33,7 +33,6 @@ from simulature.matter.architectural import (
 )
 from simulature.matter.geology_soils import _periodic_voronoi_crystals
 from simulature.matter.wood import WoodRecipe, generate_wood_pbr
-from simulature.mechanics.fracture_wear import simulate_progressive_wear
 
 
 def gen_weathered_brick(out_dir: Path, res: int = 1024, seed: int = 1201):
@@ -283,15 +282,16 @@ def gen_copper_verdigris(out_dir: Path, res: int = 1024, seed: int = 1204):
     tile_mm = 650.0
     y_g, x_g = _axes(res)
 
-    # 1. Rolled/micro-brushed copper sheet + oil-canning waves + horizontal solder lap seam & rivet row
+    # 1. Rolled/micro-brushed copper sheet + oil-canning waves + subtly weathered lap seam & irregular patina breakup
     wave = _multiscale(res, [(3, 3, 0.60), (8, 8, 0.40)], gen)
-    brush = _multiscale(res, [(16, 240, 0.55), (38, 520, 0.45)], gen)
-    seam_y = (y_g + 0.25).remainder(1.0)
-    seam_ridge = _smoothstep(0.010, 0.0018, torch.minimum(seam_y, 1.0 - seam_y))
+    brush = _multiscale(res, [(16, 180, 0.55), (38, 360, 0.45)], gen)
+    seam_warp = 0.014 * _multiscale(res, [(4, 2, 0.6), (11, 5, 0.4)], gen)
+    seam_y = (y_g + 0.25 + seam_warp).remainder(1.0)
+    seam_ridge = _smoothstep(0.0085, 0.0016, torch.minimum(seam_y, 1.0 - seam_y)) * (0.55 + 0.45 * _smoothstep(-0.8, 0.9, wave))
     riv_u = (x_g * 9.0 + 0.25).remainder(1.0) - 0.5
     riv_v = (seam_y - 0.030) * 30.0
     rivet = _smoothstep(0.38, 0.14, torch.sqrt(riv_u * riv_u * 8.0 + riv_v * riv_v + 1e-6))
-    h_sheet = 1.2 * wave + 2.2 * seam_ridge + 1.5 * rivet + 0.14 * brush
+    h_sheet = 1.2 * wave + 1.8 * seam_ridge + 1.4 * rivet + 0.14 * brush
 
     # 2. 85-step Electrochemical Dendritic Copper Pitting Corrosion PDE (ecc6376 standard!)
     sim_r = min(res, 384)

@@ -185,6 +185,10 @@ def solve_mycelium_network_3d(
     guild: list[int] = []
     mushroom_xyz: list[list[float]] = []
 
+    # Net carbon flows from dominant (sunlit) hosts to suppressed ones
+    live_dbh = np.asarray(tree_dbh, np.float32)[np.asarray(tree_alive, bool)]
+    dbh_mid = float(np.median(live_dbh)) if len(live_dbh) else 0.0
+
     for i in range(len(tree_xy)):
         tx, tz = float(tree_xy[i, 0]), float(tree_xy[i, 1])
         dbh = float(tree_dbh[i])
@@ -197,7 +201,7 @@ def solve_mycelium_network_3d(
                     -float(rng.uniform(0.18, 0.95)),
                     float(np.clip(tz + math.sin(az) * r_off, -half * 0.94, half * 0.94)),
                 ])
-                sign_c = 1.0 if (i % 2 == 0) else -0.65
+                sign_c = 1.0 if dbh >= dbh_mid else -0.65
                 c_src.append(sign_c * (0.5 + dbh * 1.4))
                 np_src.append(-0.35 * (0.4 + dbh))
                 guild.append(0)
@@ -284,7 +288,8 @@ def compute_wildfire_char_pbr(
 
     # Row 0 = top of trunk (+V), row ny-1 = ground base -> flame scorch climbs upward with sinuous plume tongues!
     ys = torch.linspace(1.0, 0.0, ny, device=device)[:, None].expand(ny, nx)
-    xs = torch.linspace(0.0, 2.0 * math.pi, nx, device=device)[None, :].expand(ny, nx)
+    # Columns sample [0, 2 pi) without the duplicate end point, so the map closes around the trunk
+    xs = (torch.arange(nx, device=device) * (2.0 * math.pi / nx))[None, :].expand(ny, nx)
     flame_tongue = 0.08 * torch.sin(xs * 3.0 + 0.5) + 0.045 * torch.cos(xs * 7.0 - 1.1) + 0.025 * torch.sin(xs * 13.0)
     h_norm = (H - H.min()) / (H.max() - H.min()).clamp_min(1e-4)
 
@@ -296,7 +301,7 @@ def compute_wildfire_char_pbr(
     ash_base = (torch.sigmoid((0.10 - ys + 0.03 * torch.sin(xs * 5.0)) * 22.0) * intensity * 0.65).clamp(0.0, 1.0)
 
     # Alligator-char cubical pyrolysis cracking across charred outer carbonized crust
-    wx = xs * 7.5 + 0.35 * h_norm
+    wx = xs * (47.0 / (2.0 * math.pi)) + 0.35 * h_norm  # whole number of crack cells per circumference
     wy = ys * 22.0 + 0.35 * h_norm
     alli_crack = torch.maximum(
         torch.exp(-(((wx - wx.round()) / 0.065) ** 2)),
@@ -314,7 +319,8 @@ def compute_wildfire_char_pbr(
     H_out = H - alli_crack * 3.8 * char_w
 
     dx_mm = tile_mm / float(max(ny, nx))
-    hp = F.pad(H_out[None, None], (1, 1, 1, 1), mode="circular")[0, 0]
+    hp = F.pad(H_out[None, None], (1, 1, 0, 0), mode="circular")  # around the trunk
+    hp = F.pad(hp, (0, 0, 1, 1), mode="replicate")[0, 0]  # the charred base does not continue into the trunk top
     gx = (hp[1:-1, 2:] - hp[1:-1, :-2]) / (2.0 * dx_mm)
     gy = (hp[2:, 1:-1] - hp[:-2, 1:-1]) / (2.0 * dx_mm)
     inv_l = torch.rsqrt(gx * gx + gy * gy + 1.0)

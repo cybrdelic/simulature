@@ -191,36 +191,61 @@ def build_saguaro_cactus(*, height_m: float = 4.6, seed: int = 501) -> Biophysic
     body_chunks = []
     all_areoles: list[tuple[np.ndarray, np.ndarray]] = []
 
-    # Main vertical pleated stem with slight organic phototropic sway & apical crown closure
+    # Main vertical pleated stem with natural phototropic crook, weathered woody corked base & apical closure!
     K = 22
     ts = np.linspace(0.0, 1.0, K, dtype=np.float32)
-    sw_x = float(rng.uniform(-0.14, 0.14))
-    sw_z = float(rng.uniform(-0.14, 0.14))
-    pts = np.stack([sw_x * np.sin(ts * math.pi), ts * H - 0.10, sw_z * np.sin(ts * math.pi)], axis=-1).astype(np.float32)
-    # Slight mid-stem turgor swell, narrower woody collar near ground
-    rads = (r_trunk * (0.86 + 0.18 * np.sin(ts * math.pi * 0.85))).astype(np.float32)
+    sw_x = float(rng.uniform(-0.22, 0.22))
+    sw_z = float(rng.uniform(-0.22, 0.22))
+    lean_x = float(rng.uniform(-0.14, 0.14))
+    lean_z = float(rng.uniform(-0.14, 0.14))
+    pts = np.stack([
+        sw_x * np.sin(ts * math.pi) + lean_x * (ts ** 1.4),
+        ts * H - 0.10,
+        sw_z * np.sin(ts * math.pi) + lean_z * (ts ** 1.4),
+    ], axis=-1).astype(np.float32)
+    # Slight mid-stem turgor swell, narrower woody collar near ground + realistic age-corking tint at base
+    rads = (r_trunk * (0.84 + 0.20 * np.sin(ts * math.pi * 0.85))).astype(np.float32)
     P, N, U, C, I, ar = _sweep_ribbed_stem(pts, rads, n_ribs=16, rib_depth=0.145, n_sides=48, uv_v_scale=0.65)
+    # Mature saguaros develop rough brown woody bark-callusing ("corking") on the lower 12-20% + sun-bleaching variation
+    h_frac = np.clip((P[:, 1] + 0.10) / max(H, 0.5), 0.0, 1.0)
+    cork = np.clip((0.18 - h_frac) / 0.14, 0.0, 1.0) * (0.85 if H > 3.2 else 0.45)
+    sun_var = float(rng.uniform(0.86, 1.12))
+    C = C.copy()
+    C[:, 0] = C[:, 0] * sun_var * (1.0 - cork) + 0.56 * cork
+    C[:, 1] = C[:, 1] * (sun_var * 0.96) * (1.0 - cork) + 0.46 * cork
+    C[:, 2] = C[:, 2] * (sun_var * 0.92) * (1.0 - cork) + 0.34 * cork
     body_chunks.append((P, N, U, C, I))
     all_areoles.extend(ar)
 
-    # 2 to 4 iconic upturned J-curved lateral arms emerging from lateral meristems (with realistic neck constriction!)
-    n_arms = int(rng.integers(2, 5)) if H >= 3.0 else int(rng.integers(0, 2))
+    # 0 to 5 asymmetric upturned/crooked lateral arms (including young nubs & varied heights so zero chorus-line repeats!)
+    if H < 2.6:
+        n_arms = 0 if rng.random() < 0.65 else 1
+    elif H < 3.6:
+        n_arms = int(rng.integers(1, 3))
+    else:
+        n_arms = int(rng.integers(2, 6))
     az0 = float(rng.uniform(0.0, 2.0 * math.pi))
     for ai in range(n_arms):
-        az = az0 + ai * (2.0 * math.pi / max(1, n_arms)) + float(rng.uniform(-0.35, 0.35))
-        y_join = H * float(rng.uniform(0.36, 0.62))
-        reach = H * float(rng.uniform(0.16, 0.24))
-        rise = H * float(rng.uniform(0.26, 0.44))
+        az = az0 + ai * (2.0 * math.pi / max(1, n_arms)) + float(rng.uniform(-0.55, 0.55))
+        y_join = H * float(rng.uniform(0.28, 0.68))
+        is_nub = (ai == n_arms - 1) and (rng.random() < 0.35)
+        reach = H * float(rng.uniform(0.11, 0.25) * (0.55 if is_nub else 1.0))
+        rise = H * float(rng.uniform(0.18, 0.46) * (0.38 if is_nub else 1.0))
         ca, sa = math.cos(az), math.sin(az)
+        # Anchor elbow to actual crooked trunk center at y_join
+        t_j = float(np.clip((y_join + 0.10) / max(H, 0.5), 0.0, 1.0))
+        tx_j = sw_x * math.sin(t_j * math.pi) + lean_x * (t_j ** 1.4)
+        tz_j = sw_z * math.sin(t_j * math.pi) + lean_z * (t_j ** 1.4)
         Ka = 15
         at = np.linspace(0.0, 1.0, Ka, dtype=np.float32)
-        # Smooth horizontal emergence curving elbow-up into vertical column!
-        r_out = r_trunk * 0.72 + reach * np.sin(np.minimum(1.0, at * 1.45) * math.pi * 0.5)
-        y_arm = y_join + rise * (np.maximum(0.0, at - 0.14) / 0.86) ** 1.48 - 0.06 * np.sin(np.minimum(1.0, at * 2.5) * math.pi)
-        apts = np.stack([ca * r_out, y_arm, sa * r_out], axis=-1).astype(np.float32)
-        # Characteristic narrow vascular neck at trunk junction widening into plump ribbed arm
-        arads = (r_trunk * 0.76 * (0.48 + 0.52 * np.clip(at * 3.8, 0.0, 1.0))).astype(np.float32)
+        # Smooth horizontal emergence curving elbow-up into slightly leaning vertical column
+        r_out = r_trunk * 0.70 + reach * np.sin(np.minimum(1.0, at * 1.45) * math.pi * 0.5)
+        y_arm = y_join + rise * (np.maximum(0.0, at - 0.14) / 0.86) ** 1.48 - 0.07 * np.sin(np.minimum(1.0, at * 2.5) * math.pi)
+        apts = np.stack([tx_j + ca * r_out, y_arm, tz_j + sa * r_out], axis=-1).astype(np.float32)
+        arads = (r_trunk * float(rng.uniform(0.64, 0.80)) * (0.48 + 0.52 * np.clip(at * 3.8, 0.0, 1.0))).astype(np.float32)
         Pa, Na, Ua, Ca, Ia, ara = _sweep_ribbed_stem(apts, arads, n_ribs=16, rib_depth=0.14, n_sides=36, uv_v_scale=0.72)
+        Ca = Ca.copy()
+        Ca[:, :3] *= sun_var
         body_chunks.append((Pa, Na, Ua, Ca, Ia))
         all_areoles.extend(ara)
 
@@ -265,7 +290,12 @@ def build_prickly_pear(*, scale: float = 1.0, seed: int = 502) -> BiophysicalPla
                 idx = ri * (ns + 1) + si
                 P[idx] = base + u_d * (v * length) + s_d * x_loc + f_d * z_loc
                 U[idx] = [0.5 + 0.48 * math.cos(ang), 1.0 - v]
-                C[idx, :3] = 0.80 + 0.20 * v
+                # Woody brown basal corking on oldest ground cladodes + sun-stressed olive desert tone
+                cork_p = max(0.0, 1.0 - v * 1.6) if depth == 0 else 0.0
+                base_sh = 0.78 + 0.22 * v
+                C[idx, 0] = base_sh * (1.0 - 0.55 * cork_p) + 0.52 * (0.55 * cork_p)
+                C[idx, 1] = base_sh * 0.96 * (1.0 - 0.55 * cork_p) + 0.42 * (0.55 * cork_p)
+                C[idx, 2] = base_sh * 0.88 * (1.0 - 0.55 * cork_p) + 0.30 * (0.55 * cork_p)
             # Record rim & face areoles for 3D spines!
             if ri in (3, 6, 8):
                 for s_a in (0.0, math.pi, 0.45 * math.pi, 1.45 * math.pi):
@@ -294,36 +324,36 @@ def build_prickly_pear(*, scale: float = 1.0, seed: int = 502) -> BiophysicalPla
                 ch_face = _norm(f_d * math.cos(yaw) + s_d * math.sin(yaw))
                 add_cladode(att_p, ch_up, ch_face, length * float(rng.uniform(0.78, 0.94)), width * float(rng.uniform(0.80, 0.95)), thick * 0.88, depth + 1)
         else:
-            # Terminal pads sprout ripening magenta-crimson prickly pear tunas (fruit) along top rim!
-            for fi in range(int(rng.integers(2, 4))):
-                fs = (fi - 1.0) * 0.42 + float(rng.uniform(-0.12, 0.12))
-                fp0 = base + u_d * (length * 0.96) + s_d * (fs * width * 0.32)
-                f_up = _norm(u_d + s_d * fs * 0.4)
-                # Build tiny pear-shaped tuna mesh
-                fnr, fns = 6, 10
-                Pf = np.empty(((fnr + 1) * (fns + 1), 3), np.float32)
-                Cf = np.empty(((fnr + 1) * (fns + 1), 4), np.float32)
-                Uf = np.zeros(((fnr + 1) * (fns + 1), 2), np.float32)
-                f_l, f_r = 0.055 * scale, 0.024 * scale
-                rf = _norm(np.cross(f_up, f_d))
-                rf2 = _norm(np.cross(f_up, rf))
-                for ri in range(fnr + 1):
-                    tv = ri / float(fnr)
-                    rr = f_r * (math.sin(tv * math.pi) ** 0.62) * (0.75 + 0.35 * tv)
-                    for si in range(fns + 1):
-                        ang = (si / float(fns)) * 2.0 * math.pi
-                        idx = ri * (fns + 1) + si
-                        Pf[idx] = fp0 + f_up * (tv * f_l) + (rf * math.cos(ang) + rf2 * math.sin(ang)) * rr
-                        Uf[idx] = [si / float(fns), tv]
-                        Cf[idx] = [0.38 + 0.25 * tv, 0.045 + 0.03 * tv, 0.095 + 0.05 * tv, 1.0]
-                ft = []
-                for ri in range(fnr):
-                    for si in range(fns):
-                        a, b = ri * (fns + 1) + si, ri * (fns + 1) + si + 1
-                        c, d = (ri + 1) * (fns + 1) + si, (ri + 1) * (fns + 1) + si + 1
-                        ft.extend([a, b, c, b, d, c])
-                If = np.asarray(ft, np.uint32)
-                fruit_chunks.append((Pf, _smooth_n(Pf, If), Uf, Cf, If))
+            # Only ~42% of terminal pads carry 1-2 muted dusty-plum desert tunas (kills neon-magenta dot repetition!)
+            if rng.random() < 0.42:
+                for fi in range(int(rng.integers(1, 3))):
+                    fs = (fi - 0.5) * 0.46 + float(rng.uniform(-0.18, 0.18))
+                    fp0 = base + u_d * (length * 0.95) + s_d * (fs * width * 0.34)
+                    f_up = _norm(u_d + s_d * fs * 0.45)
+                    fnr, fns = 6, 10
+                    Pf = np.empty(((fnr + 1) * (fns + 1), 3), np.float32)
+                    Cf = np.empty(((fnr + 1) * (fns + 1), 4), np.float32)
+                    Uf = np.zeros(((fnr + 1) * (fns + 1), 2), np.float32)
+                    f_l, f_r = 0.048 * scale, 0.022 * scale
+                    rf = _norm(np.cross(f_up, f_d))
+                    rf2 = _norm(np.cross(f_up, rf))
+                    for ri in range(fnr + 1):
+                        tv = ri / float(fnr)
+                        rr = f_r * (math.sin(tv * math.pi) ** 0.62) * (0.75 + 0.35 * tv)
+                        for si in range(fns + 1):
+                            ang = (si / float(fns)) * 2.0 * math.pi
+                            idx = ri * (fns + 1) + si
+                            Pf[idx] = fp0 + f_up * (tv * f_l) + (rf * math.cos(ang) + rf2 * math.sin(ang)) * rr
+                            Uf[idx] = [si / float(fns), tv]
+                            Cf[idx] = [0.22 + 0.12 * tv, 0.075 + 0.04 * tv, 0.068 + 0.03 * tv, 1.0]
+                    ft = []
+                    for ri in range(fnr):
+                        for si in range(fns):
+                            a, b = ri * (fns + 1) + si, ri * (fns + 1) + si + 1
+                            c, d = (ri + 1) * (fns + 1) + si, (ri + 1) * (fns + 1) + si + 1
+                            ft.extend([a, b, c, b, d, c])
+                    If = np.asarray(ft, np.uint32)
+                    fruit_chunks.append((Pf, _smooth_n(Pf, If), Uf, Cf, If))
 
     # 2 basal root stems spreading into a lush branching Opuntia bush
     for bi in range(2):
@@ -512,7 +542,11 @@ def _sweep_simple_stem(pts: np.ndarray, rads: np.ndarray, col_lo: np.ndarray, co
 
 
 def build_banana_plant(*, height_m: float = 3.2, seed: int = 504) -> BiophysicalPlantMesh:
-    """Tropical Banana (Musa): fibrous sheathing pseudostem + arched petioles + supersampled wind-torn paddle leaves."""
+    """Tropical Banana (Musa): fibrous sheathing pseudostem + arched petioles + supersampled wind-torn paddle leaves.
+
+    Frond posture follows leaf age (phyllotaxy order, `frac` 0 = newest at the crown, 1 = oldest and lowest): the petiole
+    sinks from 66 deg above horizontal to 12 deg, and the lamina leaves it bent further down, from +40 to -48 deg.
+    """
     rng = np.random.default_rng(seed)
     H = max(1.6, float(height_m))
     stem_h = H * 0.54
@@ -535,14 +569,15 @@ def build_banana_plant(*, height_m: float = 3.2, seed: int = 504) -> Biophysical
 
         y_att = stem_h * (0.76 + 0.24 * (1.0 - frac))
         pet_len = H * float(rng.uniform(0.18, 0.26))
-        el = math.radians(14.0 + 52.0 * (1.0 - frac))
+        el = math.radians(66.0 - 54.0 * frac**0.75)
         # Curved petiole
         p0 = np.array([0.0, y_att, 0.0], np.float32)
         p1 = p0 + fwd_h * (pet_len * 0.55 * math.cos(el)) + up_v * (pet_len * 0.65 * math.sin(el))
         p2 = p0 + fwd_h * (pet_len * math.cos(el * 0.78)) + up_v * (pet_len * math.sin(el * 0.78))
         stem_chunks.append(_sweep_simple_stem(np.stack([p0, p1, p2]), np.array([0.028, 0.022, 0.015], np.float32), np.array([0.14, 0.22, 0.05], np.float32), np.array([0.18, 0.28, 0.06], np.float32), n_sides=6))
 
-        b_fwd = _norm(fwd_h * math.cos(el * 0.55) + up_v * math.sin(el * 0.55))
+        el_b = math.radians(40.0 - 88.0 * frac**0.8 + float(rng.uniform(-6.0, 6.0)))
+        b_fwd = _norm(fwd_h * math.cos(el_b) + up_v * math.sin(el_b))
         b_up = _norm(np.cross(b_fwd, side_h))
         llen = H * float(rng.uniform(0.46, 0.66))
         lwid = llen * float(rng.uniform(0.30, 0.38))
@@ -550,7 +585,7 @@ def build_banana_plant(*, height_m: float = 3.2, seed: int = 504) -> Biophysical
         qx_b, qy_b = (q_ban % 2) * 0.5, (q_ban // 2) * 0.5
         leaf_chunks.append(_add_curved_leaf_blade(
             p2, b_fwd, side_h, b_up, llen, lwid,
-            droop=0.45 + 0.32 * frac, cup=0.14, nx=6, ny=9,
+            droop=0.62 - 0.22 * frac, cup=0.14, nx=6, ny=9,
             uv_bounds=(qx_b + 0.015, qx_b + 0.485, qy_b + 0.015, qy_b + 0.485),
             tint=(float(rng.uniform(0.88, 1.08)), float(rng.uniform(0.92, 1.12)), float(rng.uniform(0.85, 1.05))),
         ))
@@ -589,11 +624,14 @@ def build_tropical_understory_plant(species: str, *, scale: float = 1.0, seed: i
         ], np.float32)
         stem_chunks.append(_sweep_simple_stem(pts, np.array([0.014, 0.011, 0.008], np.float32) * scale, np.array([0.06, 0.14, 0.03], np.float32), np.array([0.10, 0.20, 0.04], np.float32), n_sides=6))
 
-        # Large broad heart-shaped blade tilting gently outward to catch dappled canopy PAR!
-        tilt = math.radians(18.0 + 34.0 * frac)
+        # Large broad heart-shaped blade tilting & rolling organically to catch dappled canopy PAR!
+        tilt = math.radians(16.0 + 38.0 * frac + float(rng.uniform(-8.0, 9.0)))
         b_fwd = _norm(fwd_h * math.cos(tilt) - up_v * math.sin(tilt))
-        b_up = _norm(np.cross(b_fwd, side_h))
-        llen = (0.48 + 0.22 * (1.0 - frac * 0.4)) * scale * (1.0 if is_mon else 1.25)
+        b_up0 = _norm(np.cross(b_fwd, side_h))
+        roll = float(rng.uniform(-0.32, 0.32))
+        side_r = _norm(side_h * math.cos(roll) + b_up0 * math.sin(roll))
+        b_up = _norm(np.cross(b_fwd, side_r))
+        llen = (0.42 + 0.28 * (1.0 - frac * 0.45) * float(rng.uniform(0.84, 1.16))) * scale * (1.0 if is_mon else 1.25)
         lwid = llen * (0.86 if is_mon else 0.78)
         if is_mon:
             q_mon = (li + seed) % 4
@@ -602,10 +640,11 @@ def build_tropical_understory_plant(species: str, *, scale: float = 1.0, seed: i
         else:
             uv_b = (0.02, 0.98, 0.02, 0.98)
         leaf_chunks.append(_add_curved_leaf_blade(
-            pts[-1] - b_fwd * (llen * 0.14), b_fwd, side_h, b_up, llen, lwid,
-            droop=0.22 + 0.18 * frac, cup=0.16, nx=5, ny=6,
+            pts[-1] - b_fwd * (llen * 0.14), b_fwd, side_r, b_up, llen, lwid,
+            droop=0.26 + 0.24 * frac + float(rng.uniform(-0.04, 0.08)),
+            cup=float(rng.uniform(0.14, 0.26)), nx=5, ny=6,
             uv_bounds=uv_b,
-            tint=(float(rng.uniform(0.90, 1.08)), float(rng.uniform(0.92, 1.10)), float(rng.uniform(0.88, 1.06))),
+            tint=(float(rng.uniform(0.80, 1.06)), float(rng.uniform(0.84, 1.08)), float(rng.uniform(0.76, 1.02))),
         ))
 
     mat_key = "monstera_leaf" if is_mon else "elephant_ear"
@@ -619,7 +658,9 @@ def build_tropical_understory_plant(species: str, *, scale: float = 1.0, seed: i
 
 
 def build_sagebrush(*, scale: float = 1.0, seed: int = 506) -> BiophysicalPlantMesh:
-    """Desert Sagebrush (Artemisia tridentata): gnarly twisted multi-stem woody skeleton + supersampled 3-toothed leaf sprigs."""
+    """Desert Sagebrush (Artemisia tridentata): gnarly twisted multi-stem woody skeleton + dense 3D phyllotactic 3-toothed leaves."""
+    from simulature.flora.leaf_physics import GOLDEN_ANGLE, leaf_uv_window
+
     rng = np.random.default_rng(seed)
     wood_chunks = []
     fol_chunks = []
@@ -633,20 +674,35 @@ def build_sagebrush(*, scale: float = 1.0, seed: int = 506) -> BiophysicalPlantM
         p1[1] = max(p0[1] + 0.03 * scale, p1[1])
         wood_chunks.append(_sweep_simple_stem(np.stack([p0, mid, p1]), np.array([r0, r0 * 0.75, r0 * 0.52], np.float32), c_bark0, c_bark1, n_sides=6))
         if depth >= 1:
-            # Clothe mid & terminal gnarled twigs in lush silvery-sage 3-toothed botanical sprig clusters!
-            n_sp = 5 if depth >= 2 else 3
-            for si in range(n_sp):
-                az = si * (2.0 * math.pi / n_sp) + float(rng.uniform(-0.35, 0.35))
-                fwd = _norm(np.array([math.cos(az) * 0.85, float(rng.uniform(0.15, 0.72)), math.sin(az) * 0.85], np.float32))
+            # Clothe mid & terminal gnarled twigs in real-scale (4-7 cm) phyllotactic 3-toothed sagebrush leaf clusters!
+            n_leaves = 18 if depth >= 2 else 10
+            ax_t = _norm(p1 - p0)
+            ref_t = np.array([1.0, 0.0, 0.0], np.float32) if abs(float(ax_t[0])) < 0.85 else np.array([0.0, 0.0, 1.0], np.float32)
+            u_t = _norm(np.cross(ax_t, ref_t))
+            v_t = _norm(np.cross(ax_t, u_t))
+            ph0 = float(rng.uniform(0.0, 2.0 * math.pi))
+            for li in range(n_leaves):
+                tf = (0.28 if depth == 1 else 0.14) + (0.72 if depth == 1 else 0.86) * ((li + 0.5) / float(n_leaves))
+                # Quadratic position along curved twig p0 -> mid -> p1
+                omt = 1.0 - tf
+                pos_t = omt * omt * p0 + 2.0 * omt * tf * mid + tf * tf * p1
+                phi = ph0 + li * GOLDEN_ANGLE
+                rad_d = _norm(u_t * math.cos(phi) + v_t * math.sin(phi))
+                fwd = _norm(ax_t * float(rng.uniform(0.32, 0.72)) + rad_d * float(rng.uniform(0.62, 0.95)) + np.array([0.0, float(rng.uniform(0.10, 0.42)), 0.0], np.float32))
                 side = _norm(np.cross(fwd, np.array([0.0, 1.0, 0.0], np.float32)))
-                up = _norm(np.cross(side, fwd))
+                if float(np.linalg.norm(side)) < 1e-4:
+                    side = u_t
+                roll = float(rng.uniform(-0.65, 0.65))
+                up0 = _norm(np.cross(side, fwd))
+                side_r = _norm(side * math.cos(roll) + up0 * math.sin(roll))
+                up = _norm(np.cross(side_r, fwd))
                 q = int(rng.integers(0, 4))
-                qx, qy = (q % 2) * 0.5, (q // 2) * 0.5
-                u_min = (qx + 0.055) if q == 2 else (qx + 0.02)
-                root_p = p1 if (depth >= 2 or si % 2 == 0) else mid
+                l_len = float(rng.uniform(0.048, 0.076)) * scale
+                l_wid = l_len * float(rng.uniform(0.46, 0.62))
                 fol_chunks.append(_add_curved_leaf_blade(
-                    root_p - fwd * 0.08 * scale, fwd, side, up, 0.36 * scale, 0.32 * scale,
-                    droop=0.14, cup=0.16, nx=2, ny=2, uv_bounds=(u_min, qx + 0.48, qy + 0.02, qy + 0.48),
+                    pos_t, fwd, side_r, up, l_len, l_wid,
+                    droop=0.14, cup=0.22, nx=1, ny=2, uv_bounds=leaf_uv_window(q),
+                    tint=(float(rng.uniform(0.88, 1.08)), float(rng.uniform(0.90, 1.08)), float(rng.uniform(0.88, 1.08))),
                 ))
         if depth >= 2:
             return
@@ -671,7 +727,9 @@ def build_sagebrush(*, scale: float = 1.0, seed: int = 506) -> BiophysicalPlantM
 
 
 def build_hanging_lianas(*, span_m: float = 3.2, sag_m: float = 1.2, seed: int = 507) -> BiophysicalPlantMesh:
-    """Tropical Hanging Lianas: elastic catenary vine stems draped with textured epiphyte foliage."""
+    """Tropical Hanging Lianas: elastic catenary vine stems draped with real-scale individual epiphyte leaves."""
+    from simulature.flora.leaf_physics import leaf_uv_window
+
     rng = np.random.default_rng(seed)
     stem_chunks = []
     fol_chunks = []
@@ -685,16 +743,20 @@ def build_hanging_lianas(*, span_m: float = 3.2, sag_m: float = 1.2, seed: int =
         pts = np.stack([ts * sp * 0.5, -sg * (1.0 - ts * ts) + 0.06 * np.sin(ts * 7.0 + vi), np.full_like(ts, z_off) + 0.14 * np.sin(ts * 4.0 + vi)], axis=-1).astype(np.float32)
         rads = np.full(K, 0.015 + 0.005 * (vi == 0), np.float32)
         stem_chunks.append(_sweep_simple_stem(pts, rads, np.array([0.11, 0.085, 0.052], np.float32), np.array([0.08, 0.11, 0.045], np.float32), n_sides=6))
-        for ki in range(2, K - 2, 2):
+        for ki in range(1, K - 1):
             p = pts[ki]
-            az = float(rng.uniform(0.0, 2.0 * math.pi))
-            fwd = _norm(np.array([math.cos(az) * 0.8, -0.45, math.sin(az) * 0.8], np.float32))
-            side = _norm(np.cross(fwd, np.array([0.0, 1.0, 0.0], np.float32)))
-            up = _norm(np.cross(side, fwd))
-            q = int(rng.integers(0, 4))
-            qx, qy = (q % 2) * 0.5, (q // 2) * 0.5
-            u_min = (qx + 0.055) if q == 2 else (qx + 0.02)
-            fol_chunks.append(_add_curved_leaf_blade(p, fwd, side, up, 0.34, 0.26, droop=0.28, cup=0.12, nx=2, ny=2, uv_bounds=(u_min, qx + 0.48, qy + 0.02, qy + 0.48)))
+            for li_k in range(2):
+                az = float(rng.uniform(0.0, 2.0 * math.pi))
+                fwd = _norm(np.array([math.cos(az) * 0.85, float(rng.uniform(-0.55, -0.15)), math.sin(az) * 0.85], np.float32))
+                side = _norm(np.cross(fwd, np.array([0.0, 1.0, 0.0], np.float32)))
+                up = _norm(np.cross(side, fwd))
+                q = int(rng.integers(0, 4))
+                l_len = float(rng.uniform(0.11, 0.16))
+                l_wid = l_len * float(rng.uniform(0.55, 0.72))
+                fol_chunks.append(_add_curved_leaf_blade(
+                    p, fwd, side, up, l_len, l_wid,
+                    droop=0.26, cup=0.16, nx=1, ny=2, uv_bounds=leaf_uv_window(q),
+                ))
     return BiophysicalPlantMesh(
         species="hanging_lianas",
         parts=[

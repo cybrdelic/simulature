@@ -25,7 +25,6 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-import torch
 
 EXAMPLES_DIR = Path(__file__).resolve().parent
 SIM_ROOT = EXAMPLES_DIR.parent

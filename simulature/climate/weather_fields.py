@@ -2,9 +2,11 @@
 
 Simulates mesoscale environmental forcing over arbitrary terrain heightfields & canopy
 cover on CUDA:
-  1. Terrain-deflected & canopy-sheltered wind vector field + gust exposure
-  2. Multi-step hydraulic rainfall runoff accumulation & standing-water pooling
-  3. Multi-year coupled surface weathering (moisture retention, moss colonization,
+  1. 3D divergence-free wind over terrain and through canopies (ridge speed-up, lee wakes, windbreaks)
+  2. Sky view factor, cast shadows and one-bounce terrain radiosity
+  3. Multi-step hydraulic rainfall runoff accumulation & standing-water pooling
+  4. Surface-energy-balance snowpack with melt-refreeze, sublimation and rain-on-snow
+  5. Multi-year coupled surface weathering (moisture retention, moss colonization,
      coastal salt-spray deposition, solar UV bleaching, hydraulic erosion delta)
 """
 from __future__ import annotations
@@ -27,6 +29,7 @@ class ClimateConfig:
     mean_temp_c: float = 11.5         # mean annual temperature (C)
     years: float = 40.0               # weathering / erosion integration horizon
     cell_size_m: float = 0.5          # physical grid spacing (meters/pixel)
+    sun_dir_yup: tuple[float, float, float] = (0.0, 0.707, 0.707)  # towards the sun; +z is +row (south)
 
 
 def _gauss_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -42,66 +45,413 @@ def _gauss_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
     return t[0, 0]
 
 
+def _central_gradient(H: torch.Tensor, dx: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """`(dH/dcol, dH/drow)` by central differences with replicated borders."""
+    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    return (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * dx), (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * dx)
+
+
+# ---------------------------------------------------------------------------
+# 3D terrain-following canopy wind
+# ---------------------------------------------------------------------------
+
+class _TerrainFlowGrid:
+    """Staggered grid in `(x, y, S)` with `z = H + S * J`, `J = 1 - (H - H_min) / D`, periodic in x and y.
+
+    Velocities are Cartesian `(u, v, w)` on the x-, y- and S-faces. `div` is the exact finite-volume flux divergence of a
+    cell per unit plan area, `adj` its transpose. `project` returns the field closest to its input in kinetic energy that
+    has zero `div`: `u = u* - M^-1 D^T p` with `D M^-1 D^T p = D u*`. The operator is symmetric positive semi-definite for
+    any slope; conjugate gradients solve it, preconditioned by its constant-coefficient part, which an FFT (x, y) and an
+    eigenbasis (S) invert directly.
+    """
+
+    def __init__(self, H: torch.Tensor, dx: float, depth: float, nz: int):
+        dev = H.device
+        self.dx, self.D, self.nz = dx, depth, nz
+        h1 = min(1.2, depth / 30.0)
+        lo, hi = 1.0 + 1e-6, 4.0
+        for _ in range(60):  # geometric stretching: h1 (r^nz - 1) / (r - 1) = D
+            r = 0.5 * (lo + hi)
+            lo, hi = (r, hi) if h1 * (r**nz - 1.0) / (r - 1.0) < depth else (lo, r)
+        self.h1, self.r = h1, r
+        k = torch.arange(nz + 1, device=dev, dtype=torch.float32)
+        self.s_e = self.level(k)
+        self.s_c = self.level(k[:-1] + 0.5)
+        self.h = (self.s_e[1:] - self.s_e[:-1])[:, None, None]
+        self.h_f = 0.5 * (self.h[1:] + self.h[:-1])
+        self.J = 1.0 - (H - H.min()) / depth
+        self.Jx, self.Jy = 0.5 * (self.J + self.J.roll(1, 1)), 0.5 * (self.J + self.J.roll(1, 0))
+        fade = (1.0 - self.s_e[1:-1] / depth)[:, None, None]
+        self.gx, self.gy = (H.roll(-1, 1) - H.roll(1, 1)) / (2.0 * dx), (H.roll(-1, 0) - H.roll(1, 0)) / (2.0 * dx)
+        self.ax, self.ay = self.gx * fade, self.gy * fade  # slope of the interior S-faces
+        ny, nx = H.shape
+        jm = float(self.J.mean())
+        c = 1.0 / (jm * self.h_f[:, 0, 0])
+        A = torch.zeros((nz, nz), device=dev)
+        i = torch.arange(nz - 1, device=dev)
+        A[i, i] += c
+        A[i + 1, i + 1] += c
+        A[i, i + 1] -= c
+        A[i + 1, i] -= c
+        self.hs = self.h[:, 0, 0].rsqrt()
+        lam, self.Q = torch.linalg.eigh(self.hs[:, None] * A * self.hs[None])
+        kx = 2.0 - 2.0 * torch.cos(2.0 * math.pi * torch.fft.rfftfreq(nx, device=dev))
+        ky = 2.0 - 2.0 * torch.cos(2.0 * math.pi * torch.fft.fftfreq(ny, device=dev))
+        den = jm * (kx[None, None] + ky[None, :, None]) / dx**2 + lam.clamp_min(0.0)[:, None, None]
+        self.inv = torch.where(den > 1e-7, 1.0 / den.clamp_min(1e-7), torch.zeros_like(den))
+
+    def level(self, k: torch.Tensor) -> torch.Tensor:
+        return self.h1 * (self.r**k - 1.0) / (self.r - 1.0)
+
+    def index(self, s: torch.Tensor) -> torch.Tensor:
+        """Fractional layer-centre index of the coordinate `S`."""
+        return torch.log1p(s.clamp_min(0.0) * (self.r - 1.0) / self.h1) / math.log(self.r) - 0.5
+
+    def contravariant_w(self, u: torch.Tensor, v: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        ub, vb = u + u.roll(-1, 2), v + v.roll(-1, 1)
+        return w - 0.25 * (self.ax * (ub[1:] + ub[:-1]) + self.ay * (vb[1:] + vb[:-1]))
+
+    def div(self, u: torch.Tensor, v: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        U, V = self.Jx * self.h * u, self.Jy * self.h * v
+        W = F.pad(self.contravariant_w(u, v, w), (0, 0, 0, 0, 1, 1))  # no flow through the ground or the lid
+        return (U.roll(-1, 2) - U + V.roll(-1, 1) - V) / self.dx + W[1:] - W[:-1]
+
+    def grad(self, p: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """`M^-1 D^T p` with `M` the mass of each face's control volume."""
+        q = p[:-1] - p[1:]
+        qa, qb = F.pad(0.25 * self.ax * q, (0, 0, 0, 0, 1, 1)), F.pad(0.25 * self.ay * q, (0, 0, 0, 0, 1, 1))
+        qa, qb = qa[1:] + qa[:-1], qb[1:] + qb[:-1]
+        du = (p.roll(1, 2) - p) / self.dx - (qa + qa.roll(1, 2)) / (self.Jx * self.h)
+        dv = (p.roll(1, 1) - p) / self.dx - (qb + qb.roll(1, 1)) / (self.Jy * self.h)
+        return du, dv, q / (self.J * self.h_f)
+
+    def precondition(self, r: torch.Tensor) -> torch.Tensor:
+        y = torch.fft.rfft2(torch.tensordot(self.Q.T, self.hs[:, None, None] * r, dims=1)) * self.inv
+        return self.hs[:, None, None] * torch.tensordot(self.Q, torch.fft.irfft2(y, s=r.shape[1:]), dims=1)
+
+    def project(self, u, v, w, p, iters: int):
+        def mean_free(t):
+            return t - t.mean()
+
+        r = mean_free(self.div(u, v, w) - self.div(*self.grad(p)))
+        z = self.precondition(r)
+        d, rz = z, (r * z).sum()
+        for _ in range(iters):
+            Ad = self.div(*self.grad(d))
+            a = rz / (d * Ad).sum().clamp_min(1e-30)
+            p, r = p + a * d, mean_free(r - a * Ad)
+            z = self.precondition(r)
+            rz_new = (r * z).sum()
+            d, rz = z + rz_new / rz.clamp_min(1e-30) * d, rz_new
+        gu, gv, gw = self.grad(p)
+        return gu, gv, gw, mean_free(p)
+
+
+@torch.no_grad()
+def solve_3d_canopy_wind_gpu(
+    H: np.ndarray | torch.Tensor,
+    dx: float,
+    wind_dir: float,
+    wind_speed_ms: float,
+    canopy_lai: np.ndarray | torch.Tensor | None = None,
+    nz: int = 12,
+    *,
+    canopy_height_m: np.ndarray | torch.Tensor | float = 12.0,
+    steps: int = 40,
+    sim_n: int = 72,
+    sample_agl_m: float = 6.0,
+    z0_m: float = 0.05,
+    drag_coeff: float = 0.20,
+    init: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """3D incompressible wind over terrain and through canopies, marched to a quasi-steady state.
+
+    Solves `du/dt + (u . grad) u = -grad p + d/dz(K du/dz) - C_d LAD |u| u`, `div u = 0` on `nz` stretched
+    terrain-following layers: semi-Lagrangian advection, mixing-length turbulence, a log-law ground stress and leaf drag
+    from `canopy_lai` spread over the upper three quarters of `canopy_height_m`. The terrain is embedded in a fringe that
+    relaxes to the undisturbed log profile (`wind_speed_ms` at 10 m), so wakes leave the domain instead of re-entering.
+
+    `wind_dir` follows `ClimateConfig` (degrees clockwise from +row; the direction the air moves to). Returns fields on the
+    input grid: `wind_x`, `wind_y` `sample_agl_m` above the ground, scaled to equivalent 10 m wind (flat bare ground gives
+    exactly `wind_speed_ms`), `wind_w`, the lowest-layer `wind_surface_x/y`, `speed_ratio` and `recirculation` (1 where the
+    lowest layer blows against the free stream); plus `divergence_max` (largest |div u| in units of U/dx) and `state` for
+    warm-starting a later call through `init`.
+
+    Limits: the horizontal grid is at most `sim_n` cells, smaller eddies are parameterised; the flow is a time-marched mean
+    field, not a turbulence-resolving one, and is neutrally stratified.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    H_t = torch.as_tensor(H, dtype=torch.float32, device=device)
+    ny, nx = H_t.shape
+    speed = max(float(wind_speed_ms), 0.05)
+    dc = max(dx, dx * max(ny, nx) / float(sim_n))
+    cy, cx = max(8, round(ny * dx / dc)), max(8, round(nx * dx / dc))
+    pad = 12
+
+    def coarse(t: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(t[None, None], size=(cy, cx), mode="area")[0, 0]
+
+    Hc = _gauss_blur(coarse(H_t), 0.7)
+    Hp = F.pad(Hc[None, None], (pad,) * 4, mode="replicate")[0, 0]
+    ry = (torch.arange(cy + 2 * pad, device=device) - (cy + 2 * pad - 1) / 2.0).abs() - (cy - 1) / 2.0
+    rx = (torch.arange(cx + 2 * pad, device=device) - (cx + 2 * pad - 1) / 2.0).abs() - (cx - 1) / 2.0
+    fr = (torch.maximum(ry[:, None], rx[None]) / pad).clamp(0.0, 1.0)
+    edge = torch.cat([Hc[0], Hc[-1], Hc[:, 0], Hc[:, -1]]).mean()
+    Hp = torch.lerp(Hp, edge.expand_as(Hp), fr * fr * (3.0 - 2.0 * fr))
+    fringe = ((fr - 0.35) / 0.65).clamp(0.0, 1.0) ** 2
+
+    relief = float(Hp.max() - Hp.min())
+    depth = max(5.0 * relief, 0.6 * dx * max(ny, nx))
+    g = _TerrainFlowGrid(Hp, dc, depth, nz)
+    z0 = min(z0_m, g.h1 / 8.0)
+    z_c = g.s_c[:, None, None] * g.J  # height above ground
+
+    def log_profile(z):
+        return speed * torch.log1p(torch.as_tensor(z, device=device) / z0) / math.log1p(10.0 / z0)
+
+    a0 = math.radians(wind_dir)
+    ex, ey = math.sin(a0), math.cos(a0)
+    u_in = log_profile(z_c)
+
+    sigma = torch.zeros_like(z_c)  # C_d * leaf area density (1/m)
+    if canopy_lai is not None:
+        lai = coarse(torch.as_tensor(canopy_lai, dtype=torch.float32, device=device).clamp_min(0.0))
+        hc = canopy_height_m if torch.is_tensor(canopy_height_m) or isinstance(canopy_height_m, np.ndarray) else torch.full_like(H_t, float(canopy_height_m))
+        hc = coarse(torch.as_tensor(hc, dtype=torch.float32, device=device)).clamp_min(0.5)
+        lai, hc = (F.pad(t[None, None], (pad,) * 4, mode="replicate")[0, 0] for t in (lai, hc))
+        lo, hi = g.s_e[:-1, None, None] * g.J, g.s_e[1:, None, None] * g.J
+        overlap = (torch.minimum(hi, hc) - torch.maximum(lo, 0.25 * hc)).clamp_min(0.0)
+        sigma = drag_coeff * lai * overlap / (0.75 * hc) / (hi - lo) * (1.0 - fr)
+
+    if init is not None and init["u"].shape == z_c.shape:
+        u, v, w, p = (init[k] for k in ("u", "v", "w", "p"))
+    else:
+        u, v, w, p = u_in * ex, u_in * ey, torch.zeros_like(z_c), torch.zeros_like(z_c)
+
+    gy, gx = torch.meshgrid(torch.arange(cy + 2 * pad, device=device, dtype=torch.float32), torch.arange(cx + 2 * pad, device=device, dtype=torch.float32), indexing="ij")
+    scale = torch.tensor([gx.shape[1] - 1, gx.shape[0] - 1, nz - 1], device=device, dtype=torch.float32) / 2.0
+    dt = 1.6 * dc / speed
+    z_f = g.s_e[1:-1, None, None] * g.J
+    ell = 0.4 * z_f / (1.0 + 0.4 * z_f / (0.08 * depth))
+    dz_f = g.h_f * g.J
+    cd_ground = (0.4 / math.log1p(0.5 * g.h1 / z0)) ** 2
+
+    def stress(q: torch.Tensor, nu: torch.Tensor) -> torch.Tensor:
+        """Velocity change of one step by vertical mixing; `nu` = K dt / dz at the interior S-faces."""
+        flux = F.pad(nu * (q[1:] - q[:-1]), (0, 0, 0, 0, 1, 1))
+        return (flux[1:] - flux[:-1]) / (g.h * g.J)
+
+    def mixing(shear: torch.Tensor) -> torch.Tensor:
+        nu = (ell**2 * shear / dz_f).clamp_min(0.02)
+        return torch.minimum(nu * dt / dz_f, 0.4 * torch.minimum(g.h[1:], g.h[:-1]) * g.J)
+
+    # Synoptic pressure gradient that balances the stress of the undisturbed profile, so that profile is steady on flat ground
+    ground_rate = torch.zeros_like(z_c)
+    ground_rate[0] = cd_ground / (g.h[0] * g.J)
+    drive = (u_in * (1.0 + dt * ground_rate * u_in)) - (u_in + stress(u_in, mixing((u_in[1:] - u_in[:-1]).abs())))
+
+    def to_faces(a, b, c):
+        return 0.5 * (a + a.roll(1, 2)), 0.5 * (b + b.roll(1, 1)), 0.5 * (c[1:] + c[:-1])
+
+    def project(a, b, c, p, iters):
+        fu, fv, fw = to_faces(a, b, c)
+        gu, gv, gw, p = g.project(fu, fv, fw, p, iters)
+        fu, fv, fw = fu - gu, fv - gv, fw - gw
+        a, b = a - 0.5 * (gu + gu.roll(-1, 2)), b - 0.5 * (gv + gv.roll(-1, 1))
+        ground = g.gx * a[0] + g.gy * b[0]
+        full = torch.cat([ground[None], fw, torch.zeros_like(ground)[None]])
+        return a, b, 0.5 * (full[1:] + full[:-1]), p, (fu, fv, fw)
+
+    u, v, w, p, faces = project(u, v, w, p, 12)
+    for _ in range(max(1, int(steps))):
+        Wc = F.pad(g.contravariant_w(*faces), (0, 0, 0, 0, 1, 1))
+        s_dep = (g.s_c[:, None, None] - dt * 0.5 * (Wc[1:] + Wc[:-1]) / g.J).clamp(0.0, depth)
+        dep = torch.stack([gx - dt / dc * u, gy - dt / dc * v, g.index(s_dep)], dim=-1) / scale - 1.0
+        u, v, w = F.grid_sample(torch.stack([u, v, w])[None], dep[None], mode="bilinear", padding_mode="border", align_corners=True)[0]
+        du, dv = u[1:] - u[:-1], v[1:] - v[:-1]
+        nu = mixing(torch.sqrt(du * du + dv * dv))
+        u, v = u + stress(u, nu) + drive * ex, v + stress(v, nu) + drive * ey
+        damp = 1.0 / (1.0 + dt * (sigma + ground_rate) * torch.sqrt(u * u + v * v + w * w))
+        k = 0.6 * fringe
+        u, v, w = (1 - k) * u * damp + k * u_in * ex, (1 - k) * v * damp + k * u_in * ey, (1 - k) * w * damp
+        u, v, w, p, faces = project(u, v, w, p, 2)
+    u, v, w, p, faces = project(u, v, w, p, 24)
+    div_max = (g.div(*faces) / (g.h * g.J)).abs().max() * dc / speed
+
+    def fine(t: torch.Tensor) -> torch.Tensor:
+        return F.interpolate(t[pad : pad + cy, pad : pad + cx][None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
+
+    z_s = min(sample_agl_m, 0.15 * depth)
+    idx = g.index(z_s / g.J).clamp(0.0, nz - 1.001)
+    k0 = idx.long()[None]
+    f = idx[None] - k0
+    u_s, v_s, w_s, ref = (((1 - f) * t.gather(0, k0) + f * t.gather(0, k0 + 1))[0] for t in (u, v, w, u_in))
+    wx, wy, ws, sx, sy = (fine(t) for t in (speed * u_s / ref, speed * v_s / ref, speed * w_s / ref, u[0], v[0]))
+    return {
+        "wind_x": wx,
+        "wind_y": wy,
+        "wind_w": ws,
+        "wind_surface_x": sx,
+        "wind_surface_y": sy,
+        "speed_ratio": torch.sqrt(wx * wx + wy * wy) / speed,
+        "recirculation": (sx * ex + sy * ey < 0.0).float(),
+        "divergence_max": div_max,
+        "state": {"u": u, "v": v, "w": w, "p": p},
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sky view, shading and terrain radiosity
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def solve_sky_view_radiosity(
+    height_m: np.ndarray | torch.Tensor,
+    dx: float,
+    sun_dir_yup: tuple[float, float, float] = (0.0, 0.707, 0.707),
+    *,
+    albedo: float | torch.Tensor = 0.22,
+    n_azimuth: int = 16,
+    diffuse_fraction: float = 0.24,
+    shadow_depth: float = 0.82,
+) -> dict[str, torch.Tensor]:
+    """Direct, sky-diffuse and once-reflected terrain irradiance, as fractions of a sun-facing surface under open sky.
+
+    The sky view factor is the exact horizon integral for an inclined facet (Dozier & Frew 1990) over `n_azimuth` marched
+    horizons. What is not sky is terrain: its irradiance is the radiosity `albedo * (direct + sky)` of the horizon cells,
+    weighted by the hemisphere each sector hides (one bounce). `shadow_depth` < 1 because `sun_dir_yup` stands for a whole
+    day whose other hours light part of the cast shadow. Terrain outside the grid is taken as open horizon.
+
+    Returns `svf`, `direct`, `diffuse_sky`, `terrain_reflected`, `insolation` (their sum, <= 1) and `flat_insolation`.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    H = torch.as_tensor(height_m, dtype=torch.float32, device=device)
+    ny, nx = H.shape
+    dx = max(float(dx), 1e-3)
+    hx, hz = _central_gradient(H, dx)
+    slope2 = hx * hx + hz * hz
+    cos_s = torch.rsqrt(1.0 + slope2)
+
+    sx, sy, sz = sun_dir_yup
+    sl = max(math.sqrt(sx * sx + sy * sy + sz * sz), 1e-6)
+    sx, sy, sz = sx / sl, max(0.18, sy / sl), sz / sl
+    ndotl = ((sy - hx * sx - hz * sz) * cos_s).clamp(0.0, 1.0)
+    rows = torch.arange(ny, device=device, dtype=torch.float32)[:, None]
+    cols = torch.arange(nx, device=device, dtype=torch.float32)[None, :]
+    diag = math.hypot(ny, nx)
+
+    def march(ux: torch.Tensor, uz: torch.Tensor, dist: float):
+        """Heights `dist` cells away along each azimuth; -inf outside the grid."""
+        c, r = torch.round(cols + ux * dist), torch.round(rows + uz * dist)
+        ok = (c >= 0) & (c <= nx - 1) & (r >= 0) & (r <= ny - 1)
+        idx = (r.clamp(0, ny - 1) * nx + c.clamp(0, nx - 1)).long()
+        return torch.where(ok, H.reshape(-1)[idx], torch.full((), -math.inf, device=device)), idx
+
+    horiz = math.hypot(sx, sz)
+    shaded = torch.zeros_like(H)
+    if horiz > 0.05:
+        ux, uz = torch.tensor(sx / horiz, device=device), torch.tensor(sz / horiz, device=device)
+        d = 1.0
+        while d < diag:
+            h_q, _ = march(ux, uz, d)
+            shaded = torch.maximum(shaded, ((h_q - H - d * dx * sy / horiz) / max(dx, 0.02 * d * dx)).clamp(0.0, 1.0))
+            d = max(d + 1.0, d * 1.16)
+    direct = (1.0 - diffuse_fraction) * ndotl * (1.0 - shadow_depth * shaded)
+
+    phi = (torch.arange(n_azimuth, device=device, dtype=torch.float32) + 0.5) * (2.0 * math.pi / n_azimuth)
+    ux, uz = torch.cos(phi)[:, None, None], torch.sin(phi)[:, None, None]
+    along = hx * ux + hz * uz  # slope of the facet itself towards each azimuth
+    tan_h = along.clamp_min(0.0)
+    here = (rows * nx + cols).long().expand(n_azimuth, ny, nx)
+    seen = here.clone()
+    d = 1.0
+    while d < diag:
+        h_q, idx = march(ux, uz, d)
+        t = (h_q - H) / (d * dx)
+        seen = torch.where(t >= tan_h, idx, seen)
+        tan_h = torch.maximum(tan_h, t)
+        d = max(d + 1.0, d * 1.42)
+    zen = 0.5 * math.pi - torch.atan(tan_h)
+    # sinS cos(phi - aspect) = -along * cosS, the aspect being the downslope azimuth
+    sector = (cos_s * (torch.sin(zen) ** 2 - along * (zen - torch.sin(zen) * torch.cos(zen)))).clamp_min(0.0) / n_azimuth
+    svf = sector.sum(0).clamp(0.0, 1.0)
+    diffuse = diffuse_fraction * svf
+    radiosity = (torch.as_tensor(albedo, device=device, dtype=torch.float32) * (direct + diffuse)).expand(ny, nx)
+    hidden = (1.0 / n_azimuth - sector).clamp_min(0.0)
+    reflected = (1.0 - svf) * (hidden * radiosity.reshape(-1)[seen]).sum(0) / hidden.sum(0).clamp_min(1e-6)
+    return {
+        "svf": svf,
+        "direct": direct,
+        "diffuse_sky": diffuse,
+        "terrain_reflected": reflected,
+        "insolation": (direct + diffuse + reflected).clamp(0.02, 1.0),
+        "flat_insolation": torch.full((), (1.0 - diffuse_fraction) * sy + diffuse_fraction, device=device),
+    }
+
+
 def solve_climate_fields(
     height_m: np.ndarray | torch.Tensor,
     cfg: ClimateConfig | None = None,
     canopy_cover: np.ndarray | torch.Tensor | None = None,
     runoff_steps: int = 48,
+    *,
+    canopy_lai: np.ndarray | torch.Tensor | None = None,
+    canopy_height_m: np.ndarray | torch.Tensor | float = 12.0,
+    root_cohesion: np.ndarray | torch.Tensor | None = None,
+    burn_severity: np.ndarray | torch.Tensor | None = None,
+    wind_steps: int = 40,
+    wind_state: dict[str, torch.Tensor] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Solve coupled wind, hydraulic runoff, wetness, erosion, and multi-year weathering on GPU."""
+    """Solve coupled wind, irradiance, hydraulic runoff, wetness, erosion, and multi-year weathering on GPU.
+
+    Living and burnt cover feed back when supplied: `canopy_lai` drags the wind, intercepts rain and shades the soil;
+    `root_cohesion` (kPa) resists erosion; `burn_severity` [0..1] makes soil water repellent (less infiltration, more
+    runoff) and strips its cover. `wind_state` receives the converged 3D flow and warm-starts the next call that is
+    given the same dict.
+    """
     cfg = cfg or ClimateConfig()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     H = torch.as_tensor(height_m, dtype=torch.float32, device=device)
     if H.ndim != 2:
         raise ValueError(f"Expected 2D heightfield, got shape {tuple(H.shape)}")
-    ny, nx = H.shape
-    if canopy_cover is None:
-        C = torch.zeros_like(H)
+
+    def grid(t) -> torch.Tensor:
+        return torch.zeros_like(H) if t is None else torch.as_tensor(t, dtype=torch.float32, device=device)
+
+    lai = None if canopy_lai is None else grid(canopy_lai).clamp_min(0.0)
+    if canopy_cover is not None:
+        C = grid(canopy_cover).clamp(0.0, 1.0)
+        if lai is None:
+            lai = -2.0 * torch.log1p(-0.95 * C)  # inverse of cover = 1 - exp(-LAI / 2)
     else:
-        C = torch.as_tensor(canopy_cover, dtype=torch.float32, device=device).clamp(0.0, 1.0)
+        C = torch.zeros_like(H) if lai is None else 1.0 - torch.exp(-0.5 * lai)
+    roots, burn = grid(root_cohesion).clamp_min(0.0), grid(burn_severity).clamp(0.0, 1.0)
 
     dx = max(float(cfg.cell_size_m), 1e-3)
-    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-    dh_dx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * dx)
-    dh_dy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * dx)
+    dh_dx, dh_dy = _central_gradient(H, dx)
     slope = torch.sqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1e-8)
-
-    # Surface normal (nx, ny, nz) with +Z up
     inv_n = torch.rsqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1.0)
-    surf_nx, surf_ny, surf_nz = -dh_dx * inv_n, -dh_dy * inv_n, inv_n
-
-    # 1) Terrain-deflected, upwind-shadowed & canopy-sheltered wind field
-    rad = math.radians(cfg.wind_dir_deg)
-    u0, v0 = math.sin(rad), math.cos(rad)
-    # Upwind topographic wind-shadow horizon marching (10 steps upwind along (-u0, -v0))
     h_macro = _gauss_blur(H, sigma=max(2.0, 8.0 / dx))
-    y_g = torch.arange(ny, device=device, dtype=torch.float32)[:, None]
-    x_g = torch.arange(nx, device=device, dtype=torch.float32)[None, :]
-    max_up_slope = torch.zeros_like(H)
-    for step_k in (1, 2, 4, 6, 9, 13, 18, 24, 32, 42):
-        dist_m = float(step_k) * dx
-        qx = (x_g - u0 * float(step_k)).clamp(0.0, float(nx - 1)).long()
-        qy = (y_g - v0 * float(step_k)).clamp(0.0, float(ny - 1)).long()
-        up_slope = (H[qy, qx] - H) / max(dist_m, 0.1)
-        max_up_slope = torch.maximum(max_up_slope, up_slope)
-    wind_shadow = torch.sigmoid((max_up_slope - 0.18) * 7.5) * (max_up_slope > 0.02).float()
-    ridge_rel = (H - h_macro) / max(1.0, float(H.std().item() + 1e-3))
-    windward = (-(surf_nx * u0 + surf_ny * v0)).clamp(-1.0, 1.0)
-    shelter = (0.35 + 0.65 * torch.sigmoid(ridge_rel * 1.15 + windward * 0.75)) * (1.0 - 0.68 * wind_shadow)
-    canopy_drag = 1.0 - 0.62 * _gauss_blur(C, sigma=1.5)
-    speed_scale = (0.28 + 1.02 * shelter) * canopy_drag
-    # Tangential deflection around steep slopes
-    dot_grad = u0 * dh_dx + v0 * dh_dy
-    defl = 1.0 / (1.0 + slope * slope)
-    wx = (u0 - dot_grad * dh_dx * defl * 0.45) * cfg.wind_speed_ms * speed_scale
-    wy = (v0 - dot_grad * dh_dy * defl * 0.45) * cfg.wind_speed_ms * speed_scale
-    wind_mag = torch.sqrt(wx * wx + wy * wy + 1e-8)
-    gust_exposure = (wind_mag / max(cfg.wind_speed_ms, 0.1)).clamp(0.0, 1.8)
+
+    # 1) 3D terrain + canopy wind
+    rad = math.radians(cfg.wind_dir_deg)
+    wind = solve_3d_canopy_wind_gpu(
+        H, dx, cfg.wind_dir_deg, cfg.wind_speed_ms, lai, canopy_height_m=canopy_height_m, steps=wind_steps,
+        init=wind_state or None,
+    )
+    if wind_state is not None:
+        wind_state.update(wind["state"])
+    wx, wy = wind["wind_x"], wind["wind_y"]
+    windward = ((dh_dx * math.sin(rad) + dh_dy * math.cos(rad)) * inv_n).clamp(-1.0, 1.0)
+    gust_exposure = wind["speed_ratio"].clamp(0.0, 1.8)
 
     # 2) Iterative steepest-descent hydraulic runoff & topographic pooling (D8 isotropic flux routing on GPU)
     precip_rate = cfg.annual_precip_mm / 1000.0
-    water = torch.full_like(H, precip_rate * 0.04)
+    # Crown storage evaporates up to a quarter of the rain; repellent burnt soil sheds what it would have absorbed
+    supply = (1.0 - 0.25 * C) * (1.0 + 1.2 * burn) if lai is not None or burn_severity is not None else torch.ones_like(H)
+    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+    water = precip_rate * 0.04 * supply
     flux_acc = torch.zeros_like(H)
     inv_sqrt2 = 0.70710678
     for _ in range(runoff_steps):
@@ -139,7 +489,7 @@ def solve_climate_fields(
             + F.pad(fUR[1:, :-1], (1, 0, 0, 1))
             + F.pad(fUL[1:, 1:], (0, 1, 0, 1))
         )
-        water = (water - outflow + inflow + precip_rate * 0.008).clamp(0.0, 8.0)
+        water = (water - outflow + inflow + precip_rate * 0.008 * supply).clamp(0.0, 8.0)
         flux_acc = flux_acc + outflow
 
     runoff_flux = _gauss_blur(
@@ -152,10 +502,11 @@ def solve_climate_fields(
 
     # 3) Multi-year coupled surface weathering & hydraulic erosion
     years_f = math.log1p(max(cfg.years, 0.0) / 10.0) / math.log1p(4.0)
-    # South-facing solar exposure (assuming Northern Hemisphere +Y = North)
-    solar_aspect = (0.5 - 0.5 * surf_ny) * surf_nz * (1.0 - 0.78 * C)
+    # Solar load relative to flat open ground (0.5). Rows run south (+row = world +Z): slopes facing +row are the sunny ones
+    sun = solve_sky_view_radiosity(H, dx, cfg.sun_dir_yup)
+    solar_aspect = (0.5 * sun["insolation"] / sun["flat_insolation"]).clamp(0.0, 1.0) * (1.0 - 0.78 * C)
     evap = (0.35 + 0.65 * solar_aspect) * (0.6 + 0.4 * gust_exposure.clamp(0.0, 1.2)) * max(0.25, (cfg.mean_temp_c + 5.0) / 20.0)
-    soil_moisture = torch.tanh((water * 0.55 + standing_water * 0.9 + 0.25 * C) / (evap + 0.28)).clamp(0.0, 1.0)
+    soil_moisture = (torch.tanh((water * 0.55 + standing_water * 0.9 + 0.25 * C) / (evap + 0.28)) * (1.0 - 0.25 * burn)).clamp(0.0, 1.0)
 
     # Biological moss colonization prefers shaded, cool, moist surfaces with gentle slope
     moss_colonization = (
@@ -173,7 +524,7 @@ def solve_climate_fields(
     freeze_thaw = (cold_factor * soil_moisture.pow(0.85) * (0.35 + 0.65 * (1.0 - C)) * (0.35 + 0.65 * years_f)).clamp(0.0, 1.0)
     frost_rime = (cold_factor * (1.0 - 0.72 * solar_aspect) * (0.45 + 0.55 * soil_moisture) * (0.40 + 0.60 * gust_exposure.clamp(0.0, 1.4))).clamp(0.0, 1.0)
     # Stream-power incision erosion estimate (meters over cfg.years)
-    erosion_delta_m = (-0.018 * years_f * runoff_flux.pow(0.65) * slope.pow(1.15) * (1.0 - 0.68 * C)).clamp(-1.5, 0.0)
+    erosion_delta_m = (-0.018 * years_f * runoff_flux.pow(0.65) * slope.pow(1.15) * (1.0 - 0.68 * C) * torch.exp(-roots / 8.0) * (1.0 + 2.0 * burn)).clamp(-1.5, 0.0)
 
     return {
         "wind_x": wx,
@@ -188,6 +539,13 @@ def solve_climate_fields(
         "freeze_thaw": freeze_thaw,
         "frost_rime": frost_rime,
         "erosion_delta_m": erosion_delta_m,
+        "wind_w": wind["wind_w"],
+        "wind_surface_x": wind["wind_surface_x"],
+        "wind_surface_y": wind["wind_surface_y"],
+        "wind_recirculation": wind["recirculation"],
+        "svf": sun["svf"],
+        "insolation": sun["insolation"],
+        "terrain_reflected": sun["terrain_reflected"],
     }
 
 
@@ -477,6 +835,7 @@ def apply_climate_weathering_to_pack(
     }
 
 
+@torch.no_grad()
 def simulate_snowpack_accumulation(
     height_m: np.ndarray | torch.Tensor,
     climate_fields: dict[str, torch.Tensor],
@@ -486,18 +845,31 @@ def simulate_snowpack_accumulation(
     wind_drift: float = 0.72,
     solar_melt: float = 0.38,
     cell_size_m: float = 0.50,
+    canopy_lai: np.ndarray | torch.Tensor | None = None,
+    air_temp_c: np.ndarray | torch.Tensor | None = None,
+    rain_mm_day: float = 2.5,
+    sun_dir_yup: tuple[float, float, float] = (0.0, 0.707, 0.707),
 ) -> dict[str, torch.Tensor]:
-    """GPU wind-drifted snowpack, avalanche shedding & solar-aspect ablation solver.
+    """GPU snowpack: orographic accumulation, conservative wind drift and avalanching, then an ablation energy balance.
 
-    Models elevation lapse-rate freezing line, steep-cliff avalanche sloughing (>38 deg),
-    windward scour -> leeward cornice drift advection, and south-slope solar meltwater slush.
+    `freezing_frac` is the relative elevation of the freezing level. `solar_melt` is the length of the ablation period in
+    units of 30 days; at 0 the pack is only redistributed and its volume is conserved. Each half-day (day, night) the
+    surface receives
+
+        Q = (1 - albedo) SW + LW_sky,canopy,terrain - eps sigma T_s^4 + H + L_v E + Q_rain
+
+    with shortwave from `solve_sky_view_radiosity` over the snow surface. `Q > 0` melts, `Q < 0` refreezes liquid held in
+    the pores (at most 6% of the ice mass, the rest drains), which builds the melt-freeze crust. Rain falls where the air
+    is above +1 C. Ice + liquid + drained + sublimated mass equals initial snow + rain in every cell (`mass_residual_kgm2`).
+
+    `air_temp_c` overrides the default daily-mean air temperature, -8 C per relief span through the freezing level.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     H = torch.as_tensor(np.ascontiguousarray(height_m, dtype=np.float32) if isinstance(height_m, np.ndarray) else height_m, dtype=torch.float32, device=device)
     ny, nx = H.shape
 
-    def _fit(t: torch.Tensor) -> torch.Tensor:
-        t = t.to(device=device, dtype=torch.float32)
+    def _fit(t) -> torch.Tensor:
+        t = torch.as_tensor(t, device=device, dtype=torch.float32)
         if t.shape != (ny, nx):
             t = F.interpolate(t[None, None], size=(ny, nx), mode="bilinear", align_corners=False)[0, 0]
         return t
@@ -505,28 +877,15 @@ def simulate_snowpack_accumulation(
     wx = _fit(climate_fields["wind_x"])
     wy = _fit(climate_fields["wind_y"])
     gust = _fit(climate_fields["gust_exposure"])
-
-    Hp = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
-    dh_dx = (Hp[1:-1, 2:] - Hp[1:-1, :-2]) / (2.0 * max(cell_size_m, 1e-3))
-    dh_dy = (Hp[2:, 1:-1] - Hp[:-2, 1:-1]) / (2.0 * max(cell_size_m, 1e-3))
+    dh_dx, dh_dy = _central_gradient(H, max(cell_size_m, 1e-3))
     slope = torch.sqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1e-8)
-    slope_deg = torch.atan(slope) * (180.0 / math.pi)
-    # Normal vector for solar aspect insolation (south-facing slopes +Y receive more sun -> faster melt!)
-    inv_l = torch.rsqrt(dh_dx * dh_dx + dh_dy * dh_dy + 1.0)
-    n_south = (-dh_dy * inv_l).clamp(-1.0, 1.0)
-
-    h_min = H.min()
-    h_span = (H.max() - h_min).clamp_min(1e-4)
-    h_norm = (H - h_min) / h_span
+    h_span = (H.max() - H.min()).clamp_min(1e-4)
+    h_norm = (H - H.min()) / h_span
 
     # 1. Elevation thermal accumulation factor (temperature drops with altitude -> freezing line at freezing_frac)
-    elev_acc = torch.sigmoid((h_norm - freezing_frac) * 10.5)
-    # 2. Solar aspect ablation (south-facing slopes melt faster than shaded north couloirs!)
-    solar_loss = (solar_melt * (0.55 + 0.45 * n_south) * (1.15 - 0.75 * h_norm)).clamp(0.0, 1.2)
-    # Initialize snow strictly from elevation accumulation minus solar melt (NO non-conservative slope zero-clamp!)
-    snow_d = (snow_depth_m * elev_acc - snow_depth_m * solar_loss * 0.75).clamp_min(0.0)
+    snow_d = snow_depth_m * torch.sigmoid((h_norm - freezing_frac) * 10.5)
 
-    # 3. Strictly mass-conserving wind-drift flux divergence + D8 avalanche redistribution!
+    # 2. Strictly mass-conserving wind-drift flux divergence + D8 avalanche redistribution
     w_mag = torch.sqrt(wx * wx + wy * wy + 1e-6)
     h_sm = _gauss_blur(H, sigma=max(2.0, nx / 40.0))
     concavity = ((h_sm - H) / h_span.clamp_min(0.25) * 6.0).clamp(-1.0, 1.5)
@@ -595,17 +954,77 @@ def simulate_snowpack_accumulation(
         )
         snow_d = (snow_d - out_tot + inflow).clamp_min(0.0)
 
+    # 3. Ablation-season surface energy balance (half-day steps: day, night)
+    rho_new, rho_ice, l_fus, l_sub, sigma_sb = 330.0, 917.0, 3.34e5, 2.83e6, 5.67e-8
+    ice = snow_d * rho_new  # kg/m2 of ice
+    start = ice.clone()
+    liquid, drained, vapour, rain_sum, refrozen = (torch.zeros_like(ice) for _ in range(5))
+    lai = torch.zeros_like(H) if canopy_lai is None else _fit(canopy_lai).clamp_min(0.0)
+    gap = torch.exp(-0.5 * lai)  # canopy transmission, shortwave and longwave
+    t_air = -8.0 * (h_norm - freezing_frac) if air_temp_c is None else _fit(air_temp_c)
+    t_air = t_air.clamp(-25.0, 12.0)
+    wind = torch.sqrt(wx * wx + wy * wy)
+    albedo = torch.full_like(H, 0.86)
+    light = solve_sky_view_radiosity(H + snow_d, cell_size_m, sun_dir_yup, albedo=0.7 * (snow_d > 0.05).float() + 0.2)
+    sky = light["svf"] * gap
+    density = torch.full_like(H, rho_new)
+    days = 30.0 * max(0.0, float(solar_melt))
+    n_half = 2 * int(math.ceil(days))
+    dt = 86400.0 * days / max(n_half, 1)
+    for step in range(n_half):
+        day = step % 2 == 0
+        t_a = t_air + (4.0 if day else -4.0)
+        t_k = t_a + 273.15
+        shortwave = 640.0 * light["insolation"] * gap if day else 0.0  # daylight mean of a clear spring day
+        e_air = 611.0 * torch.exp(17.27 * t_a / (t_a + 237.3)) * 0.62
+        lw_in = sigma_sb * t_k**4 * (0.75 * sky + 0.98 * (1.0 - sky))
+        # Snow cannot be warmer than 0 C; when it loses heat it stays near the air temperature and radiates less
+        absorbed = (1.0 - albedo) * shortwave
+        t_s = torch.where(absorbed + lw_in > 0.98 * sigma_sb * 273.15**4, torch.zeros_like(t_a), (t_a - 2.0).clamp_max(0.0))
+        e_s = 611.0 * torch.exp(21.87 * t_s / (t_s + 265.5))
+        exchange = 1.2 * 0.0018 * wind.clamp_min(0.3)  # rho C_H U
+        sublimation = (exchange * 0.622 / 9.0e4 * (e_s - e_air)).clamp_min(0.0)
+        sublimation = torch.minimum(sublimation * dt, 0.5 * ice)
+        rain = torch.where(t_a > 1.0, torch.full_like(ice, rain_mm_day * dt / 86400.0), torch.zeros_like(ice)) * (ice > 0.0)
+        q = absorbed + lw_in - 0.98 * sigma_sb * (t_s + 273.15) ** 4 + exchange * 1005.0 * (t_a - t_s)
+        q = q * dt - l_sub * sublimation + 4186.0 * rain * t_a.clamp_min(0.0)
+        ice = ice - sublimation
+        melt = torch.minimum((q / l_fus).clamp_min(0.0), ice)
+        freeze = torch.minimum((-q / l_fus).clamp_min(0.0), liquid + rain)
+        ice = ice - melt + freeze
+        liquid = liquid + melt + rain - freeze
+        excess = (liquid - 0.06 * ice).clamp_min(0.0)
+        liquid = liquid - excess
+        drained, vapour, rain_sum = drained + excess, vapour + sublimation, rain_sum + rain
+        # Melting removes the surface crust, refreezing rebuilds it
+        refrozen = torch.minimum((refrozen - melt).clamp_min(0.0) + freeze, ice)
+        # Albedo decays with age, three times faster when wet; density follows settling, wet compaction and refrozen ice
+        wet = liquid > 0.0
+        albedo = 0.52 + (albedo - 0.52) * torch.exp(torch.where(wet, -0.12, -0.04) * dt / 86400.0)
+        density = density + (torch.where(wet, 560.0, 420.0) - density).clamp_min(0.0) * (0.045 if day else 0.02) * dt / 43200.0
+    crust_frac = refrozen / ice.clamp_min(1e-6) * (ice > 1e-3)
+    density = (density * (1.0 - crust_frac) + 0.85 * rho_ice * crust_frac).clamp(rho_new, rho_ice)
+    snow_d = ice / density
+
     snow_mask = (1.0 - torch.exp(-snow_d / max(0.08, snow_depth_m * 0.16))).clamp(0.0, 1.0)
-    # Wind-scoured exposed snow crusts harden into glazed ice; melting fringes produce wet dark slush!
-    ice_crust = (snow_mask * torch.sigmoid((gust - 0.42) * 8.0)).clamp(0.0, 1.0)
-    slush_melt = (torch.exp(-((snow_mask - 0.32) / 0.22) ** 2) * (solar_melt > 0.15) * (0.4 + 0.6 * solar_loss)).clamp(0.0, 1.0)
+    # Crust: melt-freeze ice, or wind slab where the pack is scoured
+    crust = (snow_mask * (1.0 - (1.0 - (refrozen / 12.0).clamp(0.0, 1.0)) * (1.0 - torch.sigmoid((gust - 1.25) * 8.0)))).clamp(0.0, 1.0)
+    ice_crust = torch.maximum(crust, snow_mask * torch.sigmoid((gust - 0.42) * 8.0)).clamp(0.0, 1.0)
+    slush = (snow_mask * (liquid / (0.06 * ice).clamp_min(1e-3)).clamp(0.0, 1.0) * (drained / 40.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
 
     return {
         "snow_depth_m": snow_d,
         "snow_mask": snow_mask,
         "ice_crust_mask": ice_crust,
-        "slush_melt_mask": slush_melt,
+        "slush_melt_mask": slush,
         "height_with_snow_m": H + snow_d * 0.45,
+        "snow_density_kgm3": density,
+        "swe_m": (ice + liquid) / 1000.0,
+        "meltwater_m": drained / 1000.0,
+        "sublimation_m": vapour / 1000.0,
+        "crust_mask": crust,
+        "snow_albedo": torch.where(ice > 1e-3, albedo, torch.zeros_like(albedo)),
+        "mass_residual_kgm2": ice + liquid + drained + vapour - start - rain_sum,
     }
 
 
@@ -618,8 +1037,13 @@ def synthesize_water_pbr(
     tex_res: int = 512,
     turbidity: float = 0.18,
     seed: int = 515,
+    standing_mask: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """First-principles shallow-water optical Beer-Lambert absorption, flow ripples & Froude riffle foam PBR."""
+    """First-principles shallow-water optical Beer-Lambert absorption, flow ripples & Froude riffle foam PBR.
+
+    `standing_mask` marks level water bodies (lakes, lagoons, sea). They have no bulk flow, so their Froude number is 0
+    and they carry no riffle foam however steep their bed is.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     WD = torch.as_tensor(np.ascontiguousarray(water_depth_m, dtype=np.float32) if isinstance(water_depth_m, np.ndarray) else water_depth_m, dtype=torch.float32, device=device)
     FL = torch.as_tensor(np.ascontiguousarray(flow_accum, dtype=np.float32) if isinstance(flow_accum, np.ndarray) else flow_accum, dtype=torch.float32, device=device)
@@ -647,6 +1071,9 @@ def synthesize_water_pbr(
     fl_n = fl_hi / fl_hi.quantile(0.97).clamp_min(1e-4)
     rip = _periodic_weather_fbm(tex_res, tex_res, [(22, 0.45), (64, 0.35), (160, 0.20)], seed=seed, device=device)
     foam = (torch.sigmoid((slope * fl_n * 3.8 + 0.45 * rip - 0.82) * 9.0) * (depth_eff > 0.12).float()).clamp(0.0, 0.92)
+    if standing_mask is not None:
+        st = torch.as_tensor(np.ascontiguousarray(standing_mask, dtype=np.float32), device=device)
+        foam = foam * (1.0 - F.interpolate(st[None, None], size=(tex_res, tex_res), mode="bilinear", align_corners=True)[0, 0])
     c_foam = torch.tensor([0.82, 0.84, 0.86], device=device).view(1, 1, 3) ** 2.2
     water_alb = torch.lerp(water_alb, c_foam, foam[..., None])
 

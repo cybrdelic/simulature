@@ -423,6 +423,12 @@ def simulate_anisotropic_fracture(
         H_out = H - opening_mm + curl_lift_mm + 0.65 * f_micro * spall_mask
 
     nrm, ao = _height_to_normal_ao(H_out, tile_mm=tile_mm)
+    # Griffith fracture surface energy vs bulk elastic strain energy balance (J/m^2)
+    gc_ref = {"wood_split": 340.0, "concrete_spall": 125.0, "mud_desiccation": 18.0, "rock_exfoliation": 210.0}.get(mode, 150.0)
+    crack_area_frac = (crack > 0.35).float().mean()
+    spall_area_frac = (spall_mask > 0.35).float().mean()
+    fracture_surface_energy_j_m2 = gc_ref * (crack_area_frac * 1.4 + spall_area_frac * 0.85)
+    elastic_strain_energy_j_m2 = torch.tensor(gc_ref * (0.35 + 1.85 * load * load), device=device, dtype=torch.float32)
     return {
         "crack_field": crack.clamp(0.0, 1.0),
         "opening_mm": opening_mm,
@@ -433,6 +439,118 @@ def simulate_anisotropic_fracture(
         "normal_gl": nrm,
         "ao": ao,
         "damage_energy": (crack.mean() + 0.5 * spall_mask.mean()).clamp(0.0, 1.0),
+        "fracture_surface_energy_j_m2": fracture_surface_energy_j_m2,
+        "elastic_strain_energy_j_m2": elastic_strain_energy_j_m2,
+    }
+
+
+def extract_3d_spall_delamination_mesh(
+    fracture_out: dict[str, torch.Tensor | np.ndarray],
+    *,
+    tile_mm: float = 400.0,
+    grid_res: int = 96,
+    flake_thickness_mm: float = 2.4,
+    lift_threshold: float = 0.28,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Extract true 3D substrate + detached double-sided spalling/curling delamination flake meshes.
+
+    Moves beyond 2.5D heightfield displacement by emitting TWO distinct 3D geometry layers:
+      - `substrate`: displaced fractured base slab `(pos, nrm, uv, idx)` in meters (Y-up)
+      - `detached_flakes`: true 3D solid curled/spalled flakes with both top and underside surfaces
+        lifted cleanly above the substrate cavity `(pos, nrm, uv, idx)`!
+    """
+    def _to_np(k: str) -> np.ndarray:
+        v = fracture_out[k]
+        arr = v.detach().cpu().numpy() if torch.is_tensor(v) else np.asarray(v)
+        return arr.astype(np.float32)
+
+    h_src = _to_np("height_fractured_mm")
+    sp_src = _to_np("spall_mask")
+    cl_src = _to_np("curl_lift_mm")
+    cr_src = _to_np("crack_field")
+
+    # Resample to target mesh resolution
+    def _resamp(a: np.ndarray, n: int) -> np.ndarray:
+        t = torch.as_tensor(a)[None, None]
+        return F.interpolate(t, size=(n, n), mode="bilinear", align_corners=False)[0, 0].numpy().astype(np.float32)
+
+    n = max(16, int(grid_res))
+    h_mm = _resamp(h_src, n)
+    sp = _resamp(sp_src, n)
+    cl = _resamp(cl_src, n)
+    cr = _resamp(cr_src, n)
+
+    L_m = float(tile_mm) * 1e-3
+    xs = np.linspace(-0.5 * L_m, 0.5 * L_m, n, dtype=np.float32)
+    zs = np.linspace(-0.5 * L_m, 0.5 * L_m, n, dtype=np.float32)
+    Z, X = np.meshgrid(zs, xs, indexing="ij")
+    U = np.stack([(X / L_m) + 0.5, (Z / L_m) + 0.5], axis=-1).reshape(-1, 2).astype(np.float32)
+
+    def _normals(P: np.ndarray, I: np.ndarray) -> np.ndarray:
+        N = np.zeros_like(P, dtype=np.float32)
+        if len(I) == 0:
+            return N
+        t = I.reshape(-1, 3)
+        fn = np.cross(P[t[:, 1]] - P[t[:, 0]], P[t[:, 2]] - P[t[:, 0]])
+        np.add.at(N, t[:, 0], fn)
+        np.add.at(N, t[:, 1], fn)
+        np.add.at(N, t[:, 2], fn)
+        ln = np.linalg.norm(N, axis=-1, keepdims=True)
+        return np.where(ln > 1e-7, N / np.maximum(ln, 1e-7), np.array([0.0, 1.0, 0.0], np.float32)).astype(np.float32)
+
+    # 1. Fractured substrate slab
+    P_sub = np.stack([X, h_mm * 1e-3, Z], axis=-1).reshape(-1, 3).astype(np.float32)
+    jj, ii = np.meshgrid(np.arange(n - 1, dtype=np.uint32), np.arange(n - 1, dtype=np.uint32), indexing="ij")
+    a = jj * n + ii; b = a + 1; c = (jj + 1) * n + ii; d = c + 1
+    I_sub = np.concatenate([
+        np.stack([a, c, b], axis=-1).reshape(-1, 3),
+        np.stack([b, c, d], axis=-1).reshape(-1, 3),
+    ], axis=0).reshape(-1).astype(np.uint32)
+    N_sub = _normals(P_sub, I_sub)
+
+    # 2. True 3D detached curling/spalled plates (top + downward-facing underside!)
+    lift_drive = np.maximum(sp, np.clip(cl / max(float(cl.max()), 1.0), 0.0, 1.0) * (1.0 - 0.5 * cr))
+    cell_mask = (
+        (lift_drive[:-1, :-1] > lift_threshold)
+        & (lift_drive[:-1, 1:] > lift_threshold)
+        & (lift_drive[1:, :-1] > lift_threshold)
+        & (lift_drive[1:, 1:] > lift_threshold)
+    )
+    if bool(cell_mask.any()):
+        thick_m = float(flake_thickness_mm) * 1e-3
+        lift_m = (0.0025 + cl * 1.4e-3 + sp * 0.0032).astype(np.float32)
+        y_top = h_mm * 1e-3 + lift_m + thick_m
+        y_bot = h_mm * 1e-3 + lift_m
+        P_top = np.stack([X, y_top, Z], axis=-1).reshape(-1, 3).astype(np.float32)
+        P_bot = np.stack([X, y_bot, Z], axis=-1).reshape(-1, 3).astype(np.float32)
+        sel = cell_mask.reshape(-1)
+        t_top = np.concatenate([
+            np.stack([a.reshape(-1)[sel], c.reshape(-1)[sel], b.reshape(-1)[sel]], axis=-1),
+            np.stack([b.reshape(-1)[sel], c.reshape(-1)[sel], d.reshape(-1)[sel]], axis=-1),
+        ], axis=0)
+        # Reversed winding on underside so normals genuinely point downward (-Y)
+        off_b = np.uint32(len(P_top))
+        t_bot = np.concatenate([
+            np.stack([a.reshape(-1)[sel] + off_b, b.reshape(-1)[sel] + off_b, c.reshape(-1)[sel] + off_b], axis=-1),
+            np.stack([b.reshape(-1)[sel] + off_b, d.reshape(-1)[sel] + off_b, c.reshape(-1)[sel] + off_b], axis=-1),
+        ], axis=0)
+        P_all = np.concatenate([P_top, P_bot], axis=0)
+        U_all = np.concatenate([U, U], axis=0)
+        I_all = np.concatenate([t_top, t_bot], axis=0).reshape(-1).astype(np.uint32)
+        used, inv = np.unique(I_all, return_inverse=True)
+        P_flk = P_all[used].astype(np.float32)
+        U_flk = U_all[used].astype(np.float32)
+        I_flk = inv.astype(np.uint32)
+        N_flk = _normals(P_flk, I_flk)
+    else:
+        P_flk = np.zeros((0, 3), dtype=np.float32)
+        N_flk = np.zeros((0, 3), dtype=np.float32)
+        U_flk = np.zeros((0, 2), dtype=np.float32)
+        I_flk = np.zeros((0,), dtype=np.uint32)
+
+    return {
+        "substrate": (P_sub, N_sub, U, I_sub),
+        "detached_flakes": (P_flk, N_flk, U_flk, I_flk),
     }
 
 

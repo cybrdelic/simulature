@@ -501,14 +501,14 @@ def deposit_botanical_litter_3d(
     bank_h = torch.stack([b[1] for b in bank], dim=0)
     bank_v = torch.stack([b[2] for b in bank], dim=0)
 
-    # Richer contrast: dark wet skeletal bottom leaves vs crisp dry russet/ochre/chestnut top leaves!
+    # Natural damp forest-floor humus & decaying broadleaf palette (muted earth-tones, zero bright sticker pop!)
     pal_decay = torch.tensor([
-        [0.042, 0.026, 0.015],  # dark wet skeletal humus leaf
-        [0.072, 0.040, 0.018],  # decayed deep umber
-        [0.145, 0.074, 0.026],  # weathered oak brown
-        [0.245, 0.115, 0.036],  # crisp dry chestnut russet
-        [0.315, 0.185, 0.052],  # warm golden-ochre fallen leaf
-        [0.165, 0.118, 0.042],  # weathered olive-bronze alder/beech
+        [0.038, 0.025, 0.015],  # dark wet skeletal humus leaf
+        [0.062, 0.038, 0.019],  # decayed deep umber
+        [0.105, 0.058, 0.024],  # damp weathered oak brown
+        [0.148, 0.078, 0.029],  # muted chestnut russet
+        [0.182, 0.112, 0.040],  # subdued warm ochre top leaf
+        [0.095, 0.084, 0.034],  # mossy olive-bronze decayed leaf
     ], device=device)
 
     # 2. Batched GPU 3D thin-shell PBD leaf draping (9x9 elastic control grid per leaf, 4 Jacobi relax iters!)
@@ -602,7 +602,7 @@ def deposit_botanical_litter_3d(
             leaf_cov[ys[:, None], xs[None, :]] = torch.maximum(leaf_cov[ys[:, None], xs[None, :]], lm)
 
     # 3. Fallen woody twigs with longitudinal bark-fiber grain conformally draped along 3-point bed support
-    n_twigs = max(24, n_leaves // 16)
+    n_twigs = max(36, n_leaves // 10)
     for _ in range(n_twigs):
         tw_len = max(18, int(round(float(60.0 + 95.0 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)))
         tw_rad = max(1.4, float(1.8 + 2.5 * torch.rand((), generator=gen, device=device).item()) * res / tile_mm)

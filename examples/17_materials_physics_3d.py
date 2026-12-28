@@ -10,7 +10,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 from PIL import Image
 
 SIM_ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +25,6 @@ from _rt_lookdev import (
     add_box,
     add_plinth_station,
     find_engine_exe,
-    height_from_normal_gl,
     register_pbr_material,
     register_triplet_pack,
     run_daemon_pass,
@@ -49,13 +47,21 @@ def main() -> None:
     arch_stems = generate_arch_physics_suite(packs_arch, res=1024)
 
     # Gate 4 Quantitative Seam & Realism Audit on ALL 18 materials
-    periodic_arch = {"corrugated_rust_metal_2k", "ashlar_limestone_2k", "glazed_ceramic_tile_2k", "woven_denim_2k"}
+    periodic_arch = {
+        "corrugated_rust_metal_2k", "ashlar_limestone_2k", "glazed_ceramic_tile_2k",
+        "woven_denim_2k", "cobblestone_pavers_2k", "dry_stacked_stone_2k",
+        "charred_shou_sugi_ban_2k",
+    }
+    aniso_metals = {"brushed_stainless_2k", "charred_shou_sugi_ban_2k"}
+    metallic_arch = {"corrugated_rust_metal_2k", "brushed_stainless_2k"}
     print("\n[Gate 4] Toroidal Seam & Anti-Procedural Audit:")
     for d, stems in ((packs_geo, geo_stems), (packs_arch, arch_stems)):
         for st in stems:
             rep = audit_surface_realism(
                 st, d / f"{st}_albedo.png", d / f"{st}_normal.png",
                 allow_periodic_masonry=(st in periodic_arch),
+                allow_anisotropic_rows=(st in aniso_metals),
+                is_metallic=(st in metallic_arch),
             )
             flag_s = ",".join(rep.flags) if rep.flags else "OK"
             print(f"  {st:<26s} seam={rep.seam_ratio:.2f}  ac={rep.autocorr_offpeak:.2f}  psd={rep.psd_slope:.2f}  [{flag_s}]")

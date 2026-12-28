@@ -1,14 +1,21 @@
 """Continuum & mesoscale material physics (wood, multi-species bark, architectural, geology, soils, masonry & metals)."""
 from simulature.matter.pbr_io import save_maps
 from simulature.matter.wood import (
-    WoodRecipe,
     SPECIES_PRESETS,
-    generate_wood_pbr,
+    WoodHygroMechanicsResult,
+    WoodRecipe,
     anatomy,
+    generate_wood_pbr,
     saw_coordinates,
+    solve_orthotropic_wood_hygromechanics_3d,
     spalt_field_3d,
 )
 from simulature.matter.bark import BarkRecipe, BARK_PRESETS, generate_bark_pbr, generate_bark_suite
+from simulature.matter.continuum_bark import (
+    CONTINUUM_BARK_SPECS,
+    ContinuumBarkSpec,
+    solve_continuum_bark_pbr,
+)
 from simulature.matter.architectural import (
     gen_asphalt_weathered,
     gen_concrete_broom,
@@ -66,8 +73,10 @@ from simulature.matter.export_interop import export_materialx, export_openusd, e
 __all__ = [
     "save_maps",
     "WoodRecipe",
+    "WoodHygroMechanicsResult",
     "SPECIES_PRESETS",
     "generate_wood_pbr",
+    "solve_orthotropic_wood_hygromechanics_3d",
     "anatomy",
     "saw_coordinates",
     "spalt_field_3d",
@@ -75,6 +84,9 @@ __all__ = [
     "BARK_PRESETS",
     "generate_bark_pbr",
     "generate_bark_suite",
+    "CONTINUUM_BARK_SPECS",
+    "ContinuumBarkSpec",
+    "solve_continuum_bark_pbr",
     "gen_asphalt_weathered",
     "gen_concrete_broom",
     "gen_stucco_california",

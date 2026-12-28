@@ -15,7 +15,6 @@ import time
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 
 from simulature.matter._dem_clasts import deposit_dem_polyhedral_clasts, pack_z_id, unpack_z_id
 from simulature.matter._viscoplastic import solve_phase_field_fracture
@@ -70,73 +69,124 @@ def _periodic_voronoi_crystals(
 
 
 def gen_sierra_granite(out_dir: Path, res: int = 1024, seed: int = 1101):
-    """Sierra Nevada exfoliating plutonic granite: Voronoi quartz/feldspar/biotite crystals + phase-field joints + lichen."""
+    """Sierra Nevada fractured porphyritic granodiorite: angular Voronoi spall facets, organic joint fractures, mineral weathering, lichen & sparkling crystals."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    tile_mm = 750.0
+    tile_mm = 780.0
 
-    # 1. Macro glacial-exfoliated bedrock relief & stepped conchoidal spall shelves
-    macro = _multiscale(res, [(3, 3, 0.48), (8, 8, 0.34), (20, 20, 0.18)], gen)
-    sheeting = _multiscale(res, [(5, 3, 0.55), (14, 9, 0.45)], gen)
-    # 2. Organically warped polymineralic crystalline interlocking (breaks straight-polygon confetti!)
-    wx_g = 0.0045 * _multiscale(res, [(42, 42, 0.55), (110, 110, 0.45)], gen)
-    wy_g = 0.0045 * _multiscale(res, [(42, 42, 0.55), (110, 110, 0.45)], gen)
-    gap_c, min_c, orient_c = _periodic_voronoi_crystals(res, cells=96, jitter=0.86, gen=gen, device=DEVICE, warp_xy=(wx_g, wy_g))
-    gap_f, min_f, orient_f = _periodic_voronoi_crystals(res, cells=192, jitter=0.88, gen=gen, device=DEVICE, warp_xy=(wx_g * 0.7, wy_g * 0.7))
-    micro_grain = _multiscale(res, [(160, 160, 0.48), (360, 360, 0.34), (680, 680, 0.18)], gen)
-    cleavage = _multiscale(res, [(90, 260, 0.52), (240, 110, 0.48)], gen)
+    # 1. Macro exfoliation sheeting terraces + broad geological mineral weathering clouds
+    macro = _multiscale(res, [(2, 2, 0.44), (5, 5, 0.34), (11, 11, 0.22)], gen)
+    sheeting = _multiscale(res, [(3, 2, 0.50), (8, 6, 0.32), (19, 14, 0.18)], gen)
+    exfol_step = 0.62 * torch.tanh(sheeting * 2.6) + 0.38 * torch.tanh(_multiscale(res, [(7, 5, 0.55), (17, 13, 0.45)], gen) * 2.2)
 
-    # Mineral phase assignment: 34% milky quartz, 34% K-feldspar, 20% plagioclase, 12% dark biotite mica!
-    min_id = torch.where(gap_c < 0.18, min_f, min_c)
-    min_ori = torch.where(gap_c < 0.18, orient_f, orient_c)
-    is_biotite = min_id < 0.13
-    is_plag = (min_id >= 0.13) & (min_id < 0.36)
-    is_feld = (min_id >= 0.36) & (min_id < 0.68)
-    is_quartz = min_id >= 0.68
+    # 2. Meso angular spall-cleavage facets (Voronoi polyhedral fracture blocks -> ZERO regular grid lines!)
+    y_g, x_g = _axes(res)
+    wx_m = 0.022 * _multiscale(res, [(6, 6, 0.50), (16, 16, 0.32), (38, 38, 0.18)], gen)
+    wy_m = 0.022 * _multiscale(res, [(6, 6, 0.50), (16, 16, 0.32), (38, 38, 0.18)], gen)
+    gap_sp0, sp0_id, sp0_ori = _periodic_voronoi_crystals(res, cells=7, jitter=0.92, gen=gen, device=DEVICE, warp_xy=(wx_m * 1.4, wy_m * 1.4))
+    gap_sp1, sp1_id, sp1_ori = _periodic_voronoi_crystals(res, cells=18, jitter=0.90, gen=gen, device=DEVICE, warp_xy=(wx_m, wy_m))
+    gap_sp2, sp2_id, sp2_ori = _periodic_voronoi_crystals(res, cells=44, jitter=0.90, gen=gen, device=DEVICE, warp_xy=(wx_m * 0.65, -wy_m * 0.65))
 
-    # 3. Moulinec-Suquet phase-field tectonic & thermal-shock joint fractures (extract razor-thin crack crest!)
-    E_g = (1.0 + 0.50 * is_quartz.float() - 0.30 * is_biotite.float()).clamp(0.6, 2.0)
-    Gc_g = (1.30 + 0.35 * macro).clamp(0.5, 2.5)
-    d_raw, _ = solve_phase_field_fracture(
-        E_g, Gc_g, sim_res=min(256, res), strain_max=(0.54, 0.40, 0.12),
-        eq_iters=10, n_flaws=8, gen=gen, out_res=res, tile_mm=tile_mm,
-        crack_width_mm=1.0, trace_steps=160, l0_px=0.90,
+    # Organic branching granite fracture fissures strictly along warped macro Voronoi joint boundaries!
+    joint_crack = (
+        (1.0 - _smoothstep(0.0, 0.030, gap_sp0)) * _smoothstep(-0.20, 0.75, macro + 0.4 * sheeting)
+        + 0.58 * (1.0 - _smoothstep(0.0, 0.026, gap_sp1)) * _smoothstep(0.15, 0.95, -macro + 0.35 * sheeting)
+    ).clamp(0.0, 1.0)
+
+    # Distinct tilted angular fracture planes + stepped spall ledges (survives Vulkan RT mipmapping!)
+    spall_tilt = (
+        (sp1_ori - 0.5) * torch.sin((x_g * 18.0 + sp1_id * 6.283))
+        + (sp2_ori - 0.5) * torch.cos((y_g * 44.0 + sp2_id * 6.283)) * 0.55
     )
-    d_blur = _periodic_blur(d_raw, max(2.2, res / 170.0), max(2.2, res / 170.0))
-    d_ridge = (d_raw - d_blur).clamp_min(0.0)
-    joints = (_smoothstep(0.022, 0.105, d_ridge) * _smoothstep(0.45, 0.85, d_raw)).clamp(0.0, 1.0)
+    spall_terrace = (
+        5.8 * (sp0_id - 0.5) * _smoothstep(0.01, 0.10, gap_sp0)
+        + 4.4 * (sp1_id - 0.5) * _smoothstep(0.01, 0.14, gap_sp1)
+        + 2.6 * (sp2_id - 0.5) * _smoothstep(0.01, 0.16, gap_sp2)
+        + 2.6 * spall_tilt
+    )
+    spall_edge_groove = (1.0 - _smoothstep(0.0, 0.055, gap_sp1)) * 0.62 + (1.0 - _smoothstep(0.0, 0.070, gap_sp2)) * 0.38
 
-    # Exfoliation spall lip + crystal cleavage & weathered feldspar micro-pits
-    feld_pit = _smoothstep(1.55, 2.35, micro_grain) * is_feld.float()
-    crystal_h = 0.65 * (min_ori - 0.5) + 0.25 * _smoothstep(0.0, 0.16, gap_c) + 0.18 * cleavage - 0.45 * is_biotite.float() - 0.55 * feld_pit
-    h_mm = 7.5 * macro + 3.2 * torch.tanh(sheeting * 1.4) + 1.25 * crystal_h + 0.38 * micro_grain - 3.6 * joints
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.22, hbao_strength=1.26, max_radius_mm=28.0)
+    # 3. Resolved Yosemite porphyritic granodiorite crystals (2.2-6.0 mm feldspar/quartz/biotite -> crisp at macro & mid-range!)
+    wx_g = 0.0028 * _multiscale(res, [(48, 48, 0.55), (120, 120, 0.45)], gen)
+    wy_g = 0.0028 * _multiscale(res, [(48, 48, 0.55), (120, 120, 0.45)], gen)
+    gap_p, min_p, orient_p = _periodic_voronoi_crystals(res, cells=120, jitter=0.92, gen=gen, device=DEVICE, warp_xy=(wx_g, wy_g))
+    gap_c, min_c, orient_c = _periodic_voronoi_crystals(res, cells=220, jitter=0.92, gen=gen, device=DEVICE, warp_xy=(wx_g * 0.8, wy_g * 0.8))
+    gap_f, min_f, orient_f = _periodic_voronoi_crystals(res, cells=380, jitter=0.93, gen=gen, device=DEVICE, warp_xy=(wx_g * 0.5, wy_g * 0.5))
+    micro_grain = _multiscale(res, [(160, 160, 0.40), (360, 360, 0.36), (720, 720, 0.24)], gen)
+    cleavage = _multiscale(res, [(75, 200, 0.52), (200, 95, 0.48)], gen)
+    fine_biotite_var = _smoothstep(0.55, 1.50, _multiscale(res, [(96, 96, 0.55), (220, 220, 0.45)], gen))
 
-    c_quartz = torch.tensor([0.60, 0.59, 0.56], device=DEVICE) ** 2.2
-    c_feld = torch.tensor([0.55, 0.50, 0.44], device=DEVICE) ** 2.2
-    c_plag = torch.tensor([0.46, 0.45, 0.43], device=DEVICE) ** 2.2
-    c_biotite = torch.tensor([0.16, 0.16, 0.18], device=DEVICE) ** 2.2
+    use_pheno = (min_p > 0.74) | ((min_p < 0.13) & (fine_biotite_var > 0.35))
+    min_id = torch.where(use_pheno, min_p, torch.where(gap_c < 0.28, min_f, min_c))
+    min_ori = torch.where(use_pheno, orient_p, torch.where(gap_c < 0.28, orient_f, orient_c))
+    gap_eff = torch.where(use_pheno, gap_p, gap_c)
+
+    is_biotite = (min_id < 0.145) | ((min_id < 0.185) & (fine_biotite_var > 0.58))
+    is_plag = (~is_biotite) & (min_id < 0.40)
+    is_feld = (~is_biotite) & (min_id >= 0.40) & (min_id < 0.70)
+    is_quartz = (~is_biotite) & (min_id >= 0.70)
+
+    feld_pit = _smoothstep(1.30, 2.15, micro_grain) * (is_feld.float() + 0.4 * is_biotite.float())
+    weather_pit = _smoothstep(1.40, 2.25, -_multiscale(res, [(64, 64, 0.52), (160, 160, 0.48)], gen))
+    crystal_h = 1.45 * (min_ori - 0.5) + 0.58 * _smoothstep(0.0, 0.18, gap_eff) + 0.48 * cleavage - 0.85 * is_biotite.float() - 0.90 * feld_pit
+
+    h_mm = (
+        9.0 * macro
+        + 12.5 * exfol_step
+        + spall_terrace * 1.55
+        - 3.8 * spall_edge_groove
+        - 13.0 * joint_crack
+        + 2.8 * crystal_h
+        - 3.4 * weather_pit
+        + 1.15 * micro_grain
+    )
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.14, hbao_strength=1.95, max_radius_mm=40.0)
+
+    # Muted authentic weathered Yosemite granodiorite mineral palette (USGS linear reflectance ~0.16-0.30;
+    # ~20% natural weathered crystal-to-crystal contrast — ZERO 90% black-and-white TV static!)
+    c_quartz = torch.tensor([0.59, 0.575, 0.540], device=DEVICE) ** 2.2
+    c_feld = torch.tensor([0.54, 0.515, 0.468], device=DEVICE) ** 2.2
+    c_plag = torch.tensor([0.44, 0.435, 0.420], device=DEVICE) ** 2.2
+    c_biotite = torch.tensor([0.23, 0.222, 0.212], device=DEVICE) ** 2.2
+    c_ochre = torch.tensor([0.46, 0.365, 0.255], device=DEVICE) ** 2.2
+    c_lichen = torch.tensor([0.44, 0.455, 0.365], device=DEVICE) ** 2.2
+    c_crack = torch.tensor([0.125, 0.115, 0.102], device=DEVICE) ** 2.2
 
     stone = torch.where(
         is_biotite[..., None], c_biotite,
         torch.where(is_plag[..., None], c_plag, torch.where(is_feld[..., None], c_feld, c_quartz)),
-    ) * (0.80 + 0.36 * min_ori[..., None] + 0.14 * cleavage[..., None] * is_quartz.float()[..., None]) * (1.0 + 0.12 * micro_grain[..., None] - 0.22 * feld_pit[..., None]).clamp(0.60, 1.38)
+    ) * (0.90 + 0.18 * min_ori[..., None] + 0.08 * cleavage[..., None] * is_quartz.float()[..., None]) * (1.0 + 0.08 * micro_grain[..., None] - 0.14 * feld_pit[..., None] - 0.14 * weather_pit[..., None]).clamp(0.72, 1.18)
 
-    # Subtle iron-oxide stain along crisp hairline joints + Rhizocarpon map-lichen rosettes with dark fungal rim!
-    iron_halo = _periodic_blur(joints, max(1.2, res / 380.0), max(1.2, res / 380.0))
-    stone = torch.lerp(stone, torch.tensor([0.24, 0.15, 0.08], device=DEVICE), (iron_halo * 0.18).clamp(0.0, 0.20)[..., None])
-    lich_n = _multiscale(res, [(16, 16, 0.45), (48, 48, 0.35), (140, 140, 0.20)], gen)
-    lich_m = torch.sigmoid((lich_n - 0.85) * 16.0) * (1.0 - joints) * _smoothstep(-0.3, 0.8, macro)
-    lich_rim = _smoothstep(0.68, 0.86, lich_n) * (1.0 - lich_m) * (1.0 - joints) * _smoothstep(-0.3, 0.8, macro)
-    stone = torch.lerp(stone, torch.tensor([0.04, 0.04, 0.03], device=DEVICE), (lich_rim * 0.42)[..., None])
-    stone = torch.lerp(stone, torch.tensor([0.36, 0.43, 0.19], device=DEVICE) ** 2.2, (lich_m * 0.68)[..., None])
-    albedo = (stone * (1.0 - 0.48 * joints[..., None]) * (0.50 + 0.50 * ao[..., None])).clamp(0.022, 0.88)
+    # Broad multi-decimeter weathered mineral clouds, warm dusty ochre oxidation & faint pale aplite veins
+    fresh_spall = _smoothstep(0.32, 0.85, sp0_id * 0.55 + sp1_id * 0.45)
+    ochre_stain = _smoothstep(0.05, 1.10, macro * 0.68 - sheeting * 0.42) * (1.0 - 0.55 * fresh_spall)
+    stone = torch.lerp(stone, c_ochre, (ochre_stain * 0.42)[..., None])
+    q_vein = (1.0 - _smoothstep(0.0, 0.022, gap_sp0)) * _smoothstep(0.40, 0.95, sp0_ori) * (1.0 - joint_crack)
+    stone = torch.lerp(stone, c_quartz * 1.12, (q_vein * 0.36)[..., None])
+    lich_n = _multiscale(res, [(7, 7, 0.52), (19, 19, 0.48)], gen)
+    lich_m = _smoothstep(0.95, 1.48, lich_n) * (1.0 - joint_crack) * (1.0 - 0.65 * fresh_spall)
+    stone = torch.lerp(stone, c_lichen, (lich_m * 0.44)[..., None])
+    stone = torch.lerp(stone, c_crack, (joint_crack * 0.72 + spall_edge_groove * 0.16).clamp(0.0, 0.78)[..., None])
 
-    mica_glint = is_biotite.float() * (min_ori > 0.66).float()
-    qtz_glint = is_quartz.float() * (min_ori > 0.76).float()
-    rough = (0.78 - 0.52 * mica_glint - 0.38 * qtz_glint + 0.14 * lich_m + 0.12 * joints + 0.08 * feld_pit).clamp(0.18, 0.96)
-    _save_triplet(out_dir, "sierra_granite_2k", albedo, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  sierra_granite_2k     {time.perf_counter()-t0:.2f}s (Voronoi quartz/feldspar/biotite + joints + lichen)")
+    patina_var = (0.80 + 0.36 * _smoothstep(-1.1, 1.1, macro * 0.55 + (sp0_id - 0.5) * 0.85 + (sp1_id - 0.5) * 0.40))[..., None]
+    albedo = (stone * patina_var * (0.30 + 0.70 * ao[..., None])).clamp(0.015, 0.65)
+
+    # Subtle natural crystal micro-glint (0.32-0.94, weathered feldspar stays dry & matte, never metallic disco sparkle!)
+    mica_glint = is_biotite.float() * (min_ori > 0.58).float()
+    qtz_glint = is_quartz.float() * (min_ori > 0.66).float()
+    rough = (
+        0.84
+        - 0.44 * mica_glint
+        - 0.36 * qtz_glint
+        - 0.10 * fresh_spall
+        + 0.10 * joint_crack
+        + 0.08 * lich_m
+        + 0.06 * feld_pit
+        + 0.05 * weather_pit
+    ).clamp(0.32, 0.96)
+    _save_triplet(out_dir, "sierra_granite_2k", albedo, normal, ao, rough, torch.zeros_like(rough), h_mm=h_mm)
+    (out_dir / ".granite_v33_weathered_yosemite").write_text("v33_muted_weathered_yosemite_zero_tv_static", encoding="utf-8")
+    print(f"  sierra_granite_2k     {time.perf_counter()-t0:.2f}s (muted weathered Yosemite granodiorite + Voronoi spall + zero TV static)")
 
 
 def gen_coastal_sandstone(out_dir: Path, res: int = 1024, seed: int = 1102):
@@ -296,7 +346,7 @@ def gen_river_cobbles(out_dir: Path, res: int = 1024, seed: int = 1103):
 
     rough = torch.lerp(0.46 + 0.24 * tc[cid], torch.full_like(h_mm, 0.12), wet_m * 0.84)
     rough = torch.where(cid > 0, rough, torch.full_like(rough, 0.30)).clamp(0.09, 0.94)
-    _save_triplet(out_dir, "river_cobbles_2k", alb, normal, ao, rough, torch.zeros_like(rough))
+    _save_triplet(out_dir, "river_cobbles_2k", alb, normal, ao, rough, torch.zeros_like(rough), h_mm=h_mm)
     print(f"  river_cobbles_2k      {time.perf_counter()-t0:.2f}s (3-layer 3D DEM cobbles + local-frame geology + HBAO)")
 
 
@@ -307,24 +357,28 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
     tile_mm = 640.0
     px_per_mm = float(res) / tile_mm
 
-    # 1. Rich dark-brown organic humus & granular soil substrate
-    humus_mac = _multiscale(res, [(8, 8, 0.30), (28, 28, 0.30)], gen)
-    humus_cr = _multiscale(res, [(110, 110, 0.50), (280, 280, 0.50)], gen)
-    h_buf = 1.0 + 0.95 * humus_mac + 0.55 * humus_cr
-    c_soil_d = torch.tensor([0.088, 0.058, 0.036], device=DEVICE) ** 2.2
-    c_soil_l = torch.tensor([0.24, 0.165, 0.098], device=DEVICE) ** 2.2
-    alb = torch.lerp(c_soil_d, c_soil_l, _smoothstep(-1.2, 1.3, humus_mac * 0.40 + humus_cr * 0.60)[..., None])
-    grit_sp = _smoothstep(1.55, 2.35, humus_cr)
-    alb = torch.lerp(alb, torch.tensor([0.40, 0.34, 0.25], device=DEVICE) ** 2.2, (grit_sp * 0.42)[..., None])
-    rgh = torch.full((res, res), 0.93, device=DEVICE)
+    # 1. Deep, rich decomposed organic forest earth, soil clods & damp humus (linear reflectance ~0.035-0.095!)
+    #    Provides authentic granular soil substrate UNDER real 3D needles/leaves — ZERO loud painted yellow sticks!
+    humus_mac = _multiscale(res, [(3, 3, 0.40), (8, 8, 0.34), (20, 20, 0.26)], gen)
+    humus_clod = _multiscale(res, [(16, 16, 0.40), (38, 38, 0.36), (86, 86, 0.24)], gen)
+    humus_cr = _multiscale(res, [(76, 76, 0.45), (190, 190, 0.35), (420, 420, 0.20)], gen)
+    drift_mask = _smoothstep(-0.25, 0.95, _multiscale(res, [(3, 4, 0.55), (9, 11, 0.45)], gen))
+    # Substantial 3D organic soil-clod & root-mold undulations (+/- 8 mm) so ground normals stay crisp!
+    h_buf = 2.0 + 5.2 * humus_mac + 4.0 * humus_clod + 1.65 * humus_cr
+    c_soil_d = torch.tensor([0.11, 0.082, 0.056], device=DEVICE) ** 2.2
+    c_soil_l = torch.tensor([0.27, 0.205, 0.140], device=DEVICE) ** 2.2
+    alb = torch.lerp(c_soil_d, c_soil_l, _smoothstep(-1.0, 1.15, humus_mac * 0.48 + humus_clod * 0.32 + humus_cr * 0.20)[..., None])
+    grit_sp = _smoothstep(1.32, 2.15, humus_cr)
+    alb = torch.lerp(alb, torch.tensor([0.46, 0.42, 0.36], device=DEVICE) ** 2.2, (grit_sp * 0.48)[..., None])
+    rgh = torch.full((res, res), 0.90, device=DEVICE)
 
-    # 2. Multi-age biologically diverse conifer needles (silvery-tan old, russet fresh, dark espresso decayed!)
+    # 2. Muted dark decomposed embedded pine-needle mold (blends seamlessly into soil WITHOUT competing with 3D litter!)
     needle_strata = [
-        (4800, 28.0, 68.0, 0.90, (0.14, 0.092, 0.050), 1.6, 0.95, 1000),  # dark damp decayed espresso needles
-        (4400, 36.0, 82.0, 1.00, (0.35, 0.21, 0.095), 3.0, 0.88, 1000),   # russet-chestnut middle needles
-        (3200, 44.0, 96.0, 1.08, (0.52, 0.34, 0.148), 4.4, 0.78, 1000),   # fresh matte russet/tan top needles
+        (2400, 26.0, 62.0, 1.30, (0.14, 0.100, 0.062), 1.8, 0.92, 1000),  # dark decayed espresso-umber humus needles
+        (1700, 32.0, 74.0, 1.40, (0.24, 0.165, 0.095), 3.6, 0.82, 1000),  # muted weathered brown embedded duff
+        (850,  36.0, 82.0, 1.45, (0.34, 0.235, 0.135), 5.2, 0.70, 1000),  # sparse muted russet-tan weathered fragments
     ]
-    c_old_tan = torch.tensor((0.54, 0.47, 0.36), device=DEVICE) ** 2.2
+    c_old_tan = torch.tensor((0.40, 0.34, 0.26), device=DEVICE) ** 2.2
     for layer_i, (n_items, l_min, l_max, w_mm, rgb_srgb, z_base, layer_rgh, chunk_sz) in enumerate(needle_strata):
         base_col = torch.tensor(rgb_srgb, device=DEVICE) ** 2.2
         n_pts = max(56, int(round(l_max * px_per_mm * 1.15)))
@@ -425,11 +479,11 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
     h_buf = torch.where(c_hit, chip_h, h_buf)
     alb = torch.where(c_hit[..., None], (chip_col_base.view(1, 1, 3) * chip_tone[..., None]).clamp(0.0, 0.86), alb)
     rgh = torch.where(c_hit, torch.full_like(rgh, 0.86), rgh)
-    # Sparse pale granite soil pebbles tucked into dark crumbly humus crevices
-    peb_m = _smoothstep(1.92, 2.55, _multiscale(res, [(90, 90, 0.55), (210, 210, 0.45)], gen)) * (1.0 - _smoothstep(2.6, 4.4, h_buf))
-    h_buf = h_buf + 1.4 * peb_m
-    alb = torch.lerp(alb, torch.tensor([0.52, 0.49, 0.44], device=DEVICE) ** 2.2, (peb_m * 0.72)[..., None])
-    rgh = torch.lerp(rgh, torch.full_like(rgh, 0.62), peb_m * 0.65)
+    # Scattered pale Sierra granite gravel pebbles & coarse soil grains visible even at 5-10 m eye-level!
+    peb_m = _smoothstep(1.52, 2.22, _multiscale(res, [(46, 46, 0.52), (118, 118, 0.48)], gen)) * (0.45 + 0.55 * (1.0 - drift_mask))
+    h_buf = h_buf + 2.2 * peb_m
+    alb = torch.lerp(alb, torch.tensor([0.58, 0.55, 0.49], device=DEVICE) ** 2.2, (peb_m * 0.78)[..., None])
+    rgh = torch.lerp(rgh, torch.full_like(rgh, 0.62), peb_m * 0.68)
 
     # 4. Sparse crooked slender dark-weathered twigs (90 twigs, w=2.0-2.8 mm, gnarled sinusoidal spine!)
     n_twigs = 90
@@ -473,14 +527,14 @@ def gen_forest_duff(out_dir: Path, res: int = 1024, seed: int = 1104):
     alb = torch.where(t_hit[..., None], (twig_col_base.view(1, 1, 3) * tw_tone[..., None]).clamp(0.0, 0.84), alb)
     rgh = torch.where(t_hit, torch.full_like(rgh, 0.88), rgh)
 
-    h_mm = _periodic_blur(h_buf, 0.26, 0.26)
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.22, hbao_strength=1.36, max_radius_mm=16.0)
-    moss_s = _smoothstep(1.00, 1.95, _multiscale(res, [(20, 20, 0.55), (58, 58, 0.45)], gen)) * (1.0 - _smoothstep(2.8, 5.0, h_buf))
-    alb = torch.lerp(alb, torch.tensor([0.16, 0.21, 0.068], device=DEVICE) ** 2.2, (moss_s * 0.45)[..., None])
-    # Single-pass calibrated HBAO for deep needle-under-needle crevice shadows!
-    duff_mac = 0.84 + 0.32 * _smoothstep(-1.2, 1.2, humus_mac)
-    albedo = (alb * duff_mac[..., None] * (0.38 + 0.62 * ao[..., None])).clamp(0.020, 0.86)
-    _save_triplet(out_dir, "forest_duff_2k", albedo, normal, ao, rgh.clamp(0.76, 0.97), torch.zeros_like(rgh))
+    h_mm = _periodic_blur(h_buf, 0.22, 0.22)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.20, hbao_strength=1.92, max_radius_mm=24.0)
+    moss_s = _smoothstep(0.95, 1.90, _multiscale(res, [(18, 18, 0.55), (52, 52, 0.45)], gen)) * (1.0 - _smoothstep(3.5, 6.2, h_buf))
+    alb = torch.lerp(alb, torch.tensor([0.14, 0.19, 0.058], device=DEVICE) ** 2.2, (moss_s * 0.48)[..., None])
+    # Strong multi-scale organic patch modulation + deep baked HBAO crevices (critical for Vulkan RT!)
+    duff_mac = 0.68 + 0.60 * _smoothstep(-1.1, 1.15, humus_mac * 0.55 + (drift_mask - 0.5) * 0.90)
+    albedo = (alb * duff_mac[..., None] * (0.20 + 0.80 * ao[..., None])).clamp(0.016, 0.84)
+    _save_triplet(out_dir, "forest_duff_2k", albedo, normal, ao, rgh.clamp(0.76, 0.97), torch.zeros_like(rgh), h_mm=h_mm)
     print(f"  forest_duff_2k        {time.perf_counter()-t0:.2f}s (tapered pine needles + ragged bark chips + gnarled twigs + HBAO)")
 
 
@@ -554,7 +608,6 @@ def gen_alpine_snow_crust(out_dir: Path, res: int = 1024, seed: int = 1106):
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 1200.0
-    y_g, x_g = _axes(res)
 
     # Wind-carved asymmetric sastrugi undercut cornices + dense diamond-dust ice crystal glints
     sast_f = _multiscale(res, [(5, 7, 0.42), (11, 17, 0.34), (23, 31, 0.24)], gen)

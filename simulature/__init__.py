@@ -3,7 +3,7 @@ from __future__ import annotations
 
 __version__ = "0.3.0"
 
-from simulature import matter, flora, terrain, ecology, climate, mechanics, inverse, sensing, validate
+from simulature import matter, flora, terrain, ecology, climate, mechanics, inverse, sensing, validate, world
 
 __all__ = [
     "__version__",
@@ -16,4 +16,5 @@ __all__ = [
     "inverse",
     "sensing",
     "validate",
+    "world",
 ]

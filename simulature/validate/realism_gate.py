@@ -225,6 +225,14 @@ def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
     sky = (luma > 0.50) & ((top[..., 2] - top[..., 0]) > -0.02) & ((top[..., 2] - top[..., 1]) > -0.03)
     if float(sky.mean()) < 0.20 or top_h < 12 or pw < 16:
         return None
+    def _coherent(step: np.ndarray, pos: np.ndarray) -> bool:
+        """A seam is an unbroken line that steps the same way throughout; leaf or snow edges align only in places."""
+        hi = np.abs(step) > 0.12
+        if not hi.any() or abs(float(np.sign(step[hi]).mean())) < 0.8:
+            return False
+        run = np.split(pos[hi], np.nonzero(np.diff(pos[hi]) > 2)[0] + 1)  # one-pixel gaps (noise) are allowed
+        return max(len(r) for r in run) >= 12
+
     # Vertical column discontinuities with 2-pixel pure-sky support on both sides (rejects foliage/trunk AA edges!)
     dv = np.abs(luma[:, 1:] - luma[:, :-1])
     for x in range(2, pw - 3):
@@ -236,7 +244,7 @@ def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
         if frac_hi >= 0.25:
             nb_l = float(np.median(dv[m, x - 2 : x])) if x >= 2 else 0.0
             nb_r = float(np.median(dv[m, x + 1 : x + 3])) if x + 3 <= pw - 1 else 0.0
-            if max(nb_l, nb_r) < 0.025:
+            if max(nb_l, nb_r) < 0.025 and _coherent(luma[m, x + 1] - luma[m, x], np.nonzero(m)[0]):
                 return f"V@{x}"
     # Horizontal row discontinuities with 2-pixel pure-sky support on both sides
     dh = np.abs(luma[1:, :] - luma[:-1, :])
@@ -249,7 +257,7 @@ def _detect_sky_seam(panel_rgb: np.ndarray) -> str | None:
         if frac_hi >= 0.25:
             nb_u = float(np.median(dh[y - 2 : y, m])) if y >= 2 else 0.0
             nb_d = float(np.median(dh[y + 1 : y + 3, m])) if y + 3 <= top_h - 1 else 0.0
-            if max(nb_u, nb_d) < 0.025:
+            if max(nb_u, nb_d) < 0.025 and _coherent(luma[y + 1, m] - luma[y, m], np.nonzero(m)[0]):
                 return f"H@{y}"
     return None
 

@@ -1,6 +1,7 @@
 """Engine-Agnostic glTF 2.0 (.glb) World Serializer & Vulkan RT Multi-View Render Harness."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -28,6 +29,7 @@ class MeshBuilder:
         self._col: list[np.ndarray] = []
         self._idx: list[np.ndarray] = []
         self._vcount = 0
+        self.geometry_of: MeshBuilder | None = None  # reuse the buffers of this builder (another material, same mesh)
 
     def add_chunk(
         self,
@@ -83,8 +85,43 @@ def compute_smooth_normals(pos: np.ndarray, idx: np.ndarray) -> np.ndarray:
 
 def png_bytes_from_img(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=6)
+    img.save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
+
+
+def png_bytes_from_height16(img: Image.Image) -> bytes:
+    """Serialize a 16-bit grayscale heightmap losslessly as 16-bit PNG (`I;16`) for `cybrvybe-engine` R16_UNORM."""
+    arr = np.asarray(img)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.dtype == np.uint16:
+        u16 = arr
+    elif np.issubdtype(arr.dtype, np.floating):
+        u16 = np.rint(np.clip(arr, 0.0, 1.0) * 65535.0).astype(np.uint16)
+    elif arr.dtype == np.uint8:
+        u16 = (arr.astype(np.uint16) * 257)
+    else:
+        u16 = np.clip(arr, 0, 65535).astype(np.uint16)
+    buf = io.BytesIO()
+    Image.fromarray(u16).save(buf, format="PNG", compress_level=2)
+    return buf.getvalue()
+
+
+def load_height16_img(path: Path, size: int | None = None) -> Image.Image:
+    """Load a 16-bit PNG heightmap, optionally resizing cleanly in float32 while preserving full 16-bit precision."""
+    im = Image.open(path)
+    arr = np.asarray(im)
+    if arr.ndim == 3:
+        arr = arr[..., 0]
+    if arr.dtype == np.uint16 or arr.max() > 255:
+        f32 = np.clip(arr.astype(np.float32) / 65535.0, 0.0, 1.0)
+    else:
+        f32 = np.clip(arr.astype(np.float32) / 255.0, 0.0, 1.0)
+    if size is not None and (f32.shape[1] != size or f32.shape[0] != size):
+        f_im = Image.fromarray(f32, mode="F").resize((int(size), int(size)), Image.Resampling.BILINEAR)
+        f32 = np.clip(np.asarray(f_im, dtype=np.float32), 0.0, 1.0)
+    u16 = np.rint(f32 * 65535.0).astype(np.uint16)
+    return Image.fromarray(u16)
 
 
 def lin_to_srgb_u8(lin: np.ndarray) -> np.ndarray:
@@ -120,6 +157,11 @@ def register_pbr_material(
     sheen_roughness: float = 0.65,
     anisotropy_strength: float | None = None,
     anisotropy_rotation: float = 0.0,
+    emissive_factor: list[float] | None = None,
+    emissive_strength: float | None = None,
+    height_img: Image.Image | None = None,
+    detail_normal_img: Image.Image | None = None,
+    cybr_surface: dict | None = None,
 ) -> int:
     use_rgba = alpha_mode in ("MASK", "BLEND")
     i_alb = len(images_png); images_png.append(png_bytes_from_img(albedo_img.convert("RGBA" if use_rgba else "RGB")))
@@ -138,6 +180,8 @@ def register_pbr_material(
         "normalTexture": {"index": i_nrm, "scale": normal_scale},
         "occlusionTexture": {"index": i_mr, "strength": ao_strength},
     }
+    if emissive_factor is not None:
+        mat["emissiveFactor"] = [float(c) for c in emissive_factor[:3]]
     if double_sided:
         mat["doubleSided"] = True
     if alpha_mode is not None:
@@ -172,8 +216,21 @@ def register_pbr_material(
             "anisotropyStrength": float(anisotropy_strength),
             "anisotropyRotation": float(anisotropy_rotation),
         }
+    if emissive_factor is not None and emissive_strength is not None:
+        exts["KHR_materials_emissive_strength"] = {"emissiveStrength": float(emissive_strength)}
     if exts:
         mat["extensions"] = exts
+    if height_img is not None or detail_normal_img is not None or cybr_surface is not None:
+        cs = dict(cybr_surface) if cybr_surface is not None else {}
+        if height_img is not None:
+            i_h = len(images_png)
+            images_png.append(png_bytes_from_height16(height_img))
+            cs["heightTexture"] = i_h
+        if detail_normal_img is not None:
+            i_dn = len(images_png)
+            images_png.append(png_bytes_from_img(detail_normal_img.convert("RGB")))
+            cs["detailNormalTexture"] = i_dn
+        mat["extras"] = {"cybr_surface": cs}
     materials.append(mat)
     return m_idx
 
@@ -201,6 +258,202 @@ def register_triplet_pack(
     )
 
 
+def _split_u16(P: np.ndarray, N: np.ndarray, U: np.ndarray, C: np.ndarray, I: np.ndarray, limit: int = 65535) -> list[tuple[np.ndarray, ...]]:
+    """Cut a mesh into parts of fewer than `limit` vertices, so that their indices fit 16 bits. Triangles are never altered."""
+    if len(P) < limit:
+        return [(P, N, U, C, I)]
+    tri = I.reshape(-1, 3)
+    tri = tri[np.argsort(tri.min(axis=1), kind="stable")]  # neighbours in the buffer share vertices: few are duplicated
+    out, start = [], 0
+    while start < len(tri):
+        lo, hi = 1, len(tri) - start
+        while lo < hi:  # longest run of triangles that references fewer than `limit` vertices
+            mid = (lo + hi + 1) // 2
+            if len(np.unique(tri[start : start + mid])) < limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        used, inv = np.unique(tri[start : start + lo], return_inverse=True)
+        out.append((P[used], N[used], U[used], C[used], inv.reshape(-1).astype(np.uint32)))
+        start += lo
+    return out
+
+
+def _is_glossy(mat: dict) -> bool:
+    """Surfaces that mirror their surroundings show normal steps of half a degree; bark, leaves and soil do not."""
+    ext = mat.get("extensions", {})
+    return bool({"KHR_materials_transmission", "KHR_materials_clearcoat"} & set(ext)) or mat.get("pbrMetallicRoughness", {}).get("metallicFactor", 0.0) > 0.5
+
+
+def _pack_normals(N: np.ndarray, glossy: bool) -> tuple[bytes, int, int]:
+    """`(bytes, componentType, stride)`: signed normalized 16-bit (0.002 deg) for glossy surfaces, 8-bit (< 0.4 deg) otherwise."""
+    q, dt, ctype = (32767.0, np.int16, 5122) if glossy else (127.0, np.int8, 5120)
+    packed = np.zeros((len(N), 4), dt)  # glTF aligns every element to 4 bytes
+    packed[:, :3] = np.rint(np.clip(N, -1.0, 1.0) * q)
+    return packed.tobytes(), ctype, packed.itemsize * 4
+
+
+def _pack_colours(C: np.ndarray) -> tuple[bytes, int]:
+    """`(bytes, componentType)` of COLOR_0: 8-bit where a step stays below ~1.6 % of the tone, 16-bit below that, float above 1."""
+    if C.min() < 0.0 or C.max() > 1.0:
+        return C.tobytes(), 5126
+    if C[:, :3].min() >= 0.25:
+        return np.rint(C * 255.0).astype(np.uint8).tobytes(), 5121
+    return np.rint(C * 65535.0).astype(np.uint16).tobytes(), 5123
+
+
+def _weld_exploded_mesh(
+    P: np.ndarray,
+    N: np.ndarray,
+    U: np.ndarray,
+    C: np.ndarray,
+    I: np.ndarray,
+    glossy: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Losslessly weld bit-identical quantized vertices on exploded meshes (e.g. crease-split boulders).
+
+    Only activates when `len(P) > 0.72 * len(I)` (unindexed / triangle-soup meshes) so already-indexed meshes
+    incur zero overhead. Preserves every exact output position, quantized normal, UV, and quantized color.
+    """
+    if len(P) < 120 or len(P) <= int(0.72 * len(I)):
+        return P, N, U, C, I
+    n_q = 32767.0 if glossy else 127.0
+    n_dt = np.int16 if glossy else np.int8
+    nq = np.rint(np.clip(N, -1.0, 1.0) * n_q).astype(n_dt)
+    if C.min() < 0.0 or C.max() > 1.0:
+        cq = np.ascontiguousarray(C, dtype=np.float32)
+        c_dt = np.float32
+    elif C[:, :3].min() >= 0.25:
+        cq = np.rint(C * 255.0).astype(np.uint8)
+        c_dt = np.uint8
+    else:
+        cq = np.rint(C * 65535.0).astype(np.uint16)
+        c_dt = np.uint16
+    pf = np.ascontiguousarray(P, dtype=np.float32)
+    uf = np.ascontiguousarray(U, dtype=np.float32)
+    # Build compact structured key per vertex and run exact byte-level deduplication
+    rec_dt = np.dtype([
+        ("p", np.float32, (3,)),
+        ("n", n_dt, (3,)),
+        ("u", np.float32, (2,)),
+        ("c", c_dt, (4,)),
+    ])
+    rec = np.empty(len(P), dtype=rec_dt)
+    rec["p"] = pf
+    rec["n"] = nq
+    rec["u"] = uf
+    rec["c"] = cq
+    _, first_idx, inv = np.unique(rec.view(np.dtype((np.void, rec.dtype.itemsize))), return_index=True, return_inverse=True)
+    if len(first_idx) >= int(0.95 * len(P)):
+        return P, N, U, C, I
+    # Preserve deterministic vertex ordering for spatial cache coherence in `_split_u16`
+    order = np.argsort(first_idx, kind="stable")
+    inv_remap = np.empty(len(order), dtype=np.uint32)
+    inv_remap[order] = np.arange(len(order), dtype=np.uint32)
+    keep = first_idx[order]
+    new_I = inv_remap[inv[I]].astype(np.uint32)
+    return P[keep], N[keep], U[keep], C[keep], new_I
+
+
+def _dedup_and_prune_materials(
+    builders: list[MeshBuilder],
+    proto_builders: list[MeshBuilder],
+    instanced_nodes: list[tuple[int, list[float], list[float], float | list[float] | tuple[float, float, float]]],
+    materials: list[dict],
+    images_png: list[bytes],
+) -> tuple[list[dict], list[bytes], dict[int, int]]:
+    """Prune unused materials & images and deduplicate identical PNG payloads by BLAKE2b content hash."""
+    used_proto = {pi for pi, _, _, _ in instanced_nodes}
+    used_mats: set[int] = set()
+    for mb in builders:
+        if mb._vcount > 0 or mb.geometry_of is not None:
+            if 0 <= mb.mat_idx < len(materials):
+                used_mats.add(mb.mat_idx)
+    for pi, pb in enumerate(proto_builders):
+        if pi in used_proto and (pb._vcount > 0 or pb.geometry_of is not None):
+            if 0 <= pb.mat_idx < len(materials):
+                used_mats.add(pb.mat_idx)
+
+    if not used_mats:
+        return [], [], {}
+
+    # Preserve helper layer materials referenced via extras.cybr_surface (by name or index)
+    name_to_idx: dict[str, int] = {
+        str(m.get("name", "")).lower(): idx for idx, m in enumerate(materials) if m.get("name")
+    }
+    queue = list(used_mats)
+    while queue:
+        mi = queue.pop()
+        cs = materials[mi].get("extras", {}).get("cybr_surface")
+        if not isinstance(cs, dict):
+            continue
+        for lk in ("layerTopMaterial", "layerCavityMaterial", "layerMacroMaterial"):
+            ref = cs.get(lk)
+            target_idx = None
+            if isinstance(ref, str) and ref:
+                target_idx = name_to_idx.get(ref.lower())
+            elif isinstance(ref, int) and not isinstance(ref, bool) and 0 <= ref < len(materials):
+                target_idx = ref
+            if target_idx is not None and target_idx not in used_mats:
+                used_mats.add(target_idx)
+                queue.append(target_idx)
+
+    old_to_new_mat: dict[int, int] = {}
+    new_materials: list[dict] = []
+    img_hash_to_new: dict[bytes, int] = {}
+    new_images: list[bytes] = []
+
+    def _remap_img_index(old_i: int) -> int:
+        if not (0 <= old_i < len(images_png)):
+            return old_i
+        raw = images_png[old_i]
+        h = hashlib.blake2b(raw, digest_size=16).digest()
+        ni = img_hash_to_new.get(h)
+        if ni is None:
+            ni = len(new_images)
+            img_hash_to_new[h] = ni
+            new_images.append(raw)
+        return ni
+
+    def _remap_tex(tex_obj: dict | None) -> dict | None:
+        if tex_obj is None or "index" not in tex_obj:
+            return tex_obj
+        out_t = dict(tex_obj)
+        out_t["index"] = _remap_img_index(int(tex_obj["index"]))
+        return out_t
+
+    sorted_used = sorted(used_mats)
+    for new_idx, old_m in enumerate(sorted_used):
+        old_to_new_mat[old_m] = new_idx
+
+    for old_m in sorted_used:
+        m_copy = json.loads(json.dumps(materials[old_m]))
+        pbr = m_copy.get("pbrMetallicRoughness")
+        if isinstance(pbr, dict):
+            if "baseColorTexture" in pbr:
+                pbr["baseColorTexture"] = _remap_tex(pbr["baseColorTexture"])
+            if "metallicRoughnessTexture" in pbr:
+                pbr["metallicRoughnessTexture"] = _remap_tex(pbr["metallicRoughnessTexture"])
+        if "normalTexture" in m_copy:
+            m_copy["normalTexture"] = _remap_tex(m_copy["normalTexture"])
+        if "occlusionTexture" in m_copy:
+            m_copy["occlusionTexture"] = _remap_tex(m_copy["occlusionTexture"])
+        if "emissiveTexture" in m_copy:
+            m_copy["emissiveTexture"] = _remap_tex(m_copy["emissiveTexture"])
+        extras = m_copy.get("extras")
+        if isinstance(extras, dict) and isinstance(extras.get("cybr_surface"), dict):
+            cs = extras["cybr_surface"]
+            for tk in ("heightTexture", "heightImage", "detailNormalTexture", "detailNormalImage"):
+                if tk in cs and isinstance(cs[tk], int) and not isinstance(cs[tk], bool):
+                    cs[tk] = _remap_img_index(int(cs[tk]))
+            for lk in ("layerTopMaterial", "layerCavityMaterial", "layerMacroMaterial"):
+                if lk in cs and isinstance(cs[lk], int) and not isinstance(cs[lk], bool):
+                    cs[lk] = old_to_new_mat.get(int(cs[lk]), cs[lk])
+        new_materials.append(m_copy)
+
+    return new_materials, new_images, old_to_new_mat
+
+
 def write_glb(
     builders: list[MeshBuilder],
     proto_builders: list[MeshBuilder],
@@ -208,18 +461,31 @@ def write_glb(
     materials: list[dict],
     images_png: list[bytes],
     out_path: Path,
+    *,
+    dedup_images: bool = True,
+    weld_exploded: bool = True,
 ) -> dict[str, int | float]:
+    if dedup_images:
+        materials_out, images_out, mat_remap = _dedup_and_prune_materials(
+            builders, proto_builders, instanced_nodes, materials, images_png
+        )
+    else:
+        materials_out, images_out = materials, images_png
+        mat_remap = {i: i for i in range(len(materials))}
+
     bin_chunks: list[bytes] = []
     byte_offset = 0
     buffer_views: list[dict] = []
     accessors: list[dict] = []
 
-    def append_bytes(raw: bytes, target: int | None = None) -> int:
+    def append_bytes(raw: bytes, target: int | None = None, stride: int | None = None) -> int:
         nonlocal byte_offset
         pad = (4 - (len(raw) % 4)) % 4
         bv = {"buffer": 0, "byteOffset": byte_offset, "byteLength": len(raw)}
         if target is not None:
             bv["target"] = target
+        if stride is not None:
+            bv["byteStride"] = stride
         idx = len(buffer_views)
         buffer_views.append(bv)
         bin_chunks.append(raw + (b"\x00" * pad))
@@ -228,7 +494,7 @@ def write_glb(
 
     gltf_images, gltf_textures = [], []
     image_bytes = 0
-    for img_b in images_png:
+    for img_b in images_out:
         image_bytes += len(img_b)
         bv_idx = append_bytes(img_b)
         gltf_images.append({"bufferView": bv_idx, "mimeType": "image/png"})
@@ -238,9 +504,16 @@ def write_glb(
     unique_verts = 0
     unique_tris = 0
     geometry_bytes = 0
+    shared_geometry: dict[int, tuple[list[dict], int]] = {}  # id(builder) -> (glTF primitives, triangles) of an emitted mesh
 
     def emit_mesh(mb: MeshBuilder) -> tuple[int | None, int, list[float] | None]:
         nonlocal unique_verts, unique_tris, geometry_bytes
+        mapped_mat = mat_remap.get(mb.mat_idx, mb.mat_idx)
+        if mb.geometry_of is not None and id(mb.geometry_of) in shared_geometry:
+            # Same buffers under another material: costs a mesh entry in the JSON, no geometry bytes
+            prims, ntris = shared_geometry[id(mb.geometry_of)]
+            gltf_meshes.append({"name": mb.name, "primitives": [{**prim, "material": mapped_mat} for prim in prims]})
+            return len(gltf_meshes) - 1, ntris, None
         res = mb.finalize()
         if res is None:
             return None, 0, None
@@ -250,34 +523,44 @@ def write_glb(
             center = (0.5 * (P.min(axis=0) + P.max(axis=0))).astype(np.float32)
             P = (P - center[None, :]).astype(np.float32)
             trans = [float(center[0]), float(center[1]), float(center[2])]
+        glossy = _is_glossy(materials_out[mapped_mat]) if 0 <= mapped_mat < len(materials_out) else True
+        mat_cs = (materials_out[mapped_mat].get("extras") or {}).get("cybr_surface") if 0 <= mapped_mat < len(materials_out) else None
+        has_disp = isinstance(mat_cs, dict) and abs(float(mat_cs.get("displacementScale", 0.0))) > 1e-6
+        if weld_exploded:
+            P, N, U, C, I = _weld_exploded_mesh(P, N, U, C, I, glossy)
         ntris = len(I) // 3
-        unique_verts += len(P)
         unique_tris += ntris
-        raw_p, raw_n, raw_u, raw_c, raw_i = P.tobytes(), N.tobytes(), U.tobytes(), C.tobytes(), I.tobytes()
-        geometry_bytes += len(raw_p) + len(raw_n) + len(raw_u) + len(raw_c) + len(raw_i)
-        bv_p = append_bytes(raw_p, target=34962)
-        bv_n = append_bytes(raw_n, target=34962)
-        bv_u = append_bytes(raw_u, target=34962)
-        bv_c = append_bytes(raw_c, target=34962)
-        bv_i = append_bytes(raw_i, target=34963)
-        acc_p = len(accessors)
-        accessors.append({
-            "bufferView": bv_p, "componentType": 5126, "count": len(P), "type": "VEC3",
-            "min": P.min(axis=0).tolist(), "max": P.max(axis=0).tolist(),
-        })
-        acc_n = len(accessors); accessors.append({"bufferView": bv_n, "componentType": 5126, "count": len(N), "type": "VEC3"})
-        acc_u = len(accessors); accessors.append({"bufferView": bv_u, "componentType": 5126, "count": len(U), "type": "VEC2"})
-        acc_c = len(accessors); accessors.append({"bufferView": bv_c, "componentType": 5126, "count": len(C), "type": "VEC4"})
-        acc_i = len(accessors); accessors.append({"bufferView": bv_i, "componentType": 5125, "count": len(I), "type": "SCALAR"})
+        prims = []
+        # Never split a geometrically-displaced mesh into multiple u16 primitives (an artificial split seam
+        # creates open boundaries across which conformal height displacement can pull apart!).
+        chunks = [(P, N, U, C, I)] if has_disp else _split_u16(P, N, U, C, I)
+        for p, n, u, c, i in chunks:
+            unique_verts += len(p)
+            raw_n, n_type, n_stride = _pack_normals(n, glossy)
+            raw_c, c_type = _pack_colours(c)
+            use_u32 = (len(p) >= 65535) or (int(i.max()) >= 65535 if len(i) else False)
+            i_raw = i.astype(np.uint32).tobytes() if use_u32 else i.astype(np.uint16).tobytes()
+            i_ctype = 5125 if use_u32 else 5123
+            raws = (p.tobytes(), raw_n, u.tobytes(), raw_c, i_raw)
+            geometry_bytes += sum(len(r) for r in raws)
+            first = len(accessors)
+            accessors.append({
+                "bufferView": append_bytes(raws[0], target=34962), "componentType": 5126, "count": len(p), "type": "VEC3",
+                "min": p.min(axis=0).tolist(), "max": p.max(axis=0).tolist(),
+            })
+            accessors.append({"bufferView": append_bytes(raws[1], target=34962, stride=n_stride), "componentType": n_type, "normalized": True, "count": len(p), "type": "VEC3"})
+            accessors.append({"bufferView": append_bytes(raws[2], target=34962), "componentType": 5126, "count": len(p), "type": "VEC2"})
+            accessors.append({"bufferView": append_bytes(raws[3], target=34962), "componentType": c_type, "count": len(p), "type": "VEC4", **({} if c_type == 5126 else {"normalized": True})})
+            accessors.append({"bufferView": append_bytes(raws[4], target=34963), "componentType": i_ctype, "count": len(i), "type": "SCALAR"})
+            prims.append({
+                "attributes": {"POSITION": first, "NORMAL": first + 1, "TEXCOORD_0": first + 2, "COLOR_0": first + 3},
+                "indices": first + 4,
+                "material": mapped_mat,
+            })
         m_idx = len(gltf_meshes)
-        gltf_meshes.append({
-            "name": mb.name,
-            "primitives": [{
-                "attributes": {"POSITION": acc_p, "NORMAL": acc_n, "TEXCOORD_0": acc_u, "COLOR_0": acc_c},
-                "indices": acc_i,
-                "material": mb.mat_idx,
-            }],
-        })
+        gltf_meshes.append({"name": mb.name, "primitives": prims})
+        if trans is None:
+            shared_geometry[id(mb)] = (prims, ntris)
         return m_idx, ntris, trans
 
     for mb in builders:
@@ -289,7 +572,12 @@ def write_glb(
             gltf_nodes.append(nd)
 
     proto_mesh_ids, proto_tris = [], []
-    for pb in proto_builders:
+    used_proto_set = {pi for pi, _, _, _ in instanced_nodes}
+    for pi_idx, pb in enumerate(proto_builders):
+        if pi_idx not in used_proto_set:
+            proto_mesh_ids.append(None)
+            proto_tris.append(0)
+            continue
         m_idx, nt, _ = emit_mesh(pb)
         proto_mesh_ids.append(m_idx)
         proto_tris.append(nt)
@@ -300,11 +588,18 @@ def write_glb(
         if m_idx is None:
             continue
         s_vec = list(scl) if isinstance(scl, (tuple, list)) else [float(scl), float(scl), float(scl)]
-        gltf_nodes.append({"mesh": m_idx, "translation": trans, "rotation": rot, "scale": s_vec})
+        # 0.1 mm positions and 1e-6 quaternions: full float64 decimals would only bloat the JSON chunk by megabytes
+        gltf_nodes.append({
+            "mesh": m_idx,
+            # 1 mm, 0.01 deg and 0.1 % are below a pixel in every view; more digits cost ~0.7 MB of JSON per forest
+            "translation": [round(float(c), 3) for c in trans],
+            "rotation": [round(float(c), 4) for c in rot],
+            "scale": [round(float(c), 3) for c in s_vec],
+        })
         inst_eff += proto_tris[proto_i]
 
-    ext_used: set[str] = set()
-    for m in materials:
+    ext_used: set[str] = {"KHR_mesh_quantization"} if gltf_meshes else set()  # integer normals
+    for m in materials_out:
         for ext_k in m.get("extensions", {}).keys():
             ext_used.add(ext_k)
 
@@ -314,7 +609,7 @@ def write_glb(
         "scenes": [{"name": "SimulatureWorld", "nodes": list(range(len(gltf_nodes)))}],
         "nodes": gltf_nodes,
         "meshes": gltf_meshes,
-        "materials": materials,
+        "materials": materials_out,
         "textures": gltf_textures,
         "images": gltf_images,
         "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}],
@@ -324,6 +619,8 @@ def write_glb(
     }
     if ext_used:
         gltf["extensionsUsed"] = sorted(ext_used)
+    if "KHR_mesh_quantization" in ext_used:
+        gltf["extensionsRequired"] = ["KHR_mesh_quantization"]
     json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     json_bytes += b" " * ((4 - (len(json_bytes) % 4)) % 4)
     bin_blob = b"".join(bin_chunks)
@@ -345,7 +642,7 @@ def write_glb(
         for prim in gltf_meshes[mi].get("primitives", []):
             primitive_instances += 1
             mat_i = prim.get("material")
-            amode = materials[mat_i].get("alphaMode") if (mat_i is not None and 0 <= mat_i < len(materials)) else None
+            amode = materials_out[mat_i].get("alphaMode") if (mat_i is not None and 0 <= mat_i < len(materials_out)) else None
             if amode == "MASK":
                 masked_primitive_instances += 1
             else:
@@ -394,15 +691,23 @@ class WorldLightPreset:
     fog_density: float = 0.0024
 
 
+# The engine integrates fog only above a density of 0.004: every preset stays over it, or distance has no haze at all.
+# Scenic rigs keep the sun at 14-22 deg: raking light models relief, and the sky (`SKY_ENV_INTENSITY`) only fills shadows.
 WORLD_LIGHTS: dict[str, WorldLightPreset] = {
-    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.74,0.40,0.54", 128000.0, "1.00,0.90,0.76", 0.36, 1.62, 1.08, "agx", 1.06, 1.02, 0.0024),
-    "clear_day":        WorldLightPreset("clear_day",        "0.42,0.76,0.49",  124000.0, "1.00,0.97,0.93", 0.24, 1.40, 0.82, "agx", 1.05, 1.02, 0.0020),
-    "desert_sun":       WorldLightPreset("desert_sun",       "-0.76,0.42,0.49", 132000.0, "1.00,0.92,0.80", 0.22, 1.35, 0.78, "agx", 1.06, 1.00, 0.0022),
-    "tropical_canopy":  WorldLightPreset("tropical_canopy",  "0.26,0.84,0.47",  122000.0, "1.00,0.96,0.89", 0.36, 1.48, 1.08, "agx", 1.05, 1.03, 0.0038),
-    "pnw_dappled":      WorldLightPreset("pnw_dappled",      "-0.58,0.48,0.66", 118000.0, "1.00,0.95,0.88", 0.42, 1.55, 1.12, "agx", 1.05, 1.02, 0.0040),
-    "arctic_low":       WorldLightPreset("arctic_low",       "-0.78,0.28,0.56",  92000.0, "0.94,0.96,1.00", 0.30, 1.30, 0.52, "agx", 1.05, 1.02, 0.0030),
-    "winter_crisp":     WorldLightPreset("winter_crisp",     "-0.60,0.42,0.68", 100000.0, "0.95,0.96,1.00", 0.26, 1.30, 0.52, "agx", 1.05, 1.02, 0.0026),
-    "autumn_gold":      WorldLightPreset("autumn_gold",      "-0.76,0.34,0.55", 118000.0, "1.00,0.80,0.58", 0.28, 1.35, 0.92, "agx", 1.06, 1.04, 0.0026),
+    "golden_afternoon": WorldLightPreset("golden_afternoon", "-0.76,0.37,0.54", 172000.0, "1.00,0.86,0.68", 0.34, 1.62, 1.14, "agx", 1.12, 1.04, 0.0050),
+    "clear_day":        WorldLightPreset("clear_day",        "0.58,0.50,0.56",  160000.0, "1.00,0.93,0.83", 0.26, 1.34, 0.98, "agx", 1.12, 1.04, 0.0043),
+    "desert_sun":       WorldLightPreset("desert_sun",       "-0.78,0.36,0.50", 174000.0, "1.00,0.89,0.73", 0.20, 1.30, 0.84, "agx", 1.12, 1.03, 0.0042),
+    "tropical_canopy":  WorldLightPreset("tropical_canopy",  "0.50,0.56,0.54",  160000.0, "1.00,0.93,0.81", 0.38, 1.44, 0.98, "agx", 1.11, 1.03, 0.0062),
+    "pnw_dappled":      WorldLightPreset("pnw_dappled",      "-0.62,0.38,0.65", 170000.0, "1.00,0.90,0.77", 0.44, 1.50, 1.34, "agx", 1.10, 1.02, 0.0078),
+    "arctic_low":       WorldLightPreset("arctic_low",       "-0.80,0.24,0.55", 145000.0, "1.00,0.90,0.77", 0.30, 1.30, 0.50, "agx", 1.10, 1.00, 0.0047),
+    "winter_crisp":     WorldLightPreset("winter_crisp",     "-0.64,0.33,0.68", 148000.0, "1.00,0.92,0.82", 0.26, 1.30, 0.60, "agx", 1.10, 1.00, 0.0044),
+    "autumn_gold":      WorldLightPreset("autumn_gold",      "-0.78,0.29,0.54", 162000.0, "1.00,0.81,0.60", 0.28, 1.33, 0.86, "agx", 1.12, 1.03, 0.0052),
+}
+
+# Radiance scale of the sky dome (`--env-intensity`) per rig: about a third less than an overcast fill
+SKY_ENV_INTENSITY: dict[str, float] = {
+    "golden_afternoon": 9600.0, "clear_day": 9200.0, "desert_sun": 8800.0, "tropical_canopy": 10400.0,
+    "pnw_dappled": 10600.0, "winter_crisp": 8400.0, "arctic_low": 8200.0, "autumn_gold": 9400.0,
 }
 
 
@@ -412,14 +717,130 @@ def find_engine_exe() -> Path:
         return Path(env_p)
     sim_root = Path(__file__).resolve().parents[2]
     parent = sim_root.parent
+    # Upstream first: the copy in cybrvybe-isla is older and opens the aperture of `--dof` without shortening the shutter,
+    # which overexposes the shot by a factor of about 30
     for cand in (
-        parent / "cybrvybe-isla" / "build-fast" / "cybrvybe_engine.exe",
         parent / "cybrvybe-engine" / "build-fast" / "cybrvybe_engine.exe",
         parent / "cybrvybe-engine" / "build" / "Release" / "cybrvybe_engine.exe",
+        parent / "cybrvybe-isla" / "build-fast" / "cybrvybe_engine.exe",
     ):
         if cand.is_file():
             return cand
     raise FileNotFoundError("cybrvybe_engine.exe not found (set CYBRVYBE_ENGINE_EXE).")
+
+
+class ReferenceDaemonSession:
+    """Persistent `--daemon --reference` Vulkan path-tracer session.
+
+    Loads a GLB once into Vulkan BLAS/TLAS and handles multiple `daylight`, `cam`, and `png` commands
+    interactively without paying GLB import, PNG decode, or BVH build overhead between shots.
+    """
+
+    def __init__(
+        self,
+        glb_path: Path,
+        light: WorldLightPreset,
+        *,
+        width: int,
+        height: int,
+        env_map_path: Path,
+        env_intensity: float,
+        exe: Path | None = None,
+    ) -> None:
+        self.glb_path = Path(glb_path)
+        self.light = light
+        self.width = int(width)
+        self.height = int(height)
+        self.env_map_path = Path(env_map_path)
+        self.env_intensity = float(env_intensity)
+        self.exe = exe or find_engine_exe()
+        self.proc: subprocess.Popen[str] | None = None
+        self.startup_s: float = 0.0
+
+    def __enter__(self) -> ReferenceDaemonSession:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def start(self) -> None:
+        if self.proc is not None:
+            return
+        t0 = time.perf_counter()
+        cmd = [
+            str(self.exe), "--daemon", "--reference", "--gltf", str(self.glb_path.resolve()),
+            "--width", str(self.width), "--height", str(self.height),
+            "--sun-dir", self.light.sun_dir, "--sun-intensity", str(self.light.sun_intensity),
+            "--sun-color", self.light.sun_color, "--cloud-cover", "0.0",
+            "--sky-exposure", str(self.light.sky_exposure), "--exp-comp", str(self.light.exp_comp),
+            "--tone-mapper", self.light.tone_mapper, "--contrast", str(self.light.contrast),
+            "--saturation", str(self.light.saturation),
+            "--env-map", str(self.env_map_path.resolve()), "--env-intensity", f"{self.env_intensity:.1f}",
+        ]
+        if self.light.fog_density > 0.0:
+            cmd.extend(["--fog", str(self.light.fog_density)])
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            cwd=str(self.exe.parent),
+        )
+        # Issue a cheap daylight no-op to block until GLB import & BLAS/TLAS build finish
+        self._send(f"daylight {self.env_intensity:.1f} {self.light.sun_intensity:.1f} 0.000", "OK daylight")
+        self.startup_s = time.perf_counter() - t0
+
+    def _send(self, line: str, expect_prefix: str) -> str:
+        assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        logs: list[str] = []
+        while True:
+            out = self.proc.stdout.readline()
+            if not out:
+                err_tail = self.proc.stderr.read()[-1500:] if self.proc.stderr else ""
+                raise RuntimeError(f"Daemon exited unexpectedly during '{line}'.\nstdout={logs[-10:]}\nstderr={err_tail}")
+            s = out.strip()
+            logs.append(s)
+            if s.startswith(expect_prefix):
+                return s
+            if s.startswith("ERR "):
+                raise RuntimeError(f"Daemon error on '{line}': {s}")
+
+    def set_daylight(self, env_intensity: float, sun_intensity: float, cloud_cover: float = 0.0) -> str:
+        self.env_intensity = float(env_intensity)
+        return self._send(f"daylight {float(env_intensity):.1f} {float(sun_intensity):.1f} {float(cloud_cover):.3f}", "OK daylight")
+
+    def render_shot(
+        self,
+        pos: list[float] | tuple[float, float, float],
+        tgt: list[float] | tuple[float, float, float],
+        focal_mm: float,
+        out_path: Path,
+        spp: int,
+    ) -> float:
+        t0 = time.perf_counter()
+        out_p = Path(out_path).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        self._send(f"cam {pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f} {tgt[0]:.3f},{tgt[1]:.3f},{tgt[2]:.3f} {float(focal_mm):.2f}", "OK cam")
+        self._send(f"png {out_p} {int(spp)}", "OK png")
+        return time.perf_counter() - t0
+
+    def close(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            if self.proc.stdin and not self.proc.stdin.closed:
+                self.proc.stdin.write("quit\n")
+                self.proc.stdin.flush()
+            self.proc.wait(timeout=10.0)
+        except Exception:
+            self.proc.kill()
+        finally:
+            self.proc = None
 
 
 def run_world_rt_shots(
@@ -430,42 +851,58 @@ def run_world_rt_shots(
     width: int = 1024,
     height: int = 640,
     exe: Path | None = None,
+    env_map_path: Path | None = None,
+    env_intensity: float | None = None,
 ) -> None:
+    """Render `shots` of one world: tuples `(key, pos, target, focal_mm, png, spp, weather[, cloud_cover[, dof_fstop[, exposure_gain]]])`.
+
+    The daemon has no command for the aperture, but every `cam` keeps the f-number it was started with and focuses on its
+    target. Shots are therefore grouped by `dof_fstop`, in order of first appearance, with one engine session per group;
+    without an f-number everything is in focus. The engine scales the shutter with the aperture, so exposure stays equal.
+    `exposure_gain` multiplies the exposure of the rig for one shot, as a photographer opens up inside a forest; it too is fixed
+    per session."""
     exe = exe or find_engine_exe()
     t0 = time.perf_counter()
-    lines: list[str] = []
+    use_env_hdr = env_map_path is not None and Path(env_map_path).is_file()
+    # The HDR already holds its clouds. Any cover above zero makes the engine draw its hash-noise layer over it, which has
+    # straight cliffs across the sky, and dims the sun by the same factor.
+    cloud_cover = 0.0 if use_env_hdr else light.cloud_cover
+    sessions: dict[tuple[float | None, float], list[str]] = {}
     for shot in shots:
-        if len(shot) >= 8:
-            _key, pos, tgt, focal, out_p, spp, wcmd, cloud_ovr = shot[:8]
-        else:
-            _key, pos, tgt, focal, out_p, spp, wcmd = shot[:7]
-            cloud_ovr = None
+        _key, pos, tgt, focal, out_p, spp, wcmd, cloud_ovr, fstop, gain = (*shot, None, None, None)[:10]
+        lines = sessions.setdefault((None if fstop is None else float(fstop), 1.0 if gain is None else float(gain)), [])
         out_p.parent.mkdir(parents=True, exist_ok=True)
         if wcmd:
             lines.append(wcmd)
-        if cloud_ovr is not None:
+        if (not use_env_hdr) and (cloud_ovr is not None):
             lines.append(f"daylight 1.0 {light.sun_intensity:.1f} {float(cloud_ovr):.3f}")
         lines.append(f"cam {pos[0]:.3f},{pos[1]:.3f},{pos[2]:.3f} {tgt[0]:.3f},{tgt[1]:.3f},{tgt[2]:.3f} {focal:.1f}")
         lines.append(f"png {out_p} {spp}")
-        if cloud_ovr is not None:
+        if (not use_env_hdr) and (cloud_ovr is not None):
             lines.append(f"daylight 1.0 {light.sun_intensity:.1f} {light.cloud_cover:.3f}")
         if wcmd:
             lines.append("weather 0 0 0")
-    lines.append("quit")
     cmd = [
         str(exe), "--daemon", "--gltf", str(glb_path),
         "--width", str(width), "--height", str(height),
         "--sun-dir", light.sun_dir, "--sun-intensity", str(light.sun_intensity),
-        "--sun-color", light.sun_color, "--cloud-cover", str(light.cloud_cover),
-        "--sky-exposure", str(light.sky_exposure), "--exp-comp", str(light.exp_comp),
+        "--sun-color", light.sun_color, "--cloud-cover", str(cloud_cover),
+        "--sky-exposure", str(light.sky_exposure),
         "--tone-mapper", light.tone_mapper, "--contrast", str(light.contrast),
         "--saturation", str(light.saturation),
     ]
+    if use_env_hdr:
+        cmd.extend(["--env-map", str(Path(env_map_path).resolve())])
+        if env_intensity is not None:
+            cmd.extend(["--env-intensity", f"{float(env_intensity):.1f}"])
     if light.fog_density > 0.0:
         cmd.extend(["--fog", str(light.fog_density)])
-    proc = subprocess.run(cmd, input="\n".join(lines) + "\n", text=True, capture_output=True, cwd=str(exe.parent))
-    if proc.returncode != 0:
-        raise RuntimeError(f"World RT pass '{light.key}' failed:\n{proc.stderr[-1500:]}\n{proc.stdout[-1500:]}")
+    for (fstop, gain), lines in sessions.items():
+        lens = ["--exp-comp", str(round(light.exp_comp * gain, 3))]
+        lens += [] if fstop is None else ["--dof", "--fstop", f"{fstop:g}"]
+        proc = subprocess.run([*cmd, *lens], input="\n".join([*lines, "quit"]) + "\n", text=True, capture_output=True, cwd=str(exe.parent))
+        if proc.returncode != 0:
+            raise RuntimeError(f"World RT pass '{light.key}' failed:\n{proc.stderr[-1500:]}\n{proc.stdout[-1500:]}")
     print(f"  [World RT '{light.key}'] Captured {len(shots)} views ({width}x{height}) in {time.perf_counter() - t0:.2f}s")
 
 

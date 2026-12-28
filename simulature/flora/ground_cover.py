@@ -82,60 +82,87 @@ def _append_curved_grass_tussock(
     h_lo: float,
     h_hi: float,
     dry_frac: float,
-    base_rad_max: float = 0.036,
+    base_rad_max: float = 0.042,
 ) -> int:
-    """Append one compact rooted tussock of graceful 3-segment curved grass blades (7V / 5T each)."""
-    peak_s = math.sin(math.pi * 0.62)
+    """Append one natural multi-species meadow tussock (graceful 4-segment arching blades, curled basal thatch & seed culms)."""
+    lean_az = float(rng.uniform(0.0, 2.0 * math.pi))
+    lean_mag = float(rng.uniform(0.14, 0.34))
+    lean_x, lean_z = math.cos(lean_az) * lean_mag, math.sin(lean_az) * lean_mag
     for bi in range(n_blades):
-        az = bi * (2.0 * math.pi / float(max(n_blades, 1))) + float(rng.uniform(-0.32, 0.32))
+        az = bi * (2.0 * math.pi / float(max(n_blades, 1))) + float(rng.uniform(-0.52, 0.52))
         rad = float(rng.uniform(0.0, base_rad_max))
         bx = cx + math.cos(az) * rad
         bz = cz + math.sin(az) * rad
-        b_dir_x, b_dir_z = math.cos(az), math.sin(az)
+        dx_raw, dz_raw = math.cos(az) + lean_x, math.sin(az) + lean_z
+        dn = max(math.hypot(dx_raw, dz_raw), 1e-5)
+        b_dir_x, b_dir_z = dx_raw / dn, dz_raw / dn
         side_x, side_z = -b_dir_z, b_dir_x
 
-        bh = float(rng.uniform(h_lo, h_hi))
-        reach = bh * float(rng.uniform(0.45, 0.92))
-        bw0 = float(rng.uniform(0.0042, 0.0068))
-        twist = float(rng.uniform(-0.018, 0.018))
-        is_dry = float(rng.random()) < dry_frac
-        sh = float(rng.uniform(0.76, 1.24))
-        if is_dry:
-            # Sun-cured warm golden Sierra fescue straw (calibrated for grass_blade_cuticle lin [0.168, 0.230, 0.072])
-            c_rt = [0.82 * sh * tr, 0.64 * sh * tg, 0.56 * sh * tb, 1.0]
-            c_tp = [1.55 * sh * tr, 1.18 * sh * tg, 0.92 * sh * tb, 1.0]
+        # Multi-species natural meadow mix: low curled dead basal thatch (20%), arching sedge/fescue (66%), tall seed culms (14%)
+        role_r = float(rng.random())
+        is_thatch = role_r < 0.20
+        is_culm = role_r > 0.86
+        if is_thatch:
+            bh = float(rng.uniform(h_lo * 0.32, h_lo * 0.72))
+            reach = bh * float(rng.uniform(1.35, 2.15))
+            bw0 = float(rng.uniform(0.0022, 0.0038))
+            droop_k = float(rng.uniform(0.82, 1.15))
+        elif is_culm:
+            bh = float(rng.uniform(h_hi * 0.95, h_hi * 1.48))
+            reach = bh * float(rng.uniform(0.42, 0.78))
+            bw0 = float(rng.uniform(0.0018, 0.0030))
+            droop_k = float(rng.uniform(0.45, 0.78))
         else:
-            # Muted olive-sage cool-season meadow grass
-            c_rt = [0.54 * sh * tr, 0.68 * sh * tg, 0.54 * sh * tb, 1.0]
-            c_tp = [0.96 * sh * tr, 1.08 * sh * tg, 0.88 * sh * tb, 1.0]
+            bh = float(rng.uniform(h_lo * 0.65, h_hi * 1.15))
+            reach = bh * float(rng.uniform(0.68, 1.42))
+            bw0 = float(rng.uniform(0.0024, 0.0052))
+            droop_k = float(rng.uniform(0.55, 0.98))
 
-        for ti, t in enumerate((0.0, 0.36, 0.72)):
-            r_cur = reach * (t ** 1.32)
-            # Rooted at -0.015 m, arching naturally up to bh near t=0.62..0.78 then curling gently outward
-            y_cur = -0.015 + (bh + 0.015) * (math.sin(t * math.pi * 0.62) / peak_s)
-            w_cur = bw0 * (1.0 - 0.58 * t)
-            tw = twist * t
+        twist = float(rng.uniform(-0.042, 0.042))
+        is_dry = is_thatch or (float(rng.random()) < dry_frac)
+        is_kinked = (not is_culm) and (float(rng.random()) < 0.26)
+        has_brown_tip = (not is_dry) and (float(rng.random()) < 0.38)
+        sh = float(rng.uniform(0.70, 1.24))
+        if is_dry:
+            # Deep shaded basal ochre-brown thatch -> sun-cured golden meadow straw tips
+            c_rt = [0.46 * sh * tr, 0.34 * sh * tg, 0.28 * sh * tb, 1.0]
+            c_tp = [1.46 * sh * tr, 1.12 * sh * tg, 0.84 * sh * tb, 1.0]
+        elif is_culm:
+            c_rt = [0.42 * sh * tr, 0.50 * sh * tg, 0.36 * sh * tb, 1.0]
+            c_tp = [1.38 * sh * tr, 1.16 * sh * tg, 0.78 * sh * tb, 1.0]
+        else:
+            # Soil-darkened lower root sheath grading into rich olive-emerald blade (breaks flat uniform green!)
+            c_rt = [0.36 * sh * tr, 0.44 * sh * tg, 0.32 * sh * tb, 1.0]
+            c_tp = [1.18 * sh * tr, 0.94 * sh * tg, 0.62 * sh * tb, 1.0] if has_brown_tip else [0.92 * sh * tr, 1.08 * sh * tg, 0.84 * sh * tb, 1.0]
+
+        # Graceful 4-segment parabolic arch (9 verts, 7 tris per blade -> silky curving natural meadow silhouette!)
+        for ti, t in enumerate((0.0, 0.28, 0.58, 0.82)):
+            r_cur = reach * (0.22 * t + 0.78 * (t ** 1.42))
+            kink_drop = (0.34 * bh if (is_kinked and ti >= 2) else 0.0)
+            y_cur = -0.015 + (bh + 0.015) * (1.38 * t - droop_k * (t ** 2.05)) - kink_drop
+            # Subtle nodding seed-head swell near top of tall culms
+            w_cur = (bw0 * 1.95 if (is_culm and ti == 3) else bw0 * (1.0 - 0.64 * t))
+            tw = twist * (t ** 1.2)
             px_c = bx + b_dir_x * r_cur + side_x * tw
             pz_c = bz + b_dir_z * r_cur + side_z * tw
-            c_cur = [c_rt[k] + (c_tp[k] - c_rt[k]) * t for k in range(3)] + [1.0]
+            c_cur = [c_rt[k] + (c_tp[k] - c_rt[k]) * (t ** 0.85) for k in range(3)] + [1.0]
             P_l.append([px_c - side_x * w_cur, y_cur, pz_c - side_z * w_cur])
             P_l.append([px_c + side_x * w_cur, y_cur, pz_c + side_z * w_cur])
             U_l.append([0.0, t])
             U_l.append([1.0, t])
             C_l.append(c_cur)
             C_l.append(c_cur)
-        # Terminal sharp blade tip (7th vertex)
-        tip_y = -0.015 + (bh + 0.015) * (math.sin(math.pi * 0.62) / peak_s) * 0.88
+        tip_y = -0.015 + (bh + 0.015) * max(0.08, 1.38 - droop_k) * (0.38 if is_kinked else 0.78)
         P_l.append([bx + b_dir_x * reach + side_x * twist, tip_y, bz + b_dir_z * reach + side_z * twist])
         U_l.append([0.5, 1.0])
         C_l.append(c_tp)
-        # Right-handed outward winding matching skyward +Y normals: 2 quads + 1 tip tri = 5 tris
         I_l.extend([
             v_off + 0, v_off + 1, v_off + 2, v_off + 1, v_off + 3, v_off + 2,
             v_off + 2, v_off + 3, v_off + 4, v_off + 3, v_off + 5, v_off + 4,
-            v_off + 4, v_off + 5, v_off + 6,
+            v_off + 4, v_off + 5, v_off + 6, v_off + 5, v_off + 7, v_off + 6,
+            v_off + 6, v_off + 7, v_off + 8,
         ])
-        v_off += 7
+        v_off += 9
     return v_off
 
 
@@ -821,4 +848,132 @@ def compile_adaptive_ground_placement(
             _visit(tier + 1, cx, cz, pyaw + float(rng.uniform(-0.6, 0.6)))
 
     _visit(0, x, z, yaw)
+    return out
+
+
+def build_3d_fallen_leaf_carpet_variants(
+    n_variants: int = 4,
+    seed: int = 860,
+    patch_radius_m: float = 0.52,
+    n_leaves_per_patch: int = 28,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Build 3D curved, twisted, overlapping fallen broadleaf & bark-flake patches (`pos, nrm, uv, col, idx`).
+
+    Reuses `mat_terrain` (or bark/leaf material) with zero extra image MB to break up flat 2D forest-floor litter!
+    """
+    out: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    # Rich natural woodland decay tones: damp dark umber, weathered oak chestnut, muted russet & olive-brown
+    palette = np.array([
+        [0.42, 0.30, 0.18],
+        [0.58, 0.38, 0.20],
+        [0.72, 0.48, 0.24],
+        [0.84, 0.58, 0.28],
+        [0.52, 0.44, 0.24],
+        [0.34, 0.25, 0.16],
+    ], dtype=np.float32)
+    for vi in range(n_variants):
+        rng = np.random.default_rng(seed + vi * 37)
+        P_l, U_l, C_l, I_l = [], [], [], []
+        v_off = 0
+        for li in range(n_leaves_per_patch):
+            # Clumped distribution inside patch disc
+            rr = patch_radius_m * (float(rng.random()) ** 0.62)
+            az = float(rng.uniform(0.0, 2.0 * math.pi))
+            cx, cz = rr * math.cos(az), rr * math.sin(az)
+            yaw = float(rng.uniform(0.0, 2.0 * math.pi))
+            ca, sa = math.cos(yaw), math.sin(yaw)
+            llen = float(rng.uniform(0.055, 0.125))
+            lwid = llen * float(rng.uniform(0.42, 0.78))
+            curl_h = float(rng.uniform(0.008, 0.026))
+            y0 = 0.004 + float(rng.uniform(0.0, 0.016))
+            # 6-vertex curled diamond/ovate 3D fallen leaf (4 tris, curled edges catching raking sun!)
+            base_c = palette[int(rng.integers(0, len(palette)))] * float(rng.uniform(0.80, 1.18))
+            u0, v0 = float(rng.uniform(0.0, 0.85)), float(rng.uniform(0.0, 0.85))
+            loc = [
+                (-0.50 * llen, curl_h * 0.85,  0.00 * lwid, u0,        v0 + 0.06),  # stem tip curled up
+                (-0.10 * llen, curl_h * 0.25, -0.50 * lwid, u0 + 0.05, v0),         # left lobe curled
+                (-0.10 * llen, 0.00,           0.00 * lwid, u0 + 0.05, v0 + 0.06),  # center midrib resting
+                (-0.10 * llen, curl_h * 0.30,  0.50 * lwid, u0 + 0.05, v0 + 0.12),  # right lobe curled
+                ( 0.22 * llen, curl_h * 0.45, -0.34 * lwid, u0 + 0.10, v0 + 0.02),  # upper left
+                ( 0.22 * llen, curl_h * 0.48,  0.34 * lwid, u0 + 0.10, v0 + 0.10),  # upper right
+                ( 0.52 * llen, curl_h * 1.05,  0.00 * lwid, u0 + 0.14, v0 + 0.06),  # apex curled up
+            ]
+            for lx, ly, lz, uu, vv in loc:
+                wx = cx + lx * ca - lz * sa
+                wz = cz + lx * sa + lz * ca
+                P_l.append([wx, y0 + ly, wz])
+                U_l.append([uu, vv])
+                # Slight rim highlight on curled edges, darker center contact AO
+                sh = 0.78 + 0.34 * (ly / max(curl_h, 1e-4))
+                C_l.append([float(np.clip(base_c[0] * sh, 0.12, 1.08)), float(np.clip(base_c[1] * sh, 0.10, 1.04)), float(np.clip(base_c[2] * sh, 0.08, 0.98)), 1.0])
+            I_l.extend([
+                v_off + 0, v_off + 2, v_off + 1,
+                v_off + 0, v_off + 3, v_off + 2,
+                v_off + 1, v_off + 2, v_off + 4,
+                v_off + 2, v_off + 5, v_off + 4,
+                v_off + 2, v_off + 3, v_off + 5,
+                v_off + 4, v_off + 5, v_off + 6,
+            ])
+            v_off += 7
+        P = np.asarray(P_l, np.float32)
+        I = np.asarray(I_l, np.uint32)
+        N = _smooth_normals(P, I)
+        out.append((P, N, np.asarray(U_l, np.float32), np.asarray(C_l, np.float32), I))
+    return out
+
+
+def build_3d_moss_cushion_variants(
+    n_variants: int = 4,
+    seed: int = 870,
+    radius_m: float = 0.42,
+    height_m: float = 0.14,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Build plush, organic 3D hemispherical bryophyte moss pillow cushions (`pos, nrm, uv, col, idx`).
+
+    Designed to hug tree root collars, nurse logs, and moist riparian boulders in PNW, Yosemite, and Tropical biomes.
+    """
+    out: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for vi in range(n_variants):
+        rng = np.random.default_rng(seed + vi * 53)
+        ph = rng.uniform(0.0, 6.283, 6).astype(np.float32)
+        nr, ns = 5, 14
+        P_l, U_l, C_l, I_l = [], [], [], []
+        # Center apex vertex
+        P_l.append([0.0, height_m * float(rng.uniform(0.88, 1.15)), 0.0])
+        U_l.append([0.5, 0.5])
+        C_l.append([0.62, 0.78, 0.34, 1.0])
+        for ri in range(1, nr + 1):
+            fr = ri / float(nr)
+            dome_y = height_m * math.cos(fr * math.pi * 0.52) - (0.025 if ri == nr else 0.0)
+            for si in range(ns):
+                a = (si / float(ns)) * 2.0 * math.pi
+                lobe = 1.0 + 0.24 * math.sin(a * 3.0 + ph[0]) + 0.14 * math.cos(a * 5.0 + ph[1])
+                rad = radius_m * fr * lobe
+                px, pz = rad * math.cos(a), rad * math.sin(a)
+                bump = 0.028 * math.sin(px * 11.0 + ph[2]) * math.cos(pz * 11.0 + ph[3]) * (1.0 - fr * 0.6)
+                py = dome_y + bump
+                P_l.append([px, py, pz])
+                U_l.append([0.5 + px / (radius_m * 1.4), 0.5 + pz / (radius_m * 1.4)])
+                # Rich deep emerald-olive moss pillow shading (darker tucked edge, luminous sunlit chartreuse crown)
+                top_f = max(0.0, 1.0 - fr * 0.75)
+                C_l.append([
+                    0.34 + 0.28 * top_f + 0.06 * math.sin(a * 4.0 + ph[4]),
+                    0.48 + 0.32 * top_f + 0.06 * math.cos(a * 3.0 + ph[5]),
+                    0.20 + 0.14 * top_f,
+                    1.0,
+                ])
+        # Center fan (upward +Y winding)
+        for si in range(ns):
+            sn = (si + 1) % ns
+            I_l.extend([0, 1 + sn, 1 + si])
+        for ri in range(1, nr):
+            b0 = 1 + (ri - 1) * ns
+            b1 = 1 + ri * ns
+            for si in range(ns):
+                sn = (si + 1) % ns
+                I_l.extend([b0 + si, b0 + sn, b1 + sn, b0 + si, b1 + sn, b1 + si])
+        P = np.asarray(P_l, np.float32)
+        I = np.asarray(I_l, np.uint32)
+        N = _smooth_normals(P, I)
+        out.append((P, N, np.asarray(U_l, np.float32), np.asarray(C_l, np.float32), I))
     return out

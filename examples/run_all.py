@@ -1,4 +1,4 @@
-"""Run Simulature standalone module examples (`01`..`09`, plus optional `--with-3d` for `10`..`15`)."""
+"""Run Simulature standalone module examples (`01`..`09`, plus optional `--with-3d` for `10`..`19`)."""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +35,7 @@ SCRIPTS_3D_RT = [
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run Simulature standalone module examples")
-    ap.add_argument("--with-3d", action="store_true", help="Also run Vulkan 1.3 Hardware RT 3D examples (10..15)")
+    ap.add_argument("--with-3d", action="store_true", help="Also run Vulkan 1.3 Hardware RT 3D examples (10..19)")
     ap.add_argument("--pause", action="store_true", help="Wait for Enter before exiting")
     args = ap.parse_args()
 

@@ -102,7 +102,7 @@ def build_inverse_relighting_glb(glb_path: Path, export_res: int = 1024) -> None
             wet_dir = tmp / f"fit_{key}_cf"
 
             print(f"  [Inverse {col+1}/4] Fitting '{label}' (archetype={arch}, delight=True)...")
-            res_dry = fit_photo_to_physics(photo_p, dry_dir, fit_res=224, export_res=export_res, steps=110, delight=True, archetype=arch, seed=108 + col * 17)
+            fit_photo_to_physics(photo_p, dry_dir, fit_res=224, export_res=export_res, steps=110, delight=True, archetype=arch, seed=108 + col * 17)
             fit_photo_to_physics(photo_p, wet_dir, fit_res=224, export_res=export_res, steps=110, delight=True, archetype=arch, wetness=cf_wet, char_intensity=cf_char, seed=108 + col * 17)
 
             alb_d = Image.open(dry_dir / "basecolor.png").convert("RGB")

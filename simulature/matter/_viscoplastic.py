@@ -137,7 +137,7 @@ def solve_phase_field_fracture(
     x_ax = (torch.arange(sim_res, device=dev, dtype=torch.float32) + 0.5) / float(sim_res)
     gy, gx = torch.meshgrid(y_ax, x_ax, indexing="ij")
     micro_g = torch.randn((max(8, sim_res // 8), max(8, sim_res // 8)), generator=gen, device=dev)
-    micro_h = F.interpolate(micro_g[None, None], size=(sim_res, sim_res), mode="bicubic", align_corners=False)[0, 0]
+    micro_h = _sample_periodic(micro_g, gx, gy)
     micro_h = micro_h / micro_h.std().clamp_min(1e-4)
     Gc = (Gc_in * (1.0 + 0.06 * micro_h.clamp(-1.8, 1.8))).clamp(0.22, 8.0)
 
@@ -325,9 +325,10 @@ def solve_phase_field_fracture(
 
     res_o = out_res if out_res is not None else sim_res
     if res_o != sim_res:
-        d_out = F.interpolate(d[None, None], size=(res_o, res_o), mode="bicubic", align_corners=False)[0, 0].clamp(0.0, 1.0)
-        p_out = F.interpolate(prim_age[None, None], size=(res_o, res_o), mode="bicubic", align_corners=False)[0, 0].clamp(0.0, 1.0)
-        return d_out, p_out
+        # Toroidal upsampling: edge-clamped interpolation would open a seam in every tileable crack map.
+        a_o = (torch.arange(res_o, device=dev, dtype=torch.float32) + 0.5) / float(res_o)
+        yo, xo = torch.meshgrid(a_o, a_o, indexing="ij")
+        return _sample_periodic(d, xo, yo).clamp(0.0, 1.0), _sample_periodic(prim_age, xo, yo).clamp(0.0, 1.0)
     return d.clamp(0.0, 1.0), prim_age.clamp(0.0, 1.0)
 
 

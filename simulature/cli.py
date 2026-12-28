@@ -19,7 +19,7 @@ from simulature.matter.geology_physics import generate_geology_physics_suite
 from simulature.matter.arch_physics import generate_arch_physics_suite
 from simulature.matter.export_interop import export_pbr_interop
 from simulature.ecology import BIOME_SPECS, simulate_biome_ecology
-from simulature.terrain import generate_biome_terrain, synthesize_terrain_splat_pbr
+from simulature.terrain import synthesize_terrain_splat_pbr
 from simulature.flora import (
     SUPPORTED_BOTANICAL_PLANTS,
     SUPPORTED_TREE_SPECIES,
@@ -203,11 +203,13 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("validate", help="Run quantitative PBR seam/cut/scan validation gates")
 
     args = p.parse_args(argv)
+    if getattr(args, "res", 128) < 128:
+        raise SystemExit("Use --res >= 128")
     if args.cmd == "matter":
         _run_matter(args)
     elif args.cmd == "surfaces":
         if args.suite in ("arch", "all"):
-            generate_surface_suite(args.out)
+            generate_surface_suite(args.out, res=args.res)
         if args.suite in ("geology", "all"):
             generate_geology_soil_suite(args.out, res=args.res)
         if args.suite in ("masonry", "all"):
@@ -218,6 +220,11 @@ def main(argv: list[str] | None = None) -> None:
             generate_arch_physics_suite(args.out, res=args.res)
     elif args.cmd == "biome":
         from PIL import Image
+        from simulature.world.gltf_io import lin_to_srgb_u8
+
+        def _u8(a: np.ndarray) -> np.ndarray:
+            return (np.clip(a, 0.0, 1.0) * 255.0).round().astype(np.uint8)
+
         args.out.mkdir(parents=True, exist_ok=True)
         state = simulate_biome_ecology(args.name, season=args.season, seed=args.seed)
         dx = state.extent_m / float(max(state.height_m.shape[1] - 1, 1))
@@ -226,10 +233,10 @@ def main(argv: list[str] | None = None) -> None:
             tex_res=args.res, biome=args.name, season=args.season,
             snow_mask=state.snow_mask, wildfire_scar=state.wildfire_scar,
         )
-        alb_s = np.power(np.clip(splat["albedo_lin"], 0.0, 1.0), 1.0 / 2.2)
-        Image.fromarray((alb_s * 255).round().astype(np.uint8)).save(args.out / f"{args.name}_albedo.png")
-        Image.fromarray((np.clip(splat["normal_gl"], 0.0, 1.0) * 255).round().astype(np.uint8)).save(args.out / f"{args.name}_normal.png")
-        mr = np.stack([(np.clip(splat["ao"], 0, 1) * 255).astype(np.uint8), (np.clip(splat["roughness"], 0, 1) * 255).astype(np.uint8), np.zeros((args.res, args.res), np.uint8)], -1)
+        Image.fromarray(lin_to_srgb_u8(splat["albedo_lin"])).save(args.out / f"{args.name}_albedo.png")
+        Image.fromarray(_u8(splat["normal_gl"])).save(args.out / f"{args.name}_normal.png")
+        rough = _u8(splat["roughness"])
+        mr = np.stack([_u8(splat["ao"]), rough, np.zeros_like(rough)], axis=-1)
         Image.fromarray(mr).save(args.out / f"{args.name}_mr.png")
         print(json.dumps({"biome": args.name, "season": args.season, "extent_m": state.extent_m, "ecology": state.metrics, "out": str(args.out)}, indent=2))
     elif args.cmd == "flora":
@@ -242,11 +249,15 @@ def main(argv: list[str] | None = None) -> None:
             pm = build_botanical_plant(args.species, seed=args.seed)
             print(json.dumps({"species": pm.species, "parts": len(pm.parts), "total_tris": sum(len(p[5]) // 3 for p in pm.parts)}, indent=2))
     elif args.cmd == "weather":
-        yy, xx = np.meshgrid(np.linspace(-10.0, 10.0, 256), np.linspace(-10.0, 10.0, 256), indexing="ij")
+        ax_m = np.linspace(-10.0, 10.0, 256)  # 20 m demo slope
+        yy, xx = np.meshgrid(ax_m, ax_m, indexing="ij")
         h_demo = (0.12 * yy + 0.6 * np.sin(xx * 0.45) * np.cos(yy * 0.35)).astype(np.float32)
         fields = solve_climate_fields(
             h_demo,
-            ClimateConfig(annual_precip_mm=args.precip_mm, coastal_salinity=args.salinity, years=args.years),
+            ClimateConfig(
+                annual_precip_mm=args.precip_mm, coastal_salinity=args.salinity, years=args.years,
+                cell_size_m=float(ax_m[1] - ax_m[0]),
+            ),
         )
         stats = apply_climate_weathering_to_pack(args.pack, args.out, fields, strength=args.strength)
         print(json.dumps(stats, indent=2), flush=True)

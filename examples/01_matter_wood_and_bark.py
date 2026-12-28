@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from simulature.matter import BarkRecipe, WoodRecipe, generate_bark_suite, generate_wood_pbr
+from simulature.matter import WoodRecipe, generate_bark_suite, generate_wood_pbr
 from _common import maybe_open_image, parse_example_args, save_contact_sheet
 
 
@@ -32,7 +32,7 @@ def main() -> None:
 
         # All 5 native continuum fracture bark species + macro_disp16
         bark_root = tmp / "barks"
-        summary = generate_bark_suite(bark_root, species=species, res=512, seed=404, export_macro_disp=True, export_mechanics=False)
+        generate_bark_suite(bark_root, species=species, res=512, seed=404, export_macro_disp=True, export_mechanics=False)
         for sp in species:
             sp_dir = bark_root / sp
             assert (sp_dir / "basecolor.png").is_file() and (sp_dir / "macro_disp16.png").is_file()

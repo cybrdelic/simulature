@@ -129,12 +129,21 @@ def _save_triplet(
     ao: torch.Tensor,
     roughness: torch.Tensor,
     metallic: torch.Tensor,
+    h_mm: torch.Tensor | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     Image.fromarray(_to_srgb_u8(albedo_lin), mode="RGB").save(out_dir / f"{stem}_albedo.png")
     Image.fromarray(_to_lin_u8(normal_gl), mode="RGB").save(out_dir / f"{stem}_normal.png")
     mr = torch.stack([ao.clamp(0.0, 1.0), roughness.clamp(0.04, 0.98), metallic.clamp(0.0, 1.0)], dim=-1)
     Image.fromarray(_to_lin_u8(mr), mode="RGB").save(out_dir / f"{stem}_mr.png")
+    if h_mm is not None:
+        h_flat = h_mm.reshape(-1)
+        step = max(1, h_flat.numel() // 65536)
+        h_lo = torch.quantile(h_flat[::step], 0.005)
+        h_hi = torch.quantile(h_flat[::step], 0.995)
+        h_norm = ((h_mm - h_lo) / (h_hi - h_lo).clamp_min(1e-4)).clamp(0.0, 1.0)
+        h_u16 = (h_norm * 65535.0 + 0.5).clamp(0.0, 65535.0).cpu().numpy().astype(np.uint16)
+        Image.fromarray(h_u16).save(out_dir / f"{stem}_height16.png")
 
 
 # ---------------------------------------------------------------------------
@@ -364,29 +373,29 @@ def gen_concrete_broom(out_dir: Path, res: int = 2048, seed: int = 202, *, expan
     agg_tip = _smoothstep(0.65, 1.45, buried_agg_mm) * (1.0 - 0.65 * edger_lip)
 
     h_mm = (
-        0.85 * macro
-        + 0.32 * paste_mottle
-        + 0.26 * fine_crystal
-        + h_broom * 1.28
-        + agg_tip * 0.78
-        + efflor * 0.44
-        - air_pits * 1.55
-        - spall_chip * 3.8
+        0.72 * macro
+        + 0.34 * paste_mottle
+        + 0.32 * fine_crystal
+        + h_broom * 0.44
+        + agg_tip * 0.85
+        + efflor * 0.40
+        - air_pits * 1.45
+        - spall_chip * 3.6
         - joint_bevel * 1.7
         - joint * 9.2
-        - hairline * 2.4
+        - hairline * 2.2
     )
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.26, hbao_strength=1.16, max_radius_mm=22.0)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.24, hbao_strength=1.14, max_radius_mm=20.0)
 
     # 6. Weathered Coastal California Hydrated Portland Concrete Albedo (linear RGB)
-    c_dry = torch.tensor([0.43, 0.41, 0.37], device=DEVICE)
-    c_cured = torch.tensor([0.27, 0.255, 0.228], device=DEVICE)
-    c_laitance = torch.tensor([0.50, 0.48, 0.44], device=DEVICE)  # powdery pale bleed-water laitance
+    c_dry = torch.tensor([0.44, 0.42, 0.38], device=DEVICE)
+    c_cured = torch.tensor([0.30, 0.285, 0.258], device=DEVICE)
+    c_laitance = torch.tensor([0.51, 0.49, 0.45], device=DEVICE)  # powdery pale bleed-water laitance
     albedo = torch.lerp(c_cured, c_dry, _smoothstep(-1.3, 1.3, macro * 0.65 + paste_mottle * 0.55)[..., None])
-    albedo = torch.lerp(albedo, c_laitance, (laitance_bleed * 0.28)[..., None])
+    albedo = torch.lerp(albedo, c_laitance, (laitance_bleed * 0.22)[..., None])
 
-    # Micro-contrast from raised Bingham paste burrs vs carved non-stationary bristle troughs
-    relief_mod = (h_broom * 0.14 + bristle_burr * 0.11 + fine_crystal * 0.08).clamp(-0.28, 0.28)
+    # Subtle authentic broom-finish micro-texture (replaces exaggerated combed-clay wavy stripes!)
+    relief_mod = (h_broom * 0.055 + bristle_burr * 0.055 + fine_crystal * 0.095).clamp(-0.22, 0.22)
     albedo = albedo * (1.0 + relief_mod[..., None])
 
     # Exposed dark basalt/granite grit specks + deeply shadowed burst air voids
@@ -430,7 +439,6 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 1350.0
     px_per_mm = float(res) / tile_mm
-    y_g, x_g = _axes(res)
 
     # 1. Volume-conserving Bingham steel-trowel plaster advection + coupled MPM silica-sand tumbling/plowing
     st = simulate_bingham_stucco_mpm(res, tile_mm, gen)
@@ -467,29 +475,29 @@ def gen_stucco_california(out_dir: Path, res: int = 2048, seed: int = 303):
     )
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.24, hbao_strength=1.18, max_radius_mm=22.0)
 
-    # 4. Warm Sun-Baked Lime-Cement Plaster Albedo + Silica Mineral Specks + Rain-Drip Wash beneath Trowel Lips
-    warm_lime = torch.tensor([0.79, 0.74, 0.655], device=DEVICE)
-    cool_mineral = torch.tensor([0.60, 0.57, 0.51], device=DEVICE)
-    mottle = _smoothstep(-1.4, 1.4, macro * 0.60 + 0.48 * _multiscale(res, [(7, 7, 0.55), (19, 19, 0.45)], gen))
+    # 4. Warm Sun-Baked Santa Barbara Lime-Cement Plaster (harmonized ivory/cream — ZERO blotchy grey cow-spot clouds!)
+    warm_lime = torch.tensor([0.81, 0.765, 0.685], device=DEVICE)
+    cool_mineral = torch.tensor([0.69, 0.655, 0.59], device=DEVICE)
+    mottle = _smoothstep(-1.5, 1.5, macro * 0.55 + 0.45 * _multiscale(res, [(6, 6, 0.55), (16, 16, 0.45)], gen))
     albedo = torch.lerp(cool_mineral, warm_lime, mottle[..., None])
     silica_glint = (torch.rand((res, res), generator=gen, device=DEVICE) > 0.965).float() * recess_w
 
     albedo = albedo * (
         1.0
-        + 0.075 * flatness[..., None]
-        + 0.088 * lip[..., None]
-        + 0.115 * sand_grit[..., None] * recess_w[..., None]
-        + 0.085 * plowed_berm[..., None]
-        + 0.075 * grain_bump[..., None]
-        + 0.090 * silica_glint[..., None]
-        - 0.14 * _smoothstep(0.18, 1.25, plowed_groove)[..., None]
-        - 0.13 * pinholes[..., None]
+        + 0.045 * flatness[..., None]
+        + 0.052 * lip[..., None]
+        + 0.082 * sand_grit[..., None] * recess_w[..., None]
+        + 0.055 * plowed_berm[..., None]
+        + 0.050 * grain_bump[..., None]
+        + 0.075 * silica_glint[..., None]
+        - 0.085 * _smoothstep(0.18, 1.25, plowed_groove)[..., None]
+        - 0.095 * pinholes[..., None]
     )
 
     rain_streak = _multiscale(res, [(22, 4, 0.55), (54, 9, 0.45)], gen)
     drip_src = _periodic_blur(lip, sigma_y=max(2.0, 16.0 * px_per_mm), sigma_x=max(0.8, 3.0 * px_per_mm))
-    drip_stain = _smoothstep(0.08, 0.42, drip_src) * _smoothstep(-0.2, 1.2, rain_streak) * 0.16
-    albedo = (albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.45 * hairline[..., None]) * (0.54 + 0.46 * ao[..., None])).clamp(0.028, 0.88)
+    drip_stain = _smoothstep(0.12, 0.48, drip_src) * _smoothstep(-0.1, 1.2, rain_streak) * 0.09
+    albedo = (albedo * (1.0 - drip_stain[..., None]) * (1.0 - 0.36 * hairline[..., None]) * (0.64 + 0.36 * ao[..., None])).clamp(0.028, 0.88)
 
     rough = (0.91 - 0.22 * flatness - 0.36 * silica_glint + 0.06 * recess_w * sand_grit.clamp_min(0.0) + 0.05 * plowed_groove.clamp(0, 1)).clamp(0.42, 0.97)
     metal = torch.zeros_like(rough)
@@ -736,16 +744,18 @@ def gen_coastal_sand(out_dir: Path, res: int = 2048, seed: int = 707):
     sim_r = 160
     h_rip_sim, heavy_sim, slip_sim = simulate_polydisperse_aeolian_sand(sim_r, gen, steps=165)
 
-    # Gentle beach-scale wind undulation & ripple domain-meander warp (breaks unnatural REPEAT_PEAK periodicity!)
+    # Organic beach-scale wind-shelter damping & discontinuous ripple patches (kills wall-to-wall sinusoidal washboard!)
     macro = _multiscale(res, [(2, 2, 0.52), (5, 5, 0.32), (11, 11, 0.16)], gen)
-    warp_x = 0.018 * _multiscale(res, [(2, 3, 0.60), (5, 7, 0.40)], gen)
-    warp_y = 0.024 * _multiscale(res, [(2, 2, 0.55), (4, 6, 0.45)], gen)
+    shelter_n = _multiscale(res, [(3, 4, 0.55), (8, 11, 0.45)], gen)
+    warp_x = 0.036 * _multiscale(res, [(2, 3, 0.58), (6, 8, 0.42)], gen)
+    warp_y = 0.044 * _multiscale(res, [(2, 2, 0.55), (5, 7, 0.45)], gen)
     xw = (x_g + warp_x).remainder(1.0)
     yw = (y_g + warp_y).remainder(1.0)
-    rip_mod = (0.74 + 0.36 * _smoothstep(-1.2, 1.2, macro))
-    h_ripple = _sample_periodic(h_rip_sim, xw, yw) * rip_mod
+    # Natural Aeolian wind ripples form on exposed swells and fade cleanly into flat wind-deflated granular sand pockets!
+    rip_patch = (0.14 + 0.72 * _smoothstep(-0.35, 0.95, macro * 0.65 + shelter_n * 0.55)) * 0.62
+    h_ripple = _sample_periodic(h_rip_sim, xw, yw) * rip_patch
     heavy_sort = _sample_periodic(heavy_sim, xw, yw).clamp(0.0, 1.0)
-    slip_mask = _sample_periodic(slip_sim, xw, yw).clamp(0.0, 1.0)
+    slip_mask = (_sample_periodic(slip_sim, xw, yw) * _smoothstep(0.22, 0.60, rip_patch)).clamp(0.0, 1.0)
 
     # 2. Packed Sub-Millimeter DEM Mineral Sand Grains (coarse shell fragments, rounded quartz, dark heavy basalt lag!)
     lag_packed = pack_z_id(torch.zeros((res, res), device=DEVICE, dtype=torch.float32), torch.zeros((res, res), device=DEVICE, dtype=torch.int64))
@@ -909,35 +919,39 @@ def gen_wood_fence_and_shakes(out_dir: Path, scratch_dir: Path, res: int = 2048,
     print(f"  wood_fence + cedar_shake  {time.perf_counter()-t0:.2f}s")
 
 
-def pack_simulature_bark(simulature_root: Path, out_dir: Path):
-    """Pack Simulature's verified zero-seam Ponderosa bark directly into a 2K PBR triplet."""
+def pack_simulature_bark(simulature_root: Path, out_dir: Path, res: int = 2048):
+    """Pack Simulature's verified zero-seam Ponderosa bark into a PBR triplet at `res`."""
     t0 = time.perf_counter()
     bark_dir = simulature_root / "out" / "ponderosa_bark"
     if not (bark_dir / "basecolor.png").is_file():
         generate_bark_pbr(BarkRecipe(species="ponderosa_pine", res=2048, flaking=0.55, lichen=0.22, seed=747), bark_dir)
-    Image.open(bark_dir / "basecolor.png").convert("RGB").save(out_dir / "coastal_bark_2k_albedo.png")
-    Image.open(bark_dir / "normalGL.png").convert("RGB").save(out_dir / "coastal_bark_2k_normal.png")
-    ao = np.asarray(Image.open(bark_dir / "ao.png").convert("L"), dtype=np.uint8)
-    rgh = np.asarray(Image.open(bark_dir / "roughness.png").convert("L"), dtype=np.uint8)
-    met = np.zeros_like(ao)
-    Image.fromarray(np.stack([ao, rgh, met], axis=-1), mode="RGB").save(out_dir / "coastal_bark_2k_mr.png")
+
+    def _map(name: str, mode: str) -> Image.Image:
+        im = Image.open(bark_dir / name).convert(mode)
+        return im if im.size == (res, res) else im.resize((res, res), Image.Resampling.BOX if res < im.width else Image.Resampling.BICUBIC)
+
+    ao, rgh = _map("ao.png", "L"), _map("roughness.png", "L")
+    _map("basecolor.png", "RGB").save(out_dir / "coastal_bark_2k_albedo.png")
+    _map("normalGL.png", "RGB").save(out_dir / "coastal_bark_2k_normal.png")
+    Image.merge("RGB", (ao, rgh, Image.new("L", ao.size, 0))).save(out_dir / "coastal_bark_2k_mr.png")
     print(f"  coastal_bark_2k       {time.perf_counter()-t0:.2f}s (packed from Simulature ponderosa_bark)")
 
 
-def generate_surface_suite(out_dir: Path, cache_root: Path | None = None):
-    """Generate all 9 seamless 2K first-principles multi-physics PBR architectural & terrain surface triplets."""
-    print(f"[Simulature] Generating 2K first-principles PBR surface pack -> {out_dir} ({DEVICE})")
+def generate_surface_suite(out_dir: Path, cache_root: Path | None = None, *, res: int = 2048):
+    """Generate all 9 seamless first-principles multi-physics PBR architectural & terrain surface triplets at `res`."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Simulature] Generating {res}px first-principles PBR surface pack -> {out_dir} ({DEVICE})")
     t_all = time.perf_counter()
     cache_base = cache_root if cache_root is not None else (Path(__file__).resolve().parents[2] / "out")
-    gen_asphalt_weathered(out_dir)
-    gen_concrete_broom(out_dir)
-    gen_stucco_california(out_dir)
-    gen_wood_fence_and_shakes(out_dir, cache_base)
-    gen_roof_gravel(out_dir)
-    gen_cast_iron(out_dir)
-    gen_coastal_sand(out_dir)
-    pack_simulature_bark(cache_base.parent, out_dir)
-    print(f"[Simulature] All 9 2K PBR surface packs generated in {time.perf_counter()-t_all:.2f}s!")
+    gen_asphalt_weathered(out_dir, res=res)
+    gen_concrete_broom(out_dir, res=res)
+    gen_stucco_california(out_dir, res=res)
+    gen_wood_fence_and_shakes(out_dir, cache_base, res=res)
+    gen_roof_gravel(out_dir, res=res)
+    gen_cast_iron(out_dir, res=min(res, 1024))  # corrosion PDE is calibrated at <= 1024 cells
+    gen_coastal_sand(out_dir, res=res)
+    pack_simulature_bark(cache_base.parent, out_dir, res=res)
+    print(f"[Simulature] All 9 PBR surface packs generated in {time.perf_counter()-t_all:.2f}s!")
 
 
 if __name__ == "__main__":

@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import io
-import tempfile
 import time
-from pathlib import Path
 
 import numpy as np
 from PIL import Image

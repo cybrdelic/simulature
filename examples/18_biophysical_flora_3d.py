@@ -8,7 +8,6 @@ and native Vulkan RT backlit foliage translucency.
 from __future__ import annotations
 
 import io
-import math
 import sys
 import time
 from pathlib import Path
@@ -37,7 +36,7 @@ from _rt_lookdev import (
 )
 from simulature.flora import (
     EXTENDED_TREE_SPECIES,
-    SUPPORTED_BOTANICAL_PLANTS,
+    SPECIES_LEAF_OPTICS,
     TREE_MATERIAL_MAP,
     build_botanical_plant,
     build_global_bough_prototypes,
@@ -90,15 +89,20 @@ def main() -> None:
         mr = Image.merge("RGB", (ao, rgh, Image.new("L", alb.size, 0)))
         bark_mats[bk] = register_pbr_material(materials, images_png, f"Bark_{bk}", alb, nrm, mr, normal_scale=0.95)
 
-    # Register supersampled foliage atlas materials (names include "Foliage"/"Leaf" -> native backlit translucency in cybrvybe!)
+    # Register supersampled foliage atlas materials with physical epicuticular wax roughness from PROSPECT-D traits:
+    # Green chlorophyll species route to "BotanicalShrub_*" (flags=0.25 -> bsdf.glsl thinBacklitLeaf chlorophyll glow!),
+    # while red maple keeps "MapleLeaf_acer" (flags=0.35 -> warm ruby transmittance without green shift).
     atlas_mats: dict[str, int] = {}
     for tag, (ab, nb) in tree_atlases.items():
         alb = Image.open(io.BytesIO(ab)).convert("RGBA")
         nrm = Image.open(io.BytesIO(nb)).convert("RGB")
-        mr = Image.new("RGB", alb.size, (240, 128 if tag == "mangrove" else 162, 0))
+        tr_opt = SPECIES_LEAF_OPTICS.get(tag)
+        rgh_u8 = int(round(tr_opt.wax_roughness * 255.0)) if tr_opt is not None else 162
+        mr = Image.new("RGB", (64, 64), (240, rgh_u8, 0))
+        mat_name = "MapleLeaf_acer" if tag == "maple" else f"BotanicalShrub_{tag}"
         atlas_mats[tag] = register_pbr_material(
-            materials, images_png, f"{tag}_LeafFoliage", alb, nrm, mr,
-            normal_scale=0.88, double_sided=True, alpha_mode="MASK", alpha_cutoff=0.42,
+            materials, images_png, mat_name, alb, nrm, mr,
+            normal_scale=0.92, double_sided=True, alpha_mode="MASK", alpha_cutoff=0.40,
         )
 
     # Register dedicated biophysical plant cuticle & giant leaf PBR+Normal maps

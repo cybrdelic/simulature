@@ -53,11 +53,6 @@ def _srgb_to_linear(t: torch.Tensor) -> torch.Tensor:
     return torch.where(t <= 0.04045, t / 12.92, ((t + 0.055) / 1.055).clamp_min(1e-6) ** 2.4)
 
 
-def _linear_to_srgb(t: torch.Tensor) -> torch.Tensor:
-    t = t.clamp(0.0, 1.0)
-    return torch.where(t <= 0.0031308, t * 12.92, 1.055 * t.clamp_min(1e-7) ** (1.0 / 2.4) - 0.055)
-
-
 def _periodic_basis(res: int, freq_x: int, freq_y: int, seed: int, device: torch.device) -> torch.Tensor:
     g = torch.Generator(device=device).manual_seed(seed)
     grid = torch.randn((1, 1, freq_y, freq_x), generator=g, device=device, dtype=torch.float32)
@@ -810,3 +805,217 @@ def fit_photo_to_physics(
         if out_dir is not None:
             (out_dir / "inverse_recipe.json").write_text(json.dumps(asdict(res), indent=2))
         return res
+
+
+@dataclass
+class ForwardPDEInversionResult:
+    """Recovered physical PDE constants from differentiating directly through the forward continuum solver."""
+
+    diffusivity_x: float
+    diffusivity_y: float
+    toughness_gc: float
+    shrinkage_strain: float
+    loss_initial: float
+    loss_final: float
+    n_steps: int
+    elapsed_s: float
+
+
+def differentiable_forward_continuum_pde(
+    u0: torch.Tensor,
+    diffusivity_x: torch.Tensor,
+    diffusivity_y: torch.Tensor,
+    toughness_gc: torch.Tensor,
+    shrinkage_strain: torch.Tensor,
+    *,
+    n_pde_steps: int = 12,
+    length_scale_l0: float = 0.14,
+) -> dict[str, torch.Tensor]:
+    """Unrolled differentiable 2D orthotropic diffusion + phase-field fracture PDE forward operator.
+
+    Couples:
+      1. Anisotropic Fickian/Fourier diffusion `dc/dt = Dx * c_xx + Dy * c_yy - lambda * (c - u0)`
+      2. Strain-mismatch elastic energy `psi = 0.5 * eps_s^2 * (c_x^2 + c_y^2 + (c - c_mean)^2)`
+      3. Regularized Ambrosio-Tortorelli phase-field damage `d` nucleating where `psi > G_c`,
+         diffused by crack regularization length scale `l0`.
+    All operations are strictly periodic and PyTorch-differentiable with respect to
+    `(diffusivity_x, diffusivity_y, toughness_gc, shrinkage_strain)`.
+    """
+    Dx = diffusivity_x.clamp(1e-3, 4.0)
+    Dy = diffusivity_y.clamp(1e-3, 4.0)
+    Gc = toughness_gc.clamp(0.02, 5.0)
+    eps = shrinkage_strain.clamp(0.05, 4.0)
+
+    # Stability-preserving Courant step for explicit 5-point orthotropic stencil
+    dt = 0.20 / (Dx + Dy + 0.15)
+    c = u0
+    for _ in range(int(max(1, n_pde_steps))):
+        c_xx = torch.roll(c, -1, dims=-1) - 2.0 * c + torch.roll(c, 1, dims=-1)
+        c_yy = torch.roll(c, -1, dims=-2) - 2.0 * c + torch.roll(c, 1, dims=-2)
+        c = c + dt * (Dx * c_xx + Dy * c_yy - 0.18 * (c - u0))
+
+    gx = 0.5 * (torch.roll(c, -1, dims=-1) - torch.roll(c, 1, dims=-1))
+    gy = 0.5 * (torch.roll(c, -1, dims=-2) - torch.roll(c, 1, dims=-2))
+    c_dev = c - c.mean()
+    # Local elastic strain energy density driven by shrinkage strain mismatch
+    psi = 0.5 * (eps * eps) * (1.2 * (gx * gx + gy * gy) + 0.85 * (c_dev * c_dev) + 0.35 * torch.abs(c_dev))
+
+    # Smooth differentiable phase-field crack nucleation & Helmholtz length-scale regularization
+    drive = (psi - Gc) / (0.22 * Gc + 0.04)
+    d = torch.sigmoid(drive * 3.5)
+    l0_w = float(max(0.01, min(0.20, length_scale_l0)))
+    for _ in range(2):
+        d_lap = (
+            torch.roll(d, -1, dims=-1) + torch.roll(d, 1, dims=-1)
+            + torch.roll(d, -1, dims=-2) + torch.roll(d, 1, dims=-2)
+            - 4.0 * d
+        )
+        d = (d + l0_w * d_lap).clamp(0.0, 1.0)
+
+    # Physical surface relief (mm-scaled normalized field): intact substrate minus crack recession
+    height = (1.0 - 0.45 * d) * (0.65 * c + 0.35 * u0) - 0.95 * d
+    return {
+        "field_c": c,
+        "damage": d,
+        "strain_energy": psi,
+        "height": height,
+        "grad_x": gx,
+        "grad_y": gy,
+    }
+
+
+def invert_forward_physics_pde(
+    target_height: np.ndarray | torch.Tensor | None = None,
+    *,
+    target_damage: np.ndarray | torch.Tensor | None = None,
+    target_rgb: np.ndarray | torch.Tensor | None = None,
+    u0: np.ndarray | torch.Tensor | None = None,
+    steps: int = 120,
+    lr: float = 0.08,
+    n_pde_steps: int = 12,
+    seed: int = 2027,
+    device: str | torch.device | None = None,
+) -> ForwardPDEInversionResult:
+    """Recover `(diffusivity_x, diffusivity_y, toughness_gc, shrinkage_strain)` by differentiating through the PDE.
+
+    Supports either:
+      - Direct physical field supervision (`target_height` and/or `target_damage`, e.g. from profilometry / laser scan / synthetic GT)
+      - Image-statistics supervision (`target_rgb` [H, W, 3] in [0, 1], matching spectral anisotropy, gradient RMS & crack density)
+    """
+    t0 = time.perf_counter()
+    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    if target_height is None and target_damage is None and target_rgb is None:
+        raise ValueError("Provide at least one of target_height, target_damage, or target_rgb")
+
+    th = (
+        torch.as_tensor(np.asarray(target_height, dtype=np.float32), dtype=torch.float32, device=dev)
+        if target_height is not None
+        else None
+    )
+    td = (
+        torch.as_tensor(np.asarray(target_damage, dtype=np.float32), dtype=torch.float32, device=dev)
+        if target_damage is not None
+        else None
+    )
+    trgb = (
+        torch.as_tensor(np.asarray(target_rgb, dtype=np.float32), dtype=torch.float32, device=dev)
+        if target_rgb is not None
+        else None
+    )
+
+    if th is not None:
+        res = int(th.shape[0])
+    elif td is not None:
+        res = int(td.shape[0])
+    else:
+        assert trgb is not None
+        res = int(trgb.shape[0])
+
+    if u0 is None:
+        u0_t = (
+            0.55 * _periodic_basis(res, 6, 6, seed + 11, dev)
+            + 0.30 * _periodic_basis(res, 14, 14, seed + 23, dev)
+            + 0.15 * _periodic_basis(res, 28, 28, seed + 37, dev)
+        )
+        u0_t = (u0_t - u0_t.mean()) / (u0_t.std() + 1e-6)
+    else:
+        u0_t = torch.as_tensor(np.asarray(u0, dtype=np.float32), dtype=torch.float32, device=dev)
+
+    # Precompute target proxy height/spectrum when fitting from a raw RGB photograph
+    target_luma = None
+    target_fft = None
+    if trgb is not None:
+        tl = (trgb[..., 0] * 0.2126 + trgb[..., 1] * 0.7152 + trgb[..., 2] * 0.0722)
+        target_luma = (tl - tl.mean()) / (tl.std() + 1e-5)
+        target_fft = torch.log1p(torch.abs(torch.fft.rfft2(target_luma)))
+
+    # Log-parameterize positive physical PDE constants for smooth unconstrained optimization
+    log_dx = torch.tensor(math.log(0.45), device=dev, dtype=torch.float32, requires_grad=True)
+    log_dy = torch.tensor(math.log(0.45), device=dev, dtype=torch.float32, requires_grad=True)
+    log_gc = torch.tensor(math.log(0.50), device=dev, dtype=torch.float32, requires_grad=True)
+    log_eps = torch.tensor(math.log(1.00), device=dev, dtype=torch.float32, requires_grad=True)
+
+    opt = torch.optim.Adam([log_dx, log_dy, log_gc, log_eps], lr=float(lr))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(steps)), eta_min=float(lr) * 0.05)
+
+    def _compute_loss() -> torch.Tensor:
+        out = differentiable_forward_continuum_pde(
+            u0_t,
+            torch.exp(log_dx),
+            torch.exp(log_dy),
+            torch.exp(log_gc),
+            torch.exp(log_eps),
+            n_pde_steps=n_pde_steps,
+        )
+        loss = torch.zeros((), device=dev, dtype=torch.float32)
+        if th is not None:
+            loss = loss + F.mse_loss(out["height"], th)
+            # Add gradient matching term to lock anisotropic diffusivities tightly
+            th_gx = 0.5 * (torch.roll(th, -1, dims=-1) - torch.roll(th, 1, dims=-1))
+            th_gy = 0.5 * (torch.roll(th, -1, dims=-2) - torch.roll(th, 1, dims=-2))
+            pr_gx = 0.5 * (torch.roll(out["height"], -1, dims=-1) - torch.roll(out["height"], 1, dims=-1))
+            pr_gy = 0.5 * (torch.roll(out["height"], -1, dims=-2) - torch.roll(out["height"], 1, dims=-2))
+            loss = loss + 1.5 * (F.mse_loss(pr_gx, th_gx) + F.mse_loss(pr_gy, th_gy))
+        if td is not None:
+            loss = loss + 2.0 * F.mse_loss(out["damage"], td)
+        if target_luma is not None and target_fft is not None:
+            h_n = (out["height"] - out["height"].mean()) / (out["height"].std() + 1e-5)
+            p_fft = torch.log1p(torch.abs(torch.fft.rfft2(h_n)))
+            loss = loss + 0.35 * F.mse_loss(p_fft, target_fft)
+            # Match directional gradient anisotropy ratio + low-tail fissure fraction
+            tgx_rms = torch.sqrt(torch.mean((torch.roll(target_luma, -1, dims=-1) - target_luma) ** 2) + 1e-6)
+            tgy_rms = torch.sqrt(torch.mean((torch.roll(target_luma, -1, dims=-2) - target_luma) ** 2) + 1e-6)
+            pgx_rms = torch.sqrt(torch.mean((torch.roll(h_n, -1, dims=-1) - h_n) ** 2) + 1e-6)
+            pgy_rms = torch.sqrt(torch.mean((torch.roll(h_n, -1, dims=-2) - h_n) ** 2) + 1e-6)
+            loss = loss + 0.8 * ((pgx_rms - tgx_rms) ** 2 + (pgy_rms - tgy_rms) ** 2)
+            dark_frac_t = torch.sigmoid((-target_luma - 0.9) * 3.0).mean()
+            loss = loss + 0.5 * (out["damage"].mean() - dark_frac_t) ** 2
+        return loss
+
+    loss_initial = float(_compute_loss().detach().item())
+    loss_final = loss_initial
+    for _ in range(int(max(1, steps))):
+        opt.zero_grad(set_to_none=True)
+        loss = _compute_loss()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_([log_dx, log_dy, log_gc, log_eps], 2.5)
+        opt.step()
+        sched.step()
+        with torch.no_grad():
+            log_dx.clamp_(math.log(0.01), math.log(3.5))
+            log_dy.clamp_(math.log(0.01), math.log(3.5))
+            log_gc.clamp_(math.log(0.03), math.log(4.5))
+            log_eps.clamp_(math.log(0.10), math.log(3.5))
+        loss_final = float(loss.detach().item())
+
+    return ForwardPDEInversionResult(
+        diffusivity_x=round(float(torch.exp(log_dx).item()), 5),
+        diffusivity_y=round(float(torch.exp(log_dy).item()), 5),
+        toughness_gc=round(float(torch.exp(log_gc).item()), 5),
+        shrinkage_strain=round(float(torch.exp(log_eps).item()), 5),
+        loss_initial=round(loss_initial, 6),
+        loss_final=round(loss_final, 6),
+        n_steps=int(steps),
+        elapsed_s=round(time.perf_counter() - t0, 3),
+    )

@@ -46,7 +46,6 @@ BAY4 = (240.0, 240.0)
 
 from examples._rt_lookdev import (
     LIGHTING_RIGS,
-    LightingRig,
     MeshBuilder,
     add_angled_easel_wedge,
     add_box,
@@ -61,7 +60,6 @@ from examples._rt_lookdev import (
     height_from_normal_gl,
     lin_to_srgb_u8,
     normal_ao_from_height_2d,
-    png_bytes_from_img,
     register_pbr_material,
     register_studio_base_materials,
     run_daemon_pass,
@@ -491,10 +489,7 @@ def build_lookdev_campus_glb(glb_path: Path, tex_res: int = 1536) -> dict[str, t
     from simulature.mechanics.fracture_wear import simulate_tire_rut_wear
     from simulature.terrain.uplift_hydrology import (
         UnifiedRootUpliftTerrain,
-        creek_center_y_vec,
-        creek_half_width_vec,
         synthesize_terrain_splat_pbr,
-        trail_center_x_vec,
     )
 
     t0 = time.perf_counter()

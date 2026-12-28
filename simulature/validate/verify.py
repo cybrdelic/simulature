@@ -1,5 +1,6 @@
 """Audit the 2K suite against the native scan crop and common trunk lines."""
 import json
+import shutil
 from uuid import uuid4
 from simulature.matter.bark import BarkRecipe, generate_bark_pbr
 from pathlib import Path
@@ -70,6 +71,11 @@ def check_angles():
 
 
 def audit():
+    needed = ("pine_flat","pine_quarter","pine_end","walnut_flat","ponderosa_bark")
+    missing = [n for n in needed if not (root/n/"basecolor.png").is_file()]
+    if missing:
+        raise SystemExit(f"Missing packs in {root}: {', '.join(missing)}. "
+                         "Run `simulature matter --material suite --out out` first.")
     scan_path = REPO_ROOT.parent / "genesis01" / "scan-crop.png"
     full_path = REPO_ROOT.parent / "genesis01" / "reference.jpg"
     has_scan = scan_path.is_file() and full_path.is_file()
@@ -84,15 +90,16 @@ def audit():
     tmp = qa/uuid4().hex
     tmp.mkdir()
     try:
-        generate_bark_pbr(BarkRecipe(seed=747),Path(tmp),shift_px=shifts)
-        for png in Path(tmp).glob("*.png"):
+        # Both windows come from the current solver: a pack left in out/ by an older version is not a reference.
+        ref_dir, shift_dir = tmp/"ref", tmp/"shift"
+        generate_bark_pbr(BarkRecipe(seed=747),ref_dir)
+        generate_bark_pbr(BarkRecipe(seed=747),shift_dir,shift_px=shifts)
+        for png in shift_dir.glob("*.png"):
             test = cv2.imread(str(png),-1)
-            ref = cv2.imread(str(root/"ponderosa_bark"/png.name),-1)
+            ref = cv2.imread(str(ref_dir/png.name),-1)
             equivariance[png.stem] = int(np.count_nonzero(test!=np.roll(ref,shifts,(1,0))))
     finally:
-        for f in tmp.iterdir():
-            f.unlink()
-        tmp.rmdir()
+        shutil.rmtree(tmp)
     assert not any(equivariance.values()),equivariance
     stats = {"max_angle_error_deg":check_angles(),"shift_errors":equivariance,"intersections":intersections(),"maps":{},"seams":{}}
     flat = cv2.imread(str(root / "pine_flat" / "basecolor.png"))[128:896,:,::-1]

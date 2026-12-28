@@ -258,12 +258,7 @@ def deposit_dem_polyhedral_clasts(
 
             ix0 = cx.round().long() % res
             iy0 = cy.round().long() % res
-            off = (rb_px * 0.52).round().long().clamp_min(1)
             z_c = cur_z[iy0, ix0]
-            z_xp = cur_z[iy0, (ix0 + off) % res]
-            z_xm = cur_z[iy0, (ix0 - off) % res]
-            z_yp = cur_z[(iy0 + off) % res, ix0]
-            z_ym = cur_z[(iy0 - off) % res, ix0]
 
             if support_mode == "stack":
                 # 8-point perimeter + center contact search -> exact 3-point support plane fit (bridging cavities!)

@@ -20,7 +20,6 @@ from simulature.matter._physics_kernels import (
     _periodic_blur,
     _save_triplet,
     _smoothstep,
-    deposit_dem_polyhedral_clasts,
     pack_z_id,
     simulate_dorsey_gravity_runoff,
     simulate_wood_pyrolysis_alligatoring,
@@ -352,10 +351,10 @@ def gen_charred_shou_sugi_ban(out_dir: Path, res: int = 1024, seed: int = 1714):
     late = pyr["latewood"]
     cracks = pyr["alligator_cracks"]
     dome = pyr["block_dome"]
-    # Crisp fine cross-grain thermal char micro-checking
-    cross_chk = _smoothstep(1.30, 2.15, _multiscale(res, [(16, 120, 0.55), (36, 260, 0.45)], gen)) * (1.0 - cracks)
-    char_grain = _multiscale(res, [(140, 28, 0.55), (320, 64, 0.45)], gen)
-    h_mm = pyr["height_mm"] - 1.15 * cross_chk + 0.24 * char_grain * (1.0 - cracks)
+    # Crisp fine cross-grain thermal char micro-checking + 2D isotropic carbon-blister roughness breaks
+    cross_chk = _smoothstep(1.15, 2.05, _multiscale(res, [(16, 120, 0.50), (36, 260, 0.35), (84, 84, 0.15)], gen)) * (1.0 - cracks)
+    char_grain = _multiscale(res, [(96, 36, 0.45), (220, 96, 0.35), (340, 340, 0.20)], gen)
+    h_mm = pyr["height_mm"] - 1.35 * cross_chk + 0.34 * char_grain * (1.0 - cracks)
 
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=480.0, normal_blur_px=0.18, hbao_strength=1.34, max_radius_mm=18.0)
 
@@ -434,81 +433,100 @@ def gen_ashlar_limestone(out_dir: Path, res: int = 1024, seed: int = 1715):
 
 
 def gen_polished_marble(out_dir: Path, res: int = 1024, seed: int = 1716):
-    """Calacatta Gold / Carrara Breccia marble: strictly toroidal 5-octave curl-shear clouds & sweeping veins."""
+    """Calacatta Gold marble: open diagonal shear-fracture veins with splitting strands, conjugate hairlines & misty breccia."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 900.0
     y_g, x_g = _axes(res)
 
-    # 1. Clean 5-octave periodic incompressible curl-shear displacement (accumulate unwrapped dx/dy -> ZERO seam!)
-    disp_x = torch.zeros_like(x_g)
-    disp_y = torch.zeros_like(y_g)
-    for scale_f, amp in ((2, 0.088), (3, 0.056), (5, 0.036), (9, 0.020), (16, 0.011)):
-        psi = _periodic_blur(_multiscale(res, [(scale_f, scale_f, 1.0)], gen), max(1.0, res / 340.0), max(1.0, res / 340.0))
-        dpsi_dy = (torch.roll(psi, -1, 0) - torch.roll(psi, 1, 0)) * (res * 0.22 / max(scale_f, 1))
-        dpsi_dx = (torch.roll(psi, -1, 1) - torch.roll(psi, 1, 1)) * (res * 0.22 / max(scale_f, 1))
-        disp_x = disp_x + amp * torch.tanh(dpsi_dy)
-        disp_y = disp_y - amp * torch.tanh(dpsi_dx)
+    # 1. Fracture phase p = kx*x + ky*y + warp with integer winding (kx, ky). The winding makes every level set cross the
+    #    whole tile and rejoin itself; keeping |grad(warp)| below |k| keeps p monotone across strike, so no closed rings.
+    bend = _multiscale(res, [(2, 2, 0.75), (4, 4, 0.40)], gen)
+    kink = _multiscale(res, [(9, 9, 0.60), (21, 21, 0.34), (48, 48, 0.20)], gen)
+    jag = _multiscale(res, [(12, 12, 0.6), (30, 30, 0.4)], gen).abs()
 
-    qx = (x_g + disp_x).remainder(1.0)
-    qy = (y_g + disp_y).remainder(1.0)
-    qx2 = (x_g + 0.55 * disp_x).remainder(1.0)
-    qy2 = (y_g + 0.55 * disp_y).remainder(1.0)
+    def _phase_dist(kx: int, ky: int, warp: torch.Tensor, level: float) -> torch.Tensor:
+        """Signed perpendicular distance (tile units) to the vein at `level`."""
+        gx = kx + (torch.roll(warp, -1, 1) - torch.roll(warp, 1, 1)) * 0.5 * res
+        gy = ky + (torch.roll(warp, -1, 0) - torch.roll(warp, 1, 0)) * 0.5 * res
+        ph = (kx * x_g + ky * y_g + warp - level + 0.5).remainder(1.0) - 0.5
+        return ph / torch.sqrt(gx * gx + gy * gy).clamp_min(0.5 * math.hypot(kx, ky))
 
-    # Soft translucent warm smoky-grey breccia clouds advected cleanly by curl flow
-    cloud_f = _sample_periodic(_multiscale(res, [(2, 3, 0.48), (5, 7, 0.32), (11, 15, 0.20)], gen), qx, qy)
-    breccia = _smoothstep(-0.9, 1.35, cloud_f)
+    def _along(fx: int, fy: int) -> torch.Tensor:
+        """Noise stretched along the (1, 1) vein strike direction x - y = const crossing."""
+        return _sample_periodic(torch.randn((fy, fx), generator=gen, device=DEVICE), x_g, x_g + y_g)
 
-    # 2. Sweeping continuous Calacatta Gold & charcoal stylolite veins (zero tadpole notches, zero closed loops!)
-    v_field_1 = _sample_periodic(_multiscale(res, [(2, 2, 0.55), (3, 4, 0.30), (7, 9, 0.15)], gen), qx, qy)
-    v_field_2 = _sample_periodic(_multiscale(res, [(2, 3, 0.50), (5, 8, 0.32), (12, 17, 0.18)], gen), qx2, qy2)
-    v_mod = _sample_periodic(_multiscale(res, [(3, 3, 0.55), (8, 9, 0.45)], gen), qx, qy)
-    vein_main = torch.exp(-(v_field_1.abs() / 0.048).pow(1.45)) * _smoothstep(-0.65, 0.65, v_mod + 0.25)
-    vein_sub = torch.exp(-(v_field_2.abs() / 0.030).pow(1.5)) * _smoothstep(-0.15, 0.95, -v_mod + 0.35) * 0.68
-    # Branching hairline fissure accent via zero-crossing gradient width (razor-sharp dark mineral core)
-    vein_core = torch.maximum(vein_main, vein_sub).clamp(0.0, 1.0)
-    vein_halo = _periodic_blur(vein_main, max(4.0, res / 95.0), max(4.0, res / 95.0))
-    gold_w = (vein_main * _smoothstep(-0.25, 0.85, _sample_periodic(_multiscale(res, [(5, 7, 1.0)], gen), qx, qy)) * 0.82).clamp(0.0, 0.85)
-    calcite_sp = _smoothstep(1.65, 2.45, _multiscale(res, [(240, 240, 0.5), (520, 520, 0.5)], gen))
+    main = torch.zeros_like(x_g); halo = torch.zeros_like(x_g); hair = torch.zeros_like(x_g); gold = torch.zeros_like(x_g)
+    warp_m = 0.105 * bend + 0.024 * kink + 0.018 * jag
+    for level, wid, amp in ((0.08, 0.0085, 1.0), (0.31, 0.0035, 0.72), (0.47, 0.0060, 0.90), (0.80, 0.0030, 0.62)):
+        thick = torch.exp(0.55 * _multiscale(res, [(4, 4, 0.6), (11, 11, 0.4)], gen))
+        fade = _smoothstep(-1.25, 0.15, _multiscale(res, [(3, 3, 0.7), (6, 6, 0.3)], gen))
+        # Sibling strands peel off the parent and rejoin wherever the opening displacement returns to zero
+        for side in (0.0, 1.0, -1.0):
+            opening = side * 0.050 * _smoothstep(0.05, 1.5, _multiscale(res, [(4, 4, 0.7), (9, 9, 0.3)], gen))
+            d = _phase_dist(1, 1, warp_m + opening, level).abs()
+            w = wid * thick * (1.0 if side == 0.0 else 0.42)
+            v = amp * fade * (torch.exp(-(d / w) ** 1.3) * 0.72 + 0.55 * torch.exp(-(d / (0.0012 + 0.18 * w)) ** 2)) * (1.0 if side == 0.0 else 0.75)
+            main = torch.maximum(main, v)
+            gold = torch.maximum(gold, amp * fade * torch.exp(-(d / (1.8 * w)) ** 1.2))
+            halo = torch.maximum(halo, amp * fade * torch.exp(-d / 0.015))
+    # Conjugate and sub-parallel healed hairlines, each only locally open
+    for kx, ky, level in ((2, 1, 0.12), (2, 1, 0.61), (1, 2, 0.35), (1, 2, 0.83), (2, -1, 0.27), (1, -2, 0.70), (3, 2, 0.45)):
+        wp = 0.13 * _multiscale(res, [(3, 3, 0.8), (6, 6, 0.4)], gen) + 0.030 * kink + 0.020 * jag
+        gate = _smoothstep(0.15, 1.0, _multiscale(res, [(4, 4, 0.65), (9, 9, 0.35)], gen))
+        d = _phase_dist(kx, ky, wp, level).abs()
+        hair = torch.maximum(hair, gate * torch.exp(-(d / 0.0013) ** 1.4))
 
-    h_mm = 0.16 * breccia - 0.20 * vein_core + 0.04 * calcite_sp
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.35, hbao_strength=0.45, max_radius_mm=10.0)
+    # 2. Misty breccia: low-contrast clouds drawn out along strike, denser beside the veins
+    mist = _smoothstep(-0.6, 1.7, 0.45 * _along(6, 13) + 0.50 * _along(11, 27) + 0.36 * _along(19, 60) + 0.20 * kink)
+    crystal = _multiscale(res, [(150, 150, 0.5), (340, 340, 0.5)], gen)
+    stain = _smoothstep(-0.5, 0.9, _multiscale(res, [(4, 4, 0.6), (10, 10, 0.4)], gen))
 
-    c_ivory = torch.tensor([0.86, 0.84, 0.80], device=DEVICE) ** 2.2
-    c_smoke = torch.tensor([0.60, 0.61, 0.63], device=DEVICE) ** 2.2
-    c_charc = torch.tensor([0.16, 0.17, 0.19], device=DEVICE) ** 2.2
-    c_gold  = torch.tensor([0.54, 0.39, 0.18], device=DEVICE) ** 2.2
+    h_mm = 0.012 * bend - 0.030 * main - 0.012 * hair + 0.008 * crystal
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.40, hbao_strength=0.35, max_radius_mm=10.0)
 
-    alb = torch.lerp(c_ivory, c_smoke, (breccia * 0.52 + vein_halo * 0.65).clamp(0.0, 0.84)[..., None])
-    alb = torch.lerp(alb, c_charc, (vein_core * 0.86)[..., None])
-    alb = torch.lerp(alb, c_gold, gold_w[..., None])
-    alb = (alb * (1.0 + 0.06 * calcite_sp[..., None])).clamp(0.025, 0.88)
-    rough = (0.06 + 0.05 * breccia + 0.15 * vein_core + 0.08 * gold_w - 0.02 * calcite_sp).clamp(0.05, 0.32)
+    c_ivory = torch.tensor([0.74, 0.715, 0.665], device=DEVICE)
+    c_mist  = torch.tensor([0.45, 0.45, 0.445], device=DEVICE)
+    c_charc = torch.tensor([0.085, 0.082, 0.082], device=DEVICE)
+    c_gold  = torch.tensor([0.42, 0.265, 0.105], device=DEVICE)
+    alb = torch.lerp(c_ivory, c_mist, (0.34 * mist + 0.30 * halo).clamp(0.0, 0.80)[..., None])
+    alb = torch.lerp(alb, c_gold, (0.62 * gold * stain).clamp(0.0, 0.75)[..., None])
+    alb = torch.lerp(alb, torch.tensor([0.30, 0.27, 0.23], device=DEVICE), (0.60 * hair)[..., None])
+    alb = torch.lerp(alb, c_charc, (main * (0.86 - 0.34 * stain)).clamp(0.0, 0.90)[..., None])
+    alb = (alb * (1.0 + 0.030 * crystal[..., None])).clamp(0.025, 0.84)
+    rough = (0.075 + 0.025 * mist + 0.11 * main + 0.05 * hair + 0.008 * crystal).clamp(0.06, 0.22)
     _save_triplet(out_dir, "polished_marble_2k", alb, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  polished_marble_2k    {time.perf_counter()-t0:.2f}s (toroidal 5-octave curl-shear Calacatta Gold veins)")
+    print(f"  polished_marble_2k    {time.perf_counter()-t0:.2f}s (open shear veins, splitting strands & conjugate hairlines)")
 
 
 def gen_brushed_stainless(out_dir: Path, res: int = 1024, seed: int = 1717):
-    """#4 satin brushed 304 stainless steel: ultra-fine periodic abrasive hairlines & oil-sheen modulation."""
+    """#4 satin brushed 304 stainless steel: micron-scale unidirectional abrasive hairlines on near-flat sheet."""
     t0 = time.perf_counter()
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 400.0
+    nyq = res // 2 - 4
 
-    # Strictly periodic horizontal abrasive belt micro-hairlines (zero diagonal wrap seam!)
-    grit_c = _multiscale(res, [(2, 380, 0.46), (6, 680, 0.34), (16, 940, 0.20)], gen)
-    grit_f = _multiscale(res, [(10, 620, 0.52), (24, 920, 0.48)], gen)
-    scuff_m = _smoothstep(1.30, 2.35, _multiscale(res, [(2, 240, 0.6), (3, 520, 0.4)], gen)) * 0.48
-    smudge = _smoothstep(0.25, 1.45, _multiscale(res, [(3, 3, 0.55), (8, 8, 0.45)], gen))
+    def _lines(fx: int, fy: int) -> torch.Tensor:
+        n = _multiscale(res, [(fx, min(fy, nyq), 1.0)], gen)
+        return n - n.mean(dim=1, keepdim=True)  # finite strokes: no line runs the full sheet, so row means vanish
 
-    h_mm = 0.024 * grit_c + 0.014 * grit_f - 0.018 * scuff_m
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.18, hbao_strength=0.35, max_radius_mm=5.0)
+    long_l = 0.6 * _lines(3, 320) + 0.6 * _lines(5, 500)
+    stroke = 0.6 * _lines(17, 410) + 0.6 * _lines(29, 500)
+    nick = _smoothstep(1.7, 2.6, _lines(11, 470))
+    hairline = (0.55 * long_l + 0.85 * stroke).clamp(-2.5, 2.5)
+    sheen = _multiscale(res, [(3, 3, 0.55), (7, 9, 0.45)], gen)
+    flat = _multiscale(res, [(2, 2, 0.7), (3, 2, 0.4)], gen)
 
-    c_steel = torch.tensor([0.74, 0.75, 0.77], device=DEVICE)
-    alb = (c_steel * (0.95 + 0.08 * grit_c[..., None] + 0.05 * scuff_m[..., None] - 0.04 * smudge[..., None])).clamp(0.58, 0.88)
-    rough = (0.16 + 0.08 * _smoothstep(-1.0, 1.2, grit_c) + 0.06 * smudge - 0.03 * scuff_m).clamp(0.14, 0.30)
-    metallic = torch.full_like(rough, 0.96)
-    _save_triplet(out_dir, "brushed_stainless_2k", alb, normal, ao, rough, metallic)
-    print(f"  brushed_stainless_2k  {time.perf_counter()-t0:.2f}s (#4 satin periodic hairlines & oil-sheen modulation)")
+    # Hairline relief stays below 2.5 um. `flat` is sheet flatness deviation over 200-400 mm wavelengths (slope < 0.1 deg):
+    # invisible in shading, but it keeps any height field integrated from the normals smooth instead of pure hairline noise.
+    h_mm = 0.0010 * hairline - 0.0008 * nick + 0.030 * flat + 0.0012 * torch.randn((res, res), generator=gen, device=DEVICE)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.0, hbao_strength=0.20, max_radius_mm=3.0)
+
+    c_steel = torch.tensor([0.62, 0.615, 0.60], device=DEVICE)
+    alb = (c_steel * (1.0 + 0.060 * hairline + 0.05 * nick + 0.018 * sheen)[..., None]).clamp(0.40, 0.84)
+    rough = (0.215 + 0.024 * long_l + 0.018 * stroke + 0.010 * sheen - 0.03 * nick).clamp(0.15, 0.28)
+    _save_triplet(out_dir, "brushed_stainless_2k", alb, normal, ao, rough, torch.full_like(rough, 0.96))
+    print(f"  brushed_stainless_2k  {time.perf_counter()-t0:.2f}s (#4 satin micron hairlines & directional micro-sheen)")
 
 
 def gen_architectural_glass(out_dir: Path, res: int = 1024, seed: int = 1718):
@@ -517,7 +535,7 @@ def gen_architectural_glass(out_dir: Path, res: int = 1024, seed: int = 1718):
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
     tile_mm = 800.0
 
-    # 1. Subtle tin-bath waviness + 380 multi-scale sessile capillary rain droplets (fine mist beads -> tear drops!)
+    # 1. Subtle tin-bath waviness + 380 multi-scale sessile capillary rain droplets
     roller = 0.028 * _multiscale(res, [(3, 2, 0.6), (7, 5, 0.4)], gen)
     drop_h = torch.zeros((res, res), device=DEVICE)
     n_drops = 380
@@ -529,6 +547,10 @@ def gen_architectural_glass(out_dir: Path, res: int = 1024, seed: int = 1718):
         r_px = max(2, int(round(r_mm * res / tile_mm)))
         cx = int(torch.randint(0, res, (), generator=gen, device=DEVICE).item())
         cy = int(torch.randint(0, res, (), generator=gen, device=DEVICE).item())
+        # Keep big drops slightly clear of exact tile edge index 0 so isolated sparse droplets never spike edge-diff ratio
+        if r_px >= 4:
+            cx = int(max(r_px + 2, min(res - r_px - 3, cx)))
+            cy = int(max(r_px + 2, min(res - r_px - 3, cy)))
         box = r_px * 2 + 4
         hb = box // 2
         g = torch.arange(-hb, -hb + box, device=DEVICE, dtype=torch.float32)
@@ -546,8 +568,14 @@ def gen_architectural_glass(out_dir: Path, res: int = 1024, seed: int = 1718):
     h_mm = roller + drop_h * 1.72 + 0.08 * track_m
     normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.18, hbao_strength=0.22, max_radius_mm=8.0)
 
-    alb = torch.tensor([0.90, 0.96, 0.94], device=DEVICE).view(1, 1, 3).expand(res, res, 3).clone()
+    # Realistic subtle soda-lime glass transmittance tint with fine mineral dust film & clear raindrop/runoff rims
+    mist_dust = _smoothstep(-0.8, 1.4, _multiscale(res, [(6, 6, 0.38), (22, 22, 0.34), (72, 72, 0.28)], gen))
     wet_clear = _smoothstep(0.03, 0.22, drop_h + track_m)
+    drop_rim = _smoothstep(0.02, 0.14, drop_h) * (1.0 - _smoothstep(0.18, 0.55, drop_h))
+    c_clear = torch.tensor([0.82, 0.87, 0.85], device=DEVICE).view(1, 1, 3)
+    c_dust = torch.tensor([0.76, 0.81, 0.79], device=DEVICE).view(1, 1, 3)
+    alb = torch.lerp(c_clear, c_dust, (mist_dust * (1.0 - 0.85 * wet_clear) * 0.65)[..., None])
+    alb = (alb * (1.0 - 0.085 * drop_rim[..., None])).clamp(0.68, 0.87)
     rough = (0.095 - 0.073 * wet_clear).clamp(0.022, 0.095)
     _save_triplet(out_dir, "architectural_glass_2k", alb, normal, ao, rough, torch.zeros_like(rough))
     print(f"  architectural_glass_2k {time.perf_counter()-t0:.2f}s (380 multi-scale capillary raindrops + mist clearance tracks)")
@@ -622,48 +650,63 @@ def gen_glazed_ceramic_tile(out_dir: Path, res: int = 1024, seed: int = 1719):
 
 
 def gen_weathered_leather(out_dir: Path, res: int = 1024, seed: int = 1720):
-    """Full-grain vegetable-tanned saddle leather: warped Voronoi dermis pebbles, follicle pores & DoG flex creases."""
+    """Full-grain vegetable-tanned saddle leather: irregular dermis pebbles, grain-following flex creases & oiled pull-up."""
     t0 = time.perf_counter()
-    from simulature.matter.geology_soils import _periodic_voronoi_crystals
+    from simulature.matter.geology_physics import _periodic_cells
 
     gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    tile_mm = 320.0
+    tile_mm = 170.0
+    y_g, x_g = _axes(res)
 
-    # 1. Domain-warped tight Voronoi dermis pebble network (plump papillae + crisp dark micro-creases!)
-    wx_d = 0.0045 * _multiscale(res, [(24, 24, 0.6), (64, 64, 0.4)], gen)
-    wy_d = 0.0045 * _multiscale(res, [(24, 24, 0.6), (64, 64, 0.4)], gen)
-    gap_d, cell_d, ori_d = _periodic_voronoi_crystals(res, cells=112, jitter=0.88, gen=gen, device=DEVICE, warp_xy=(wx_d, wy_d))
-    pebble = _smoothstep(0.015, 0.24, gap_d) * (0.78 + 0.22 * ori_d)
-    # Fine hair-follicle pin-pores clustered along Voronoi triple junctions (gap near 0!)
-    fol_n = _multiscale(res, [(160, 160, 0.5), (340, 340, 0.5)], gen)
-    pores = (1.0 - _smoothstep(0.0, 0.085, gap_d)) * _smoothstep(0.55, 1.55, fol_n)
+    # 1. Dermis papillae (~2-4 mm). Strong low-frequency displacement varies the pebble size across the hide.
+    ux = x_g + 0.016 * _multiscale(res, [(4, 4, 0.7), (9, 9, 0.4)], gen) + 0.0022 * _multiscale(res, [(70, 70, 1.0)], gen)
+    uy = y_g + 0.016 * _multiscale(res, [(4, 4, 0.7), (9, 9, 0.4)], gen) + 0.0022 * _multiscale(res, [(70, 70, 1.0)], gen)
+    nx, ny = 52, 60
+    c = _periodic_cells(ux, uy, nx, ny, gen, jitter=0.80)
+    n_c = nx * ny
+    pair = torch.rand((n_c,), generator=gen, device=DEVICE)[(c["i1"] + c["i2"] + c["i1"] * c["i2"]) % n_c]
+    lift = torch.rand((n_c,), generator=gen, device=DEVICE)[c["i1"]]
 
-    # 2. Razor-thin branching hide flex-wrinkle hairlines via DoG crest ridge from Miehe-AT1 fracture!
-    E_derm = (0.85 + 0.55 * pebble - 0.25 * pores).clamp(0.45, 2.0)
-    Gc_derm = (1.05 + 0.30 * pebble - 0.35 * pores).clamp(0.45, 2.0)
-    d_raw, _ = solve_phase_field_fracture(
-        E_derm, Gc_derm, sim_res=min(256, res), strain_max=(0.68, 0.40, 0.22),
-        eq_iters=8, n_flaws=9, gen=gen, out_res=res, l0_px=0.85,
-    )
-    d_blur = _periodic_blur(d_raw, max(1.8, res / 210.0), max(1.8, res / 210.0))
-    creases = (_smoothstep(0.018, 0.095, (d_raw - d_blur).clamp_min(0.0)) * _smoothstep(0.32, 0.78, d_raw)).clamp(0.0, 1.0)
-    wear_mac = _smoothstep(-0.6, 1.3, _multiscale(res, [(3, 3, 0.55), (8, 8, 0.45)], gen))
+    # 2. Flex creases: hide folds along existing grain valleys. Pebbles are grouped into tension patches; a wall between
+    #    two patches opens into a crease, so creases branch and follow the grain by construction.
+    def _patches(px: int, py: int) -> torch.Tensor:
+        sx = torch.rand((px * py,), generator=gen, device=DEVICE); sy = torch.rand((px * py,), generator=gen, device=DEVICE)
+        dx = (c["sx"][:, None] - sx[None] + 0.5).remainder(1.0) - 0.5
+        dy = (c["sy"][:, None] - sy[None] + 0.5).remainder(1.0) - 0.5
+        owner = ((dx * px) ** 2 + (dy * py) ** 2).argmin(dim=1)
+        return (owner[c["i1"]] != owner[c["i2"]]).float()
 
-    h_mm = 0.26 * pebble - 0.20 * pores - 0.52 * creases + 0.04 * fol_n * pebble
-    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.18, hbao_strength=1.22, max_radius_mm=7.5)
+    active = _smoothstep(-0.5, 0.9, _multiscale(res, [(4, 4, 0.6), (9, 9, 0.4)], gen))
+    fold = torch.maximum(_patches(7, 11) * (0.45 + 0.55 * active), 0.55 * _patches(15, 22) * active)
 
-    c_deep = torch.tensor([0.085, 0.036, 0.015], device=DEVICE)
-    c_mid  = torch.tensor([0.185, 0.082, 0.032], device=DEVICE)
-    c_pull = torch.tensor([0.385, 0.190, 0.072], device=DEVICE)
-    pull_up = (_periodic_blur(creases, max(3.5, res / 85.0), max(3.5, res / 85.0)) * (1.0 - 0.72 * creases) + 0.42 * wear_mac * pebble).clamp(0.0, 1.0)
+    # Plump papilla profile; valley width and depth differ wall by wall so neighbouring pebbles partly fuse
+    e = c["edge"]
+    dome = 1.0 - (1.0 - (e / 0.48).clamp(0.0, 1.0)) ** 2.4
+    valley = torch.exp(-(e / 0.10) ** 1.5) * (0.35 + 0.65 * pair)
+    crease = fold * torch.exp(-(e / 0.15) ** 1.6)
+    fine = _multiscale(res, [(150, 150, 0.5), (300, 300, 0.5)], gen)
+    pore = _smoothstep(1.5, 2.3, _multiscale(res, [(190, 190, 1.0)], gen)) * dome
+    slack = _multiscale(res, [(3, 3, 0.6), (7, 7, 0.4)], gen)
 
-    alb = torch.lerp(c_deep, c_mid, (0.25 + 0.75 * pebble * (0.85 + 0.15 * cell_d))[..., None])
-    alb = torch.lerp(alb, c_pull, (pull_up * 0.62)[..., None])
-    alb = (alb * (1.0 - 0.34 * pores[..., None]) * (1.0 - 0.38 * creases[..., None]) * (0.50 + 0.50 * ao[..., None])).clamp(0.020, 0.88)
-    # Rich waxy satin burnished crowns (0.24-0.38) vs matte pore valleys (0.74-0.86)!
-    rough = (0.78 - 0.48 * pebble - 0.08 * wear_mac + 0.24 * creases + 0.10 * pores).clamp(0.24, 0.86)
+    h_mm = 0.60 * dome * (0.55 + 0.45 * pair) + 0.10 * lift - 0.10 * valley - 0.26 * crease - 0.06 * pore + 0.018 * fine + 0.30 * slack
+    a_px = max(0.5, res / 700.0)
+    h_mm = _periodic_blur(h_mm, a_px, a_px)
+    normal, ao = _height_to_normal_hbao(h_mm, tile_mm=tile_mm, normal_blur_px=0.30, hbao_strength=1.10, max_radius_mm=4.0)
+
+    # 3. Oil and wax migrate off raised, flexed crowns (pull-up) and collect dark in the valleys
+    c_dark = torch.tensor([0.050, 0.020, 0.009], device=DEVICE)
+    c_body = torch.tensor([0.190, 0.078, 0.028], device=DEVICE)
+    c_pull = torch.tensor([0.400, 0.195, 0.076], device=DEVICE)
+    rub = _smoothstep(-0.9, 1.5, 0.75 * slack + 0.5 * _multiscale(res, [(5, 5, 0.6), (14, 14, 0.4)], gen))
+    flex = _periodic_blur(fold, res / 70.0, res / 70.0).clamp(0.0, 1.0)
+    crown = _smoothstep(0.35, 1.0, dome)
+    alb = torch.lerp(c_dark, c_body, (0.80 + 0.20 * _smoothstep(0.0, 0.8, dome))[..., None])
+    alb = torch.lerp(alb, c_pull, (crown * (0.05 + 0.45 * rub + 0.30 * flex) * (0.75 + 0.4 * lift)).clamp(0.0, 0.85)[..., None])
+    alb = alb * (1.0 + 0.07 * fine + 0.10 * slack)[..., None].clamp(0.7, 1.3)
+    alb = (alb * (1.0 - 0.16 * crease - 0.25 * pore)[..., None] * (0.62 + 0.38 * ao[..., None])).clamp(0.020, 0.80)
+    rough = (0.72 - 0.30 * crown - 0.07 * rub + 0.12 * crease + 0.05 * pore + 0.02 * fine).clamp(0.26, 0.78)
     _save_triplet(out_dir, "weathered_leather_2k", alb, normal, ao, rough, torch.zeros_like(rough))
-    print(f"  weathered_leather_2k  {time.perf_counter()-t0:.2f}s (Voronoi dermis pebbles, follicles & DoG flex creases)")
+    print(f"  weathered_leather_2k  {time.perf_counter()-t0:.2f}s (irregular dermis pebbles, grain-following creases & pull-up)")
 
 
 def gen_woven_denim(out_dir: Path, res: int = 1024, seed: int = 1721):

@@ -8,6 +8,7 @@ and CybrVybe engine binary `terrain_height.bin` grounding:
 """
 from __future__ import annotations
 
+import heapq
 import math
 import struct
 from pathlib import Path
@@ -191,16 +192,6 @@ def terrain_height_no_roots_vec(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return z.astype(np.float32)
 
 
-def creek_water_height_sim(x: float) -> float:
-    cy = creek_center_y(x)
-    return base_valley_height_sim(x, cy) - 0.25
-
-
-def creek_water_height_vec(x: np.ndarray) -> np.ndarray:
-    cy = creek_center_y_vec(x)
-    return (base_valley_height_vec(x, cy) - 0.25).astype(np.float32)
-
-
 def simulate_hydraulic_erosion_gpu(
     height_m: np.ndarray,
     cell_dx: float,
@@ -213,8 +204,11 @@ def simulate_hydraulic_erosion_gpu(
     deposit_k: float = 0.18,
     evap_k: float = 0.025,
     talus_angle_deg: float = 34.0,
+    bedrock_m: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Mei-Decaudin-Hu (2007) GPU Shallow-Water Virtual-Pipes Hydraulic + Thermal Talus Erosion PDE.
+
+    `bedrock_m` (same datum as `height_m`) is an unerodible floor: only the regolith above it can be entrained or slump.
 
     Evolves terrain height `H`, water depth `W`, 4-pipe outflow fluxes `(fL, fR, fT, fB)`, and suspended
     sediment `S` via exact shallow-water hydrostatic pressure gradients and stream-power erosion/deposition,
@@ -238,6 +232,9 @@ def simulate_hydraulic_erosion_gpu(
     strata = torch.sin(H * 2.1 + 1.4 * h_rock)
     erodibility = (0.95 + 0.30 * torch.tanh(h_rock * 1.4) + 0.18 * strata).clamp(0.38, 1.55)
     H = H + 0.025 * h_rock
+    bed = None if bedrock_m is None else torch.as_tensor(np.ascontiguousarray(bedrock_m, dtype=np.float32), device=device)
+    if bed is not None:
+        H = torch.maximum(H, bed)
 
     W = torch.zeros_like(H)
     S = torch.zeros_like(H)
@@ -317,6 +314,8 @@ def simulate_hydraulic_erosion_gpu(
         erode = (cap - S).clamp_min(0.0) * dissolve_k * erodibility
         deposit = (S - cap).clamp_min(0.0) * deposit_k
         dh_hyd = (deposit - erode).clamp(-0.032, 0.032)
+        if bed is not None:
+            dh_hyd = torch.maximum(dh_hyd, bed - H)
         H = H + dh_hyd
         S = (S - dh_hyd).clamp_min(0.0)
 
@@ -329,13 +328,19 @@ def simulate_hydraulic_erosion_gpu(
 
         # 6. 8-Neighbor isotropic thermal talus slumping (34 deg repose angle eliminates steep bank sawtooth!)
         Hp2 = F.pad(H[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+        full, lo, hi = slice(1, -1), slice(None, -2), slice(2, None)
+        pipes = [(0.11, tan_talus, nb) for nb in ((full, lo), (full, hi), (lo, full), (hi, full))]
+        pipes += [(0.078, tan_talus_d, nb) for nb in ((lo, lo), (lo, hi), (hi, lo), (hi, hi))]
+        # Scale each donor's total outflux to the regolith it holds: mass is conserved and bare rock sheds none
+        lim = torch.ones_like(H)
+        if bed is not None:
+            shed = sum(rate * (H - Hp2[nb] - tan_t).clamp_min(0.0) for rate, tan_t, nb in pipes)
+            lim = ((H - bed).clamp_min(0.0) / shed.clamp_min(1e-9)).clamp_max(1.0)
+        Lp = F.pad(lim[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
         flux_t = torch.zeros_like(H)
-        for nb in (Hp2[1:-1, :-2], Hp2[1:-1, 2:], Hp2[:-2, 1:-1], Hp2[2:, 1:-1]):
-            diff = nb - H
-            flux_t = flux_t + 0.11 * (diff.abs() - tan_talus).clamp_min(0.0) * torch.sign(diff)
-        for nb in (Hp2[:-2, :-2], Hp2[:-2, 2:], Hp2[2:, :-2], Hp2[2:, 2:]):
-            diff = nb - H
-            flux_t = flux_t + 0.078 * (diff.abs() - tan_talus_d).clamp_min(0.0) * torch.sign(diff)
+        for rate, tan_t, nb in pipes:
+            diff = Hp2[nb] - H
+            flux_t = flux_t + rate * torch.where(diff > 0.0, Lp[nb], lim) * (diff.abs() - tan_t).clamp_min(0.0) * torch.sign(diff)
         H = H + flux_t
 
         # 7. Evaporation
@@ -398,8 +403,6 @@ class UnifiedRootUpliftTerrain:
                 continue
             gx = XX[iy0 : iy1 + 1, ix0 : ix1 + 1] - tx
             gy = YY[iy0 : iy1 + 1, ix0 : ix1 + 1] - ty
-            r2 = gx * gx + gy * gy
-            r = np.sqrt(r2 + 1e-6)
 
             # Broad organic root-collar soil mound + subtle windthrow pit-and-mound hummock (zero cartoon starfish!)
             ell_ang = float(rng_m.uniform(0.0, math.pi))
@@ -516,8 +519,6 @@ def generate_biome_terrain(
     xs = np.linspace(-0.5 * extent_m, 0.5 * extent_m, nx, dtype=np.float32)
     ys = np.linspace(-0.5 * extent_m, 0.5 * extent_m, ny, dtype=np.float32)
     X, Y = np.meshgrid(xs, ys)
-    u = X / max(0.5 * extent_m, 1.0)
-    v = Y / max(0.5 * extent_m, 1.0)
 
     # Multi-octave spectral tectonic fBm
     fy = np.fft.fftfreq(ny)[:, None]
@@ -632,6 +633,92 @@ def _tile_cuda_layer(
     )
 
 
+def _smooth_binomial(a: np.ndarray, passes: int) -> np.ndarray:
+    """Repeated 3x3 binomial smoothing with replicated borders."""
+    cur = np.asarray(a, dtype=np.float32)
+    for _ in range(passes):
+        p = np.pad(cur, 1, mode="edge")
+        cur = 0.25 * cur + 0.125 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:]) + 0.0625 * (
+            p[:-2, :-2] + p[:-2, 2:] + p[2:, :-2] + p[2:, 2:]
+        )
+    return cur
+
+
+def _fill_depressions(H: np.ndarray) -> np.ndarray:
+    """Priority-flood (Barnes et al. 2014): lowest surface >= H from which every cell drains to the border (8 neighbours)."""
+    ny, nx = H.shape
+    filled = np.full((ny, nx), np.inf)
+    filled[[0, -1], :] = H[[0, -1], :]
+    filled[:, [0, -1]] = H[:, [0, -1]]
+    heap = [(float(filled[j, i]), int(j), int(i)) for j, i in np.argwhere(np.isfinite(filled))]
+    heapq.heapify(heap)
+    while heap:
+        z, j, i = heapq.heappop(heap)
+        for a in range(max(j - 1, 0), min(j + 2, ny)):
+            for b in range(max(i - 1, 0), min(i + 2, nx)):
+                if filled[a, b] == np.inf:
+                    filled[a, b] = max(z, float(H[a, b]))
+                    heapq.heappush(heap, (float(filled[a, b]), a, b))
+    return filled
+
+
+def _label_components(mask: np.ndarray) -> list[np.ndarray]:
+    """8-connected components of a boolean grid as `(n, 2)` arrays of (row, col)."""
+    ny, nx = mask.shape
+    todo = mask.copy()
+    out = []
+    for j0, i0 in np.argwhere(mask):
+        if not todo[j0, i0]:
+            continue
+        todo[j0, i0] = False
+        cells = [(int(j0), int(i0))]
+        for j, i in cells:  # grows while iterating
+            for a in range(max(j - 1, 0), min(j + 2, ny)):
+                for b in range(max(i - 1, 0), min(i + 2, nx)):
+                    if todo[a, b]:
+                        todo[a, b] = False
+                        cells.append((a, b))
+        out.append(np.asarray(cells))
+    return out
+
+
+def channels_and_pools(
+    H: np.ndarray, flow_accum: np.ndarray, water_depth: np.ndarray, slope_deg: np.ndarray,
+    *, speck_cells: int = 40, min_pool_depth_m: float = 0.30, freeboard_m: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Running-water cells and the level of still pools (-inf elsewhere); the one definition of inland water.
+
+    The routed fields alternate from cell to cell on flat ground, so they are smoothed before thresholding. Wet specks
+    below `speck_cells`, or a quarter of the largest stream where all streams are short, are not streams. A wet area
+    that lies mostly in one closed depression is a pond (an oxbow, a kettle): it is replaced by the depression filled
+    level to `freeboard_m` below its spill point, so the shoreline is the contour of the terrain and no film clings to
+    the slopes around it.
+    """
+    H = np.asarray(H, dtype=np.float64)
+    fl = _smooth_binomial(flow_accum / max(float(np.quantile(flow_accum, 0.94)), 1e-4), 3)
+    wd = _smooth_binomial(water_depth / max(float(np.quantile(water_depth, 0.96)), 1e-4), 3)
+    h_norm = (H - H.min()) / max(float(H.max() - H.min()), 1e-4)
+    chan = ((fl > 0.72) | (wd > 0.76)) & (h_norm < 0.46) & (slope_deg < 20.0)
+    level = np.full(H.shape, -np.inf)
+    wet_areas = _label_components(chan)
+    min_cells = min(speck_cells, max((len(c) for c in wet_areas), default=0) // 4)
+    for cells in wet_areas:
+        if len(cells) < min_cells:
+            chan[cells[:, 0], cells[:, 1]] = False
+    filled = _fill_depressions(H)
+    for pool in _label_components(filled - H > freeboard_m):
+        r, c = pool[:, 0], pool[:, 1]
+        if len(pool) < speck_cells or float((filled - H)[r, c].max()) < min_pool_depth_m:
+            continue
+        in_pool = np.zeros(H.shape, dtype=bool)
+        in_pool[r, c] = True
+        for cells in wet_areas:
+            if len(cells) >= min_cells and in_pool[cells[:, 0], cells[:, 1]].mean() > 0.5:
+                chan[cells[:, 0], cells[:, 1]] = False
+                level[r, c] = filled[r, c] - freeboard_m
+    return chan, level
+
+
 def build_terrain_water_mesh(
     H_m: np.ndarray,
     water_depth_m: np.ndarray,
@@ -669,30 +756,6 @@ def build_terrain_water_mesh(
         FL = np.asarray(Image.fromarray(FL).resize((nx, ny), Image.Resampling.BILINEAR), dtype=np.float32)
         WD = np.asarray(Image.fromarray(WD).resize((nx, ny), Image.Resampling.BILINEAR), dtype=np.float32)
 
-    # Smooth channel surface profile along thalweg (eliminates pebble jaggies while smoothly sloping downhill!)
-    def _box_smooth(a: np.ndarray, rad: int, iters: int = 3) -> np.ndarray:
-        out = a.astype(np.float32, copy=True)
-        for _ in range(iters):
-            p = np.pad(out, ((rad, rad), (rad, rad)), mode="edge")
-            cs = np.cumsum(p, axis=0)
-            v = (cs[2 * rad :, :] - np.vstack([np.zeros((1, p.shape[1]), np.float32), cs[:-2 * rad - 1, :]])) / float(2 * rad + 1)
-            # Re-pad accurately using sliding average
-            out = (
-                np.roll(out, -1, 0) + np.roll(out, 1, 0) + np.roll(out, -1, 1) + np.roll(out, 1, 1)
-                + 2.0 * out
-            ) / 6.0
-        return out
-
-    # Fast separable multi-pass smoothing
-    def _smooth2d(a: np.ndarray, passes: int = 8) -> np.ndarray:
-        cur = a.astype(np.float32, copy=True)
-        for _ in range(passes):
-            p = np.pad(cur, 1, mode="edge")
-            cur = 0.25 * cur + 0.125 * (p[:-2, 1:-1] + p[2:, 1:-1] + p[1:-1, :-2] + p[1:-1, 2:]) + 0.0625 * (
-                p[:-2, :-2] + p[:-2, 2:] + p[2:, :-2] + p[2:, 2:]
-            )
-        return cur
-
     Y_wat = np.full((ny, nx), base_y - 1.0, dtype=np.float32)
     active = np.zeros((ny, nx), dtype=bool)
 
@@ -702,19 +765,16 @@ def build_terrain_water_mesh(
         active |= (Y_ter < basin_y + 0.008)
 
     if creek_mode:
-        fl_q = max(float(np.quantile(FL, 0.94)), 1e-4)
-        fl_n = _smooth2d(FL / fl_q, passes=3)
-        wd_q = max(float(np.quantile(WD, 0.96)), 1e-4)
-        wd_n = _smooth2d(WD / wd_q, passes=3)
-        # Identify continuous incised valley creek thalwegs strictly inside valley floor (never flooding hilltops!)
         dy_t, dx_t = np.gradient(Y_ter, width_m / max(ny - 1, 1), width_m / max(nx - 1, 1))
-        sl_deg = np.degrees(np.arctan(np.hypot(dx_t, dy_t)))
-        is_chan = ((fl_n > 0.72) | (wd_n > 0.76)) & (Z_norm < 0.46) & (sl_deg < 20.0)
+        is_chan, pool_h = channels_and_pools(H, FL, WD, np.degrees(np.arctan(np.hypot(dx_t, dy_t))))
+        Y_pool = base_y + (pool_h - h_min) / h_rng * height_scale_m
+        active |= np.isfinite(pool_h)
+        fl_n = _smooth_binomial(FL / max(float(np.quantile(FL, 0.94)), 1e-4), 3)
         if bool(is_chan.any()):
             # Expand thalweg slightly so water edge tucks smoothly into sloped riverbanks
-            ch_dil = _smooth2d(is_chan.astype(np.float32), passes=3) > 0.18
+            ch_dil = _smooth_binomial(is_chan.astype(np.float32), passes=3) > 0.18
             # Smooth downhill water surface riding cleanly inside recessed riverbed
-            y_bed_smooth = _smooth2d(Y_ter, passes=5)
+            y_bed_smooth = _smooth_binomial(Y_ter, passes=5)
             y_creek = np.minimum(y_bed_smooth, Y_ter + float(creek_depth_m) * 0.55) + float(creek_depth_m) * (0.28 + 0.26 * np.clip(fl_n, 0.0, 1.3))
             Y_wat = np.where(ch_dil, np.maximum(Y_wat, y_creek), Y_wat)
             active |= ch_dil & (Y_wat > Y_ter + 0.012)
@@ -722,26 +782,31 @@ def build_terrain_water_mesh(
     if not bool(active.any()):
         return None
 
-    # Smooth final water elevation gently across transition between sloped creek & flat basin;
-    # for open sea basins keep the plane dead-flat and extend 4 cells landward under sloping beach
-    # so per-pixel terrain intersection draws a razor-smooth curved shoreline (zero coarse sawtooth!).
-    is_flat_open_sea = (not open_edge_trim) and (basin_frac is not None) and (basin_frac > 0.0) and (not creek_mode)
-    if is_flat_open_sea:
-        basin_y = base_y + float(basin_frac) * height_scale_m
-        Y_wat_sm = np.full((ny, nx), basin_y, dtype=np.float32)
+    # Standing water is dead flat and continues under the bank, so the shoreline is the exact terrain intersection.
+    # Only running water (creek cells and their immediate neighbours) follows the sloped, smoothed creek profile, whose
+    # dry neighbours dip 5 cm below ground so the surface edge is tucked into the bank.
+    has_basin = basin_frac is not None and basin_frac > 0.0
+    basin_y = base_y + float(basin_frac) * height_scale_m if has_basin else -np.inf
+    if creek_mode:
+        Y_creek = _smooth_binomial(np.where(active, Y_wat, Y_ter - 0.08), passes=3)
+        Y_creek = np.where(active, Y_creek, np.minimum(Y_creek, Y_ter - 0.05))
+        near = active & (Y_wat > basin_y + 1e-4)
+        p = np.pad(near, 1, mode="edge")
+        near = p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | p[:-2, :-2] | p[:-2, 2:] | p[2:, :-2] | p[2:, 2:]
+        Y_wat_sm = np.where(near, np.maximum(Y_creek, basin_y), basin_y) if has_basin else Y_creek
+        # Pools stay level one cell under their banks (every cell bordering a pool is higher than its surface)
+        p = np.pad(Y_pool, 1, constant_values=-np.inf)
+        Y_rim = np.max([p[1 + dj : ny + 1 + dj, 1 + di : nx + 1 + di] for dj in (-1, 0, 1) for di in (-1, 0, 1)], axis=0)
+        Y_wat_sm = np.where(np.isfinite(Y_rim), np.maximum(Y_rim, basin_y), Y_wat_sm)
     else:
-        Y_wat_sm = _smooth2d(np.where(active, Y_wat, Y_ter - 0.08), passes=3)
-        if basin_frac is not None and basin_frac > 0.0:
-            basin_y = base_y + float(basin_frac) * height_scale_m
-            Y_wat_sm = np.maximum(Y_wat_sm, basin_y)
-        Y_wat_sm = np.where(active, Y_wat_sm, np.minimum(Y_wat_sm, Y_ter - 0.05))
+        Y_wat_sm = np.full((ny, nx), basin_y)
+    Y_wat_sm = Y_wat_sm.astype(np.float32)
 
     depth_vis = np.maximum(0.0, Y_wat_sm - Y_ter)
     # Mask quads that have genuine visible water (at least 1 corner submerged or immediately touching bank)
     cx, cz = float(center_xz[0]), float(center_xz[1])
-    edge_f = 0.496 if open_edge_trim else 0.500
-    xs = np.linspace(-edge_f * width_m, edge_f * width_m, nx, dtype=np.float32)
-    zs = np.linspace(-edge_f * width_m, edge_f * width_m, ny, dtype=np.float32)
+    xs = np.linspace(-0.5 * width_m, 0.5 * width_m, nx, dtype=np.float32)
+    zs = np.linspace(-0.5 * width_m, 0.5 * width_m, ny, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
 
     # Subtle shoreline/riffle foam weight (1 near very shallow bank/rapids, 0 in deep calm water)
@@ -755,8 +820,9 @@ def build_terrain_water_mesh(
         (depth_vis[:-1, :-1] > 0.0005) | (depth_vis[:-1, 1:] > 0.0005)
         | (depth_vis[1:, :-1] > 0.0005) | (depth_vis[1:, 1:] > 0.0005)
     )
-    if is_flat_open_sea:
-        for _ in range(4):
+    if has_basin:
+        # Continue the sheet landward: open sea 4 cells under the beach, lakes 1 cell under the bank
+        for _ in range(4 if (not creek_mode and not open_edge_trim) else 1):
             p = np.pad(cell_wet, 1, mode="edge")
             cell_wet = p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:] | p[1:-1, 1:-1]
     if open_edge_trim:
@@ -1633,6 +1699,54 @@ def simulate_glacial_cirque_fjord_pde_gpu(
     return H.cpu().numpy().astype(np.float32)
 
 
+def kopje_bedrock_surface(ny: int, nx: int, dx: float, *, seed: int = 509) -> tuple[np.ndarray, np.ndarray]:
+    """Sound-granite surface of three jointed tors; returns `(elevation_m, rho)`.
+
+    Two steep joint sets (24 deg from the grid, 2.4-6.0 m and 2.0-4.6 m apart, cross joints offset between slabs) cut
+    each tor into blocks. A block's top is one plane, stepped in 1.5 m exfoliation sheets under a convex bornhardt
+    envelope, and its corners are weathered to a 0.65 m radius. Elevation is -50 m where no rock is exposed; `rho` is
+    the normalised distance to the nearest tor (1 at its nominal foot).
+    """
+    rng = np.random.default_rng(int(seed) + 97)
+    Lx, Ly = dx * (nx - 1), dx * (ny - 1)
+    X, Z = np.meshgrid(np.linspace(-0.5 * Lx, 0.5 * Lx, nx), np.linspace(-0.5 * Ly, 0.5 * Ly, ny))
+    ph = rng.uniform(0.0, 2.0 * math.pi, 4)
+    c, s = math.cos(math.radians(24.0)), math.sin(math.radians(24.0))
+    # Joints are gently curved: +-0.35 m over tens of metres
+    p = X * c + Z * s + 0.35 * np.sin(0.16 * Z + ph[0]) * np.cos(0.11 * X + ph[1])
+    q = -X * s + Z * c + 0.35 * np.sin(0.14 * X + ph[2]) * np.cos(0.13 * Z + ph[3])
+    span = 0.5 * math.hypot(Lx, Ly) + 8.0
+
+    def _joints(lo: float, hi: float) -> np.ndarray:
+        return -span - rng.uniform(0.0, hi) + np.concatenate([[0.0], np.cumsum(rng.uniform(lo, hi, int(2.0 * span / lo) + 8))])
+
+    tors = ((-0.40, -0.32, 0.26, 0.22, 10.4), (-0.12, -0.41, 0.19, 0.17, 8.0), (-0.50, -0.05, 0.18, 0.16, 7.2))
+    hx, hz, sheet, r_c = 0.5 * Lx, 0.5 * Ly, 1.5, 0.65
+    rho = np.min([np.hypot((X / hx - tx) / rx, (Z / hz - tz) / rz) for tx, tz, rx, rz, _ in tors], axis=0)
+    bp = _joints(2.4, 6.0)
+    ip = np.searchsorted(bp, p, side="right") - 1
+    H = np.full((ny, nx), -50.0)
+    for i in np.unique(ip):
+        m = ip == i
+        bq = _joints(2.0, 4.6)
+        iq = np.searchsorted(bq, q[m], side="right") - 1
+        w_p, w_q = bp[i + 1] - bp[i], bq[iq + 1] - bq[iq]
+        cp, cq = 0.5 * (bp[i + 1] + bp[i]), 0.5 * (bq[iq + 1] + bq[iq])
+        cx, cz = (cp * c - cq * s) / hx, (cp * s + cq * c) / hz
+        r1, r2, r3 = rng.random((3, len(bq)))[:, iq]
+        top = np.zeros(len(iq))
+        for tx, tz, rx, rz, cap in tors:
+            r_b = np.hypot((cx - tx) / rx, (cz - tz) / rz) + 0.42 * (r1 - 0.5)
+            top = np.maximum(top, cap * (1.0 - np.clip(r_b, 0.0, 1.0) ** 2.4))
+        top = np.floor(top / sheet) * sheet
+        fp, fq = (p[m] - cp) / w_p, (q[m] - cq) / w_q
+        tilt = 0.7 * (r2 - 0.5) + 0.55 * (r3 - 0.5) * fp + 0.45 * (r2 - 0.5) * fq
+        edge = np.minimum(w_p * (0.5 - np.abs(fp)), w_q * (0.5 - np.abs(fq)))
+        shoulder = r_c * (1.0 - np.sqrt(np.maximum(0.0, 1.0 - (1.0 - np.clip(edge, 0.0, r_c) / r_c) ** 2)))
+        H[m] = np.where(top > 0.0, 1.9 + top + tilt - shoulder, -50.0)
+    return H.astype(np.float32), rho.astype(np.float32)
+
+
 def simulate_differential_weathering_basin_pde_gpu(
     H0: np.ndarray,
     dx: float,
@@ -1678,29 +1792,21 @@ def simulate_differential_weathering_basin_pde_gpu(
             H = H * (1.0 - 0.82 * lag_m)
             H = (H - H.min()).clamp_min(0.0)
         else:
-            # Saprolite etchplain stripping around craggy flat-topped jointed granite kopje tors + SE watering pan
-            def _tor(cx_t: float, cy_t: float, rx_t: float, ry_t: float, cap_h: float):
-                r_j = torch.sqrt(((X - cx_t) / rx_t).pow(2) + ((Y - cy_t) / ry_t).pow(2) + 1e-6)
-                # Warped angular footprint + stepped flat-topped plateau bench (zero smooth Play-Doh cones!)
-                r_w = r_j + 0.24 * (joint - 0.5)
-                raw = (1.15 - r_w).clamp(0.0, 1.0).pow(1.6)
-                stepped = torch.tanh(raw * 3.1) * 0.72 + (raw > 0.36).float() * 0.18 * (raw - 0.36).clamp_min(0.0)
-                return (cap_h * (stepped * 0.90 + 0.14 * (joint - 0.3) * (raw > 0.18).float())).clamp_min(0.0)
-
-            tor1 = _tor(-0.40, -0.32, 0.24, 0.20, 10.6)
-            tor2 = _tor(-0.14, -0.39, 0.18, 0.16, 8.2)
-            tor3 = _tor(-0.49, -0.06, 0.17, 0.15, 7.6)
-            kopje_h = torch.maximum(tor1, torch.maximum(tor2, tor3))
-            kopje_hard = (kopje_h / 9.2).clamp(0.0, 1.0)
+            # Etchplain stripping: weathered saprolite (soft, relaxes to repose) is lowered around sound granite (hard,
+            # keeps its joint-bounded faces). The exposed surface is the higher of the two.
+            rock_np, rho_np = kopje_bedrock_surface(ny, nx, float(dx), seed=seed)
+            rock = torch.as_tensor(rock_np, device=device)
+            rho = torch.as_tensor(rho_np, device=device)
             pan = torch.exp(-(((X - 0.28) / 0.24).pow(2) + ((Y - 0.26) / 0.21).pow(2)))
-            H = H_cr * (0.16 + 0.26 * kopje_hard) + kopje_h + 1.85 - 2.6 * pan + 0.55 * (X * 0.28 - Y * 0.32)
+            pediment = 1.3 * torch.exp(-(rho / 1.1).pow(4.0)) * (0.8 + 0.4 * joint)
+            S = H_cr * 0.16 + 1.85 + 0.55 * (X * 0.28 - Y * 0.32) - 2.6 * pan + pediment
             for _ in range(max(1, int(steps))):
-                soft = (1.0 - kopje_hard).clamp(0.05, 1.0)
-                H_sm = F.avg_pool2d(F.pad(H[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
-                H = H + 0.22 * soft * (H_sm - H) - 0.014 * soft * (1.0 - pan)
-                H = _apply_thermal_talus_cap_gpu(H, dx, repose_deg=39.5, rate=0.14)
-            H = H * (1.0 - 0.78 * pan)
-            H = (H - H.min()).clamp_min(0.0)
+                S_sm = F.avg_pool2d(F.pad(S[None, None], (2, 2, 2, 2), mode="replicate"), 5, stride=1)[0, 0]
+                S = S + 0.22 * (S_sm - S) - 0.014 * (1.0 - pan)
+                S = _apply_thermal_talus_cap_gpu(S, dx, repose_deg=33.0, rate=0.14)
+            # Pan deflation and the datum act on the saprolite only: the bedrock keeps its absolute elevation
+            S = S * (1.0 - 0.78 * pan)
+            H = torch.maximum(S - S.min(), rock)
     return H.cpu().numpy().astype(np.float32)
 
 
@@ -1842,6 +1948,97 @@ def simulate_alluvial_meander_pde_gpu(
     return H.cpu().numpy().astype(np.float32)
 
 
+def upsample_corner_aligned(a: np.ndarray, ny: int, nx: int, *, cubic: bool = False) -> np.ndarray:
+    """Resample a vertex grid whose first/last samples sit exactly ON the domain edges (`linspace(-L/2, L/2, n)`).
+
+    Image resizers treat samples as pixel centres, which shifts vertex data by up to half a coarse cell towards the
+    border. Corner alignment maps node 0 -> 0 and node n-1 -> m-1. Both kernels reproduce a linear field exactly up to
+    the edge: the cubic one is Catmull-Rom (torch's a = -0.75 bicubic ripples on slopes) with linear ghost nodes.
+    """
+    out = np.asarray(a, dtype=np.float64)
+    if out.shape == (ny, nx):
+        return out.astype(np.float32)
+    for axis, m in ((0, ny), (1, nx)):
+        v = np.moveaxis(out, axis, 0)
+        n = v.shape[0]
+        t = np.linspace(0.0, n - 1.0, m)
+        i = np.minimum(t.astype(np.int64), n - 2)
+        s = (t - i)[:, None]
+        if cubic:
+            g = np.concatenate([2.0 * v[:1] - v[1:2], v, 2.0 * v[-1:] - v[-2:-1]])
+            p0, p1, p2, p3 = g[i], g[i + 1], g[i + 2], g[i + 3]
+            r = p1 + 0.5 * s * (p2 - p0 + s * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + s * (3.0 * (p1 - p2) + p3 - p0)))
+        else:
+            r = v[i] * (1.0 - s) + v[i + 1] * s
+        out = np.moveaxis(r, 0, axis)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+_OUTER_RING_DIST_M = (1.2, 3.0, 6.0, 10.0, 15.0, 22.0, 31.0, 43.0, 60.0, 85.0, 125.0, 190.0, 290.0)
+_OUTER_RING_DIST_SEA_M = (480.0, 850.0, 1500.0)
+_OUTER_PERIM_STRIDE = 4
+
+
+def _perimeter_rc(ny: int, nx: int) -> np.ndarray:
+    """Closed (row, col) walk around a vertex grid: top, right, bottom, left."""
+    return np.array(
+        [(0, i) for i in range(nx - 1)]
+        + [(j, nx - 1) for j in range(ny - 1)]
+        + [(ny - 1, i) for i in range(nx - 1, 0, -1)]
+        + [(j, 0) for j in range(ny - 1, 0, -1)],
+        dtype=np.int64,
+    )
+
+
+def _outer_kept_rays(ny: int, nx: int) -> np.ndarray:
+    """Perimeter-walk indices that continue outward: every `_OUTER_PERIM_STRIDE`-th vertex per side, always the corners."""
+    starts = np.cumsum([0, nx - 1, ny - 1, nx - 1])
+    return np.concatenate([s + np.arange(0, n, _OUTER_PERIM_STRIDE) for s, n in zip(starts, (nx - 1, ny - 1, nx - 1, ny - 1))])
+
+
+def _extend_heightfield_c1(
+    H: np.ndarray, extent_m: float, px: np.ndarray, pz: np.ndarray, *, ocean_y: float | None, grad_len_m: float = 8.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extend a square heightfield beyond its perimeter with matching height AND slope; returns `(height, sea_weight)`.
+
+    Transfinite Hermite interpolation: every perimeter sample b_i votes with weight ds / |p - b_i|^3 for its own tangent
+    plane `y_i + exp(-r/grad_len) * grad H_i . (p - b_i)`. The kernel is singular on the perimeter, so value and normal
+    slope are reproduced there (C1 join), and it is analytic everywhere outside, so the square's diagonals cannot crease.
+    Far away it relaxes to the perimeter mean.
+    """
+    import torch
+
+    ny, nx = H.shape
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    rc = _perimeter_rc(ny, nx)
+    dz, dx = extent_m / (ny - 1), extent_m / (nx - 1)
+    gz, gx = np.gradient(H.astype(np.float64), dz, dx)
+
+    def _t(a) -> "torch.Tensor":
+        return torch.as_tensor(np.asarray(a, dtype=np.float64), device=device)
+
+    r_i, c_i = rc[:, 0], rc[:, 1]
+    bx, bz = _t(c_i * dx - 0.5 * extent_m), _t(r_i * dz - 0.5 * extent_m)
+    by, bgx, bgz = _t(H[r_i, c_i]), _t(gx[r_i, c_i]), _t(gz[r_i, c_i])
+    if ocean_y is None:
+        b_sea = torch.zeros_like(by)
+    else:
+        s = ((float(ocean_y) + 0.5 - by) / 0.8).clamp(0.0, 1.0)
+        b_sea = s * s * (3.0 - 2.0 * s)
+    qx, qz = _t(px).reshape(-1), _t(pz).reshape(-1)
+    out_h, out_s = [], []
+    for q0 in range(0, len(qx), 2048):
+        ddx = qx[q0 : q0 + 2048, None] - bx[None]
+        ddz = qz[q0 : q0 + 2048, None] - bz[None]
+        r = torch.sqrt(ddx * ddx + ddz * ddz).clamp_min(1e-6)
+        w = r.pow(-3.0)
+        w = w / w.sum(dim=1, keepdim=True)
+        plane = by[None] + torch.exp(-r / grad_len_m) * (bgx[None] * ddx + bgz[None] * ddz)
+        out_h.append((w * plane).sum(dim=1))
+        out_s.append((w * b_sea[None]).sum(dim=1))
+    return torch.cat(out_h).cpu().numpy().reshape(np.shape(px)), torch.cat(out_s).cpu().numpy().reshape(np.shape(px))
+
+
 def simulate_outer_watershed_terrain(
     H_core: np.ndarray,
     extent_m: float,
@@ -1852,10 +2049,15 @@ def simulate_outer_watershed_terrain(
     ocean_y: float | None = None,
     seed: int = 101,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Generate a coarse outer watershed terrain ring stitched watertightly to `H_core` perimeter (ZERO sin/cos skirt!)."""
+    """Outer watershed ring stitched vertex-for-vertex to the `H_core` perimeter; returns `(pos, uv, idx, col)`.
+
+    Height = C1 extension of the core (`_extend_heightfield_c1`) + an independent tectonic crust that fades in with zero
+    value and zero slope at the join. Seaward sectors are lowered smoothly to -18 m by a continuous sea weight.
+    Vertex layout: ring 0 = the full perimeter walk (`_perimeter_rc`), then one ring per distance on the
+    `_outer_kept_rays` (see `sample_outer_watershed_height`).
+    """
     H_c = np.asarray(H_core, dtype=np.float32)
     ny, nx = H_c.shape
-    h_med = float(np.median(H_c))
     outer_ext = extent_m * float(outer_scale)
     core_relief = float(H_c.max() - H_c.min())
     if core_relief < 1.0:
@@ -1863,70 +2065,81 @@ def simulate_outer_watershed_terrain(
     else:
         H_out_raw, _ = generate_tectonic_crust_gpu(outer_grid, outer_grid, outer_ext, beta=2.2, relief_m=max(6.0, core_relief * 0.85), seed=seed + 503)
         H_out_raw = H_out_raw - float(np.median(H_out_raw))
+    H_out = upsample_corner_aligned(H_out_raw, outer_grid * 6, outer_grid * 6, cubic=True)
 
-    # Build stitched radial perimeter skirt sampled directly from simulated outer watershed heightfield!
     half = 0.5 * extent_m
-    xs = np.linspace(-half, half, nx, dtype=np.float32)
-    zs = np.linspace(-half, half, ny, dtype=np.float32)
-    perim_rc = (
-        [(0, i) for i in range(nx - 1)]
-        + [(j, nx - 1) for j in range(ny - 1)]
-        + [(ny - 1, i) for i in range(nx - 1, 0, -1)]
-        + [(j, 0) for j in range(ny - 1, 0, -1)]
-    )
-    M = len(perim_rc)
-    rings_dist = [0.0, 6.0, 16.0, 34.0, 68.0, 135.0, 290.0]
-    n_r = len(rings_dist)
-    P = np.empty((n_r * M, 3), np.float32)
-    U = np.empty((n_r * M, 2), np.float32)
-    C = np.ones((n_r * M, 4), np.float32)
+    rc = _perimeter_rc(ny, nx)
+    M = len(rc)
+    bx = -half + rc[:, 1] * (extent_m / (nx - 1))
+    bz = -half + rc[:, 0] * (extent_m / (ny - 1))
+    keep = _outer_kept_rays(ny, nx)
+    Mo = len(keep)
+    rings = np.asarray(_OUTER_RING_DIST_M + (_OUTER_RING_DIST_SEA_M if ocean_y is not None else ()), dtype=np.float64)
+    rl = np.hypot(bx[keep], bz[keep])
+    px = bx[keep][None] * (1.0 + rings[:, None] / rl[None])
+    pz = bz[keep][None] * (1.0 + rings[:, None] / rl[None])
 
-    def _samp_outer(px: float, pz: float) -> float:
-        uu = float(np.clip((px / outer_ext + 0.5) * (outer_grid - 1), 0.0, outer_grid - 1.001))
-        vv = float(np.clip((pz / outer_ext + 0.5) * (outer_grid - 1), 0.0, outer_grid - 1.001))
-        x0, y0 = int(uu), int(vv)
-        fx, fy = uu - x0, vv - y0
-        x1, y1 = min(outer_grid - 1, x0 + 1), min(outer_grid - 1, y0 + 1)
-        return float(
-            (1 - fx) * (1 - fy) * H_out_raw[y0, x0]
-            + fx * (1 - fy) * H_out_raw[y0, x1]
-            + (1 - fx) * fy * H_out_raw[y1, x0]
-            + fx * fy * H_out_raw[y1, x1]
-        )
+    def _fade(t: np.ndarray) -> np.ndarray:
+        t = np.clip(t, 0.0, 1.0)
+        return t * t * (3.0 - 2.0 * t)
 
-    for k, (rj, ri) in enumerate(perim_rc):
-        x0 = float(xs[ri]); z0 = float(zs[rj]); y0 = float(H_c[rj, ri])
-        rlen = max(math.hypot(x0, z0), 1e-4)
-        ux, uz = x0 / rlen, z0 / rlen
-        is_sea = (ocean_y is not None and y0 < ocean_y + 0.15)
-        for ri_k, dist in enumerate(rings_dist):
-            dist_use = dist * 5.2 if is_sea else dist
-            px = x0 + ux * dist_use
-            pz = z0 + uz * dist_use
-            if ri_k == 0:
-                py = y0 - 0.02
-            elif is_sea:
-                f = dist / rings_dist[-1]
-                py = min(y0, ocean_y - 0.25) - 18.0 * f
-            else:
-                f = dist / rings_dist[-1]
-                w_blend = min(1.0, dist / 75.0)
-                py_far = y0 * (1.0 - 0.28 * f) + h_med * (0.28 * f) + _samp_outer(px, pz) * (0.45 + 0.40 * f)
-                py = y0 * (1.0 - w_blend) + py_far * w_blend
-            idx = ri_k * M + k
-            P[idx] = [px, py, pz]
-            U[idx] = [px / max(float(tile_m), 0.1), pz / max(float(tile_m), 0.1)]
-            sh = 0.92 - 0.14 * (ri_k / float(n_r - 1))
-            C[idx] = [sh, sh, sh, 1.0]
+    # Euclidean distance to the core square (not ray length, which jumps in slope across the diagonals)
+    d = np.hypot(np.maximum(np.abs(px) - half, 0.0), np.maximum(np.abs(pz) - half, 0.0))
+    h_ext, sea = _extend_heightfield_c1(H_c, extent_m, px, pz, ocean_y=ocean_y)
+    n_o = H_out.shape[0]
+    uo = np.clip((px / outer_ext + 0.5) * (n_o - 1), 0.0, n_o - 1.001)
+    vo = np.clip((pz / outer_ext + 0.5) * (n_o - 1), 0.0, n_o - 1.001)
+    iu, iv = uo.astype(np.int64), vo.astype(np.int64)
+    fu, fv = uo - iu, vo - iv
+    tect = (1 - fv) * ((1 - fu) * H_out[iv, iu] + fu * H_out[iv, iu + 1]) + fv * ((1 - fu) * H_out[iv + 1, iu] + fu * H_out[iv + 1, iu + 1])
+    tect = tect * _fade(d / 48.0) * (0.78 + 0.48 * _fade(d / 210.0)) * (1.0 - _fade((d - 290.0) / 300.0))
+    y_o = h_ext + tect * (1.0 - sea) - sea * 18.0 * _fade(d / 220.0)
 
-    tris = []
-    for ri_k in range(n_r - 1):
-        base0 = ri_k * M
-        base1 = (ri_k + 1) * M
-        for k in range(M):
-            kn = (k + 1) % M
-            a0, b0 = base0 + k, base0 + kn
-            c0, d0 = base1 + k, base1 + kn
-            tris.extend([a0, b0, c0, b0, d0, c0])
-    I = np.asarray(tris, np.uint32)
-    return P, U, I, C
+    n_r = len(rings)
+    P = np.empty((M + n_r * Mo, 3), np.float32)
+    P[:M] = np.stack([bx, H_c[rc[:, 0], rc[:, 1]], bz], axis=-1)
+    P[M:] = np.stack([px, y_o, pz], axis=-1).reshape(-1, 3)
+    U = (P[:, [0, 2]] / max(float(tile_m), 0.1)).astype(np.float32)
+    sh = 0.94 - 0.14 * np.concatenate([np.zeros(M), _fade(d / 290.0).reshape(-1)])
+    C = np.stack([sh, sh, sh, np.ones_like(sh)], axis=-1).astype(np.float32)
+
+    # Ring 0 -> ring 1: fan each group of perimeter edges onto its kept ray, then one triangle to the next kept ray
+    k = np.arange(M)
+    j = np.searchsorted(keep, k, side="right") - 1
+    fan = np.stack([k, (k + 1) % M, M + j], axis=-1)
+    jo = np.arange(Mo)
+    k_next = keep[(jo + 1) % Mo]
+    bridge = np.stack([k_next, M + (jo + 1) % Mo, M + jo], axis=-1)
+    tris = [fan, bridge]
+    for r_k in range(n_r - 1):
+        b0, b1 = M + r_k * Mo, M + (r_k + 1) * Mo
+        jn = (jo + 1) % Mo
+        tris += [np.stack([b0 + jo, b0 + jn, b1 + jo], axis=-1), np.stack([b0 + jn, b1 + jn, b1 + jo], axis=-1)]
+    return P, U, np.concatenate(tris).astype(np.uint32).reshape(-1), C
+
+
+def sample_outer_watershed_height(P: np.ndarray, grid_shape: tuple[int, int], extent_m: float, x: float, z: float) -> float:
+    """Height of the `simulate_outer_watershed_terrain` mesh at `(x, z)` outside the core square."""
+    ny, nx = grid_shape
+    M = 2 * (nx - 1) + 2 * (ny - 1)
+    keep = _outer_kept_rays(ny, nx)
+    Mo = len(keep)
+    half = 0.5 * extent_m
+    c = half / max(abs(x), abs(z), 1e-9)
+    bx, bz = x * c, z * c
+    dist = max(0.0, math.hypot(x, z) - math.hypot(bx, bz))
+    u, v = (bx / extent_m + 0.5) * (nx - 1), (bz / extent_m + 0.5) * (ny - 1)
+    if abs(z) >= abs(x):
+        k = u if z < 0.0 else (nx - 1) + (ny - 1) + (nx - 1 - u)
+    else:
+        k = (nx - 1) + v if x > 0.0 else 2 * (nx - 1) + (ny - 1) + (ny - 1 - v)
+    k = k % M
+    k0 = int(k)
+    y0 = float(P[k0, 1]) * (1.0 - (k - k0)) + float(P[(k0 + 1) % M, 1]) * (k - k0)
+    j0 = int(np.searchsorted(keep, k0, side="right")) - 1
+    k_end = int(keep[j0 + 1]) if j0 + 1 < Mo else M
+    tj = (k - int(keep[j0])) / (k_end - int(keep[j0]))
+    ring_y = P[M:, 1].reshape(-1, Mo)
+    prof = ring_y[:, j0] * (1.0 - tj) + ring_y[:, (j0 + 1) % Mo] * tj
+    rings = (_OUTER_RING_DIST_M + _OUTER_RING_DIST_SEA_M)[: len(prof)]
+    return float(np.interp(dist, (0.0,) + rings, np.concatenate([[y0], prof])))

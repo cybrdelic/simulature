@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
 
 from simulature.climate.weather_fields import ClimateConfig, simulate_snowpack_accumulation, solve_climate_fields
 from simulature.ecology._biophysics import (
@@ -37,7 +38,8 @@ from simulature.ecology._biophysics import (
     solve_regolith_creep_pde_gpu,
     solve_rothermel_wildfire_gpu,
 )
-from simulature.terrain.uplift_hydrology import simulate_hydraulic_erosion_gpu, terrain_height_no_roots_vec
+from simulature.terrain.uplift_hydrology import channels_and_pools, simulate_hydraulic_erosion_gpu
+from simulature.terrain.volumetric_strata import solve_darcy_richards_horizons_gpu
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -89,7 +91,7 @@ SPECIES_TRAITS: dict[str, SpeciesTrait] = {
     "california_fan_palm": SpeciesTrait("california_fan_palm", True,  0.48, 0.95, 1.00, 0.24, 0.62, 0.95, 0.26, 24.0, 2.5, 14.0, 0.50, 0.24, 0.26, 0.42, 0.24, 3.0, 0.75, 0.78, 16.0),
     "desert_joshua_tree":  SpeciesTrait("desert_joshua_tree",  True,  0.55, 0.96, 1.00, 0.015, 0.10, 0.32, 0.12, 26.0, 1.4,  6.2, 0.42, 0.09, 0.36, 0.85, 0.08, 1.6, 0.35, 0.45, 14.0),
     # --- Biophysical Non-Woody Plants & Understory ---
-    "saguaro_cactus":      SpeciesTrait("saguaro_cactus",      True,  0.55, 0.96, 1.00, 0.015, 0.09, 0.28, 0.10, 28.0, 1.6,  6.2, 0.46, 0.08, 0.22, 0.90, 0.08, 1.2, 0.12, 0.25, 12.0),
+    "saguaro_cactus":      SpeciesTrait("saguaro_cactus",      True,  0.55, 0.96, 1.00, 0.015, 0.09, 0.28, 0.10, 28.0, 1.6,  8.3, 0.46, 0.13, 0.22, 0.90, 0.08, 1.2, 0.12, 0.25, 12.0),
     "prickly_pear":        SpeciesTrait("prickly_pear",        False, 0.50, 0.95, 1.00, 0.015, 0.11, 0.36, 0.07, 30.0, 0.5,  1.1, 0.10, 0.06, 0.55, 0.85, 0.22, 0.8, 0.10, 0.30,  6.0),
     "blue_agave":          SpeciesTrait("blue_agave",          False, 0.50, 0.95, 1.00, 0.015, 0.12, 0.38, 0.08, 32.0, 0.5,  1.1, 0.12, 0.07, 0.60, 0.85, 0.22, 0.9, 0.10, 0.35,  6.0),
     "sagebrush":           SpeciesTrait("sagebrush",           False, 0.48, 0.92, 1.00, 0.020, 0.16, 0.48, 0.07, 34.0, 0.5,  1.2, 0.08, 0.08, 0.65, 0.80, 0.20, 1.0, 0.45, 0.25,  8.0),
@@ -139,6 +141,11 @@ class BiomeSpec:
     target_canopy_cap: int = 88
     target_understory_cap: int = 240
     has_lianas: bool = False
+    # Thomas-process canopy recruitment: `clump_count` establishment sites with Gaussian spread `clump_sigma_m` (0 = off)
+    clump_count: int = 0
+    clump_sigma_m: float = 0.0
+    # Relative establishment odds per canopy species (missing = 1.0), e.g. a rare understory accent tree
+    canopy_odds: dict[str, float] = field(default_factory=dict)
 
 
 BIOME_SPECS: dict[str, BiomeSpec] = {
@@ -168,6 +175,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         ground_mat="coastal_sand_2k", rock_mat="red_slickrock_2k", talus_mat="red_slickrock_2k",
         riparian_mat="coastal_sand_2k", bed_mat="red_slickrock_2k", boulder_mat="red_slickrock_2k",
         target_canopy_cap=48, target_understory_cap=320,
+        clump_count=9, clump_sigma_m=3.6,
     ),
     "tropical_rainforest": BiomeSpec(
         name="tropical_rainforest", title="Tropical Basalt Waterfall Rainforest",
@@ -196,6 +204,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         ground_mat="broadleaf_litter_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
         target_canopy_cap=180, target_understory_cap=760,
+        canopy_odds={"japanese_red_maple": 0.10},
     ),
     # --- WAVE 2 BIOMES ---
     "coastal_bluff": BiomeSpec(
@@ -222,8 +231,8 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         sim_years=95, fire_year=None, water_basin_frac=0.22, creek_mode=False, creek_depth_m=0.0,
         light_preset="arctic_low",
         water_attenuation_rgb=(0.18, 0.46, 0.68), water_attenuation_dist=2.4,
-        ground_mat="alpine_snow_crust_2k", rock_mat="columnar_basalt_2k", talus_mat="glacial_blue_ice_2k",
-        riparian_mat="alpine_snow_crust_2k", bed_mat="river_cobbles_2k", boulder_mat="glacial_blue_ice_2k",
+        ground_mat="velvet_moss_carpet_2k", rock_mat="columnar_basalt_2k", talus_mat="glacial_blue_ice_2k",
+        riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="glacial_blue_ice_2k",
         target_canopy_cap=28, target_understory_cap=180,
     ),
     "savanna_steppe": BiomeSpec(
@@ -239,6 +248,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         ground_mat="mudflat_clay_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="mudflat_clay_2k", bed_mat="mudflat_clay_2k", boulder_mat="sierra_granite_2k",
         target_canopy_cap=58, target_understory_cap=620,
+        clump_count=9, clump_sigma_m=4.6,
     ),
     "mangrove_karst_wetland": BiomeSpec(
         name="mangrove_karst_wetland", title="Intertidal Mangrove & Karst Travertine Lagoon",
@@ -253,6 +263,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         ground_mat="mudflat_clay_2k", rock_mat="karst_travertine_2k", talus_mat="karst_travertine_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="coastal_sand_2k", boulder_mat="karst_travertine_2k",
         target_canopy_cap=72, target_understory_cap=440,
+        clump_count=11, clump_sigma_m=2.7,
     ),
     # --- WAVE 3 BIOMES ---
     "volcanic_basalt_field": BiomeSpec(
@@ -279,7 +290,7 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         sim_years=110, fire_year=None, water_basin_frac=0.18, creek_mode=True, creek_depth_m=0.40,
         light_preset="winter_crisp",
         water_attenuation_rgb=(0.24, 0.72, 0.88), water_attenuation_dist=2.2,
-        ground_mat="alpine_snow_crust_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
+        ground_mat="sierra_granite_2k", rock_mat="sierra_granite_2k", talus_mat="sierra_granite_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="sierra_granite_2k",
         target_canopy_cap=46, target_understory_cap=320,
     ),
@@ -296,19 +307,21 @@ BIOME_SPECS: dict[str, BiomeSpec] = {
         ground_mat="broadleaf_litter_2k", rock_mat="coastal_sandstone_2k", talus_mat="river_cobbles_2k",
         riparian_mat="velvet_moss_carpet_2k", bed_mat="river_cobbles_2k", boulder_mat="river_cobbles_2k",
         target_canopy_cap=76, target_understory_cap=580,
+        clump_count=12, clump_sigma_m=4.2, canopy_odds={"weeping_willow": 2.2},
     ),
     "urban_street_courtyard": BiomeSpec(
         name="urban_street_courtyard", title="Urban Asphalt Street, Courtyard & Street Trees",
         extent_m=48.0, grid_n=144, erode_steps=0,
         climate=ClimateConfig(wind_dir_deg=245.0, wind_speed_ms=4.5, annual_precip_mm=780.0, mean_temp_c=17.0, cell_size_m=0.333),
         sun_dir_env=(-0.62, 0.58, 0.52),
-        canopy_species=("japanese_red_maple", "quaking_aspen"),
+        canopy_species=("white_alder", "black_oak", "quaking_aspen", "japanese_red_maple"),
         understory_species=("wildflower_clusters", "bunchgrass"),
         sim_years=45, fire_year=None, water_basin_frac=None, creek_mode=False, creek_depth_m=0.0,
         light_preset="clear_day",
         ground_mat="asphalt_weathered_2k", rock_mat="ashlar_limestone_2k", talus_mat="cobblestone_pavers_2k",
         riparian_mat="concrete_broom_2k", bed_mat="asphalt_weathered_2k", boulder_mat="ashlar_limestone_2k",
         target_canopy_cap=20, target_understory_cap=120,
+        canopy_odds={"quaking_aspen": 0.6, "japanese_red_maple": 0.30},
     ),
 }
 
@@ -364,11 +377,75 @@ class BiomeSimState:
     mycelium_ecto_2d: np.ndarray | None = None
     mycelium_sapro_2d: np.ndarray | None = None
     mycelium_cords: dict[str, np.ndarray] | None = None
+    svf: np.ndarray | None = None
+    freeze_thaw: np.ndarray | None = None
+    root_cohesion_kpa: np.ndarray | None = None
+    understory_biomass: np.ndarray | None = None
+    soil_horizons_theta: np.ndarray | None = None
+    darcy_runoff_m: np.ndarray | None = None
 
 
 # ---------------------------------------------------------------------------
 # 4. Geomorphology & Regolith Soil-Depth PDE
 # ---------------------------------------------------------------------------
+
+# Street trees stand in cut pits: a kerbside row clear of the crosswalk and a looser courtyard row behind it
+URBAN_TREE_PITS_XZ: tuple[tuple[float, float], ...] = tuple(
+    (side * x, z) for side in (-1.0, 1.0) for x, zs in ((10.4, (-17.8, -11.4, -5.2, 5.2, 11.4, 17.8)), (16.3, (-15.0, -9.0, 9.0, 15.0))) for z in zs
+)
+
+
+def _snowpack_forcing(biome_name: str, season: str) -> tuple[float, float, float]:
+    """`(snowfall depth m, freezing fraction, solar melt)` of the pack. Outside winter only drifts survive: tundra and cirque melt out."""
+    if season == "winter":
+        return (1.45 if biome_name == "arctic_tundra_fjord" else 1.15), 0.04, 0.14
+    return (0.45, 0.36, 0.70) if biome_name == "arctic_tundra_fjord" else (0.75, 0.36, 0.36)
+
+
+def _round_exposed_rims(H: np.ndarray, rock: np.ndarray, dx: float, radius_m: float = 1.5) -> np.ndarray:
+    """Spheroidal weathering of jointed granite: corners attacked from several sides lose rock, faces and floors do not.
+
+    Two passes remove 80 % of what stands proud of the surface smoothed over `radius_m`. Never raises the ground.
+    """
+    w = ndimage.gaussian_filter(rock.astype(np.float32), 1.0)
+    for _ in range(2):
+        H = H - 0.8 * w * np.clip(H - ndimage.gaussian_filter(H, radius_m / dx), 0.0, None)
+    return H.astype(np.float32)
+
+
+def accrete_mangrove_peat_shoals(H: np.ndarray, extent_m: float, water_y: float, seed: int, n_shoals: int = 7) -> np.ndarray:
+    """Raise overwash-mangrove peat islands in a lagoon to just below the mean water level.
+
+    Rhizophora only establishes in the intertidal zone, so islands in open lagoon water stand on peat that their own
+    roots accreted up to the tide level. Shoal tops lie 0.15-0.45 m under water, flanks fall at up to ~25 deg, and the bed
+    is never lowered. Extremes of `H`, and with them the water level, are unchanged.
+    """
+    rng = np.random.default_rng(seed + 515)
+    ny, nx = H.shape
+    g = np.linspace(-0.5 * extent_m, 0.5 * extent_m, nx)
+    X, Z = np.meshgrid(g, np.linspace(-0.5 * extent_m, 0.5 * extent_m, ny))
+    deep = np.argwhere((water_y - H > 1.2) & (np.abs(X) < 0.40 * extent_m) & (np.abs(Z) < 0.38 * extent_m))
+    out = H.astype(np.float64).copy()
+    sites: list[tuple[float, float]] = []
+    for _ in range(400):
+        if len(sites) >= n_shoals or len(deep) == 0:
+            break
+        j, i = deep[int(rng.integers(len(deep)))]
+        x, z = float(X[j, i]), float(Z[j, i])
+        if any(math.hypot(x - a, z - b) < 11.0 for a, b in sites):
+            continue
+        sites.append((x, z))
+        yaw, r0, asp = float(rng.uniform(0.0, math.pi)), float(rng.uniform(2.4, 5.4)), float(rng.uniform(1.2, 2.1))
+        u = (X - x) * math.cos(yaw) + (Z - z) * math.sin(yaw)
+        v = -(X - x) * math.sin(yaw) + (Z - z) * math.cos(yaw)
+        r, a = np.hypot(u / math.sqrt(asp), v * math.sqrt(asp)), np.arctan2(v, u)
+        ph = rng.uniform(0.0, 2.0 * math.pi, 3)
+        rim = r0 * (1.0 + 0.22 * np.sin(2 * a + ph[0]) + 0.14 * np.sin(3 * a + ph[1]) + 0.08 * np.sin(5 * a + ph[2]))
+        top = water_y - float(rng.uniform(0.15, 0.32)) - 0.13 * np.clip(r / np.maximum(rim, 0.5), 0.0, 1.0) ** 2
+        flank = np.maximum(r - rim, 0.0)
+        out = np.maximum(out, np.where(flank > 0.0, top - 0.46 * flank**2 / (flank + 1.2), top))
+    return out.astype(np.float32)
+
 
 def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str, np.ndarray]:
     """Generate real-scale (1:1 m) biome geomorphology via hydraulic erosion + regolith soil-depth PDE."""
@@ -378,10 +455,10 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
     zs = np.linspace(-0.5 * L, 0.5 * L, ny, dtype=np.float32)
     X, Z = np.meshgrid(xs, zs)
     u = X / (0.5 * L)
-    v = Z / (0.5 * L)
 
     b = spec.name
     dx = L / float(max(nx - 1, 1))
+    bedrock = None  # unerodible rock surface, for kernels that resolve one
     if b == "yosemite_valley":
         # Tectonic granitic crust -> Glen's Flow Law (n=3) glacial U-valley carving!
         from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_glacial_uvalley_pde_gpu
@@ -414,9 +491,10 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
         H0 = simulate_glacial_cirque_fjord_pde_gpu(H_cr, dx, mode="fjord", ice_flux=1.10, steps=40, seed=seed)
     elif b == "savanna_steppe":
         # Tectonic shield -> saprolite etchplain stripping around granite kopje tors & deflation pan!
-        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_differential_weathering_basin_pde_gpu
+        from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, kopje_bedrock_surface, simulate_differential_weathering_basin_pde_gpu
         H_cr, _ = generate_tectonic_crust_gpu(nx, ny, L, beta=2.25, relief_m=6.5, seed=seed)
         H0 = simulate_differential_weathering_basin_pde_gpu(H_cr, dx, mode="kopje", steps=42, seed=seed)
+        bedrock, _ = kopje_bedrock_surface(ny, nx, dx, seed=seed)
     elif b == "mangrove_karst_wetland":
         # Tectonic carbonate shelf -> CaCO3 karst dissolution lagoon & travertine ledges!
         from simulature.terrain.uplift_hydrology import generate_tectonic_crust_gpu, simulate_differential_weathering_basin_pde_gpu
@@ -443,15 +521,18 @@ def generate_biome_geomorphology(spec: BiomeSpec, seed: int = 1001) -> dict[str,
         curb = 0.16 * 0.5 * (1.0 + np.tanh((np.abs(u) - 0.34) / 0.015))
         H0 = (road_crown + curb).astype(np.float32)
 
-    dx = L / float(max(nx - 1, 1))
     if spec.erode_steps > 0:
-        hyd = simulate_hydraulic_erosion_gpu(H0.astype(np.float32), dx, dx, steps=spec.erode_steps)
+        hyd = simulate_hydraulic_erosion_gpu(H0.astype(np.float32), dx, dx, steps=spec.erode_steps, bedrock_m=bedrock)
     else:
         Hf = H0.astype(np.float32)
         hyd = {"height_m": Hf, "water_depth_m": np.zeros_like(Hf), "flow_accum": np.zeros_like(Hf), "sediment_m": np.zeros_like(Hf)}
 
     H = hyd["height_m"]
     H = (H - float(H.min())).astype(np.float32)  # Ground minimum cleanly at Y=0.0 m
+    if bedrock is not None:
+        H = _round_exposed_rims(H, bedrock > 0.0, dx)
+    if b == "mangrove_karst_wetland" and spec.water_basin_frac is not None:
+        H = accrete_mangrove_peat_shoals(H, L, float(spec.water_basin_frac * H.max()), seed)
     hyd["height_m"] = H
 
     # Coupled Heimsath Weathering-Production & Roering Nonlinear Slope-Creep Regolith PDE!
@@ -537,7 +618,7 @@ def simulate_biome_ecology(
     L = spec.extent_m
     half = 0.5 * L
 
-    # 2. Coupled GPU Microclimate Fields (`wind_xy`, `soil_moisture`, `gust_exposure`, `insolation`, `snow`)
+    # 2. Coupled GPU Microclimate Fields (3D incompressible wind, Dozier-Frew SVF radiosity, hydrology & snow)
     clim_cfg = ClimateConfig(
         wind_dir_deg=spec.climate.wind_dir_deg,
         wind_speed_ms=spec.climate.wind_speed_ms,
@@ -546,15 +627,20 @@ def simulate_biome_ecology(
         mean_temp_c=spec.climate.mean_temp_c + (-7.5 if season == "winter" else (2.5 if season == "summer" else 0.0)),
         years=40.0,
         cell_size_m=dx,
+        sun_dir_yup=spec.sun_dir_env,
     )
-    clim = solve_climate_fields(H, clim_cfg, runoff_steps=56)
+    wind_state: dict[str, torch.Tensor] = {}
+    clim = solve_climate_fields(H, clim_cfg, runoff_steps=48, wind_steps=26, wind_state=wind_state)
     wind_x = clim["wind_x"].detach().cpu().numpy().astype(np.float32)
     wind_z = clim["wind_y"].detach().cpu().numpy().astype(np.float32)
+    gust_bare_mean = float(clim["gust_exposure"].mean().item())
     gust = clim["gust_exposure"].detach().cpu().numpy().astype(np.float32)
     moist_clim = clim["soil_moisture"].detach().cpu().numpy().astype(np.float32)
+    svf_np = clim["svf"].detach().cpu().numpy().astype(np.float32)
+    freeze_thaw_np = clim["freeze_thaw"].detach().cpu().numpy().astype(np.float32)
 
     H_t = torch.as_tensor(H, device=DEVICE, dtype=torch.float32)
-    insol_t = _compute_topographic_insolation(H_t, dx, spec.sun_dir_env)
+    insol_t = clim["insolation"].clamp(0.14, 1.0)
     insolation = insol_t.detach().cpu().numpy().astype(np.float32)
 
     # Identify open standing/flowing water bodies (creek thalweg + basin water table!)
@@ -564,10 +650,17 @@ def simulate_biome_ecology(
     if spec.water_basin_frac is not None:
         water_mask = np.maximum(water_mask, np.clip((spec.water_basin_frac - h_norm) / 0.025, 0.0, 1.0))
     if spec.creek_mode:
-        fl_q = max(float(np.quantile(flow_accum, 0.94)), 1e-4)
-        wd_q = max(float(np.quantile(water_depth, 0.96)), 1e-4)
-        chan = ((flow_accum / fl_q > 0.72) | (water_depth / wd_q > 0.76)) & (h_norm < 0.46) & (slope_deg < 20.0)
+        chan, pool_level = channels_and_pools(H, flow_accum, water_depth, slope_deg)
+        chan |= np.isfinite(pool_level)
         water_mask = np.maximum(water_mask, chan.astype(np.float32))
+
+    # Standing-water depth: emergent species root down to a species limit, not at the bottom of a 3 m lagoon
+    water_level = np.full((ny, nx), -np.inf, dtype=np.float64)
+    if spec.water_basin_frac is not None:
+        water_level = np.maximum(water_level, h_min + spec.water_basin_frac * (h_max - h_min))
+    if spec.creek_mode:
+        water_level = np.fmax(water_level, np.where(np.isfinite(pool_level), pool_level, -np.inf))
+    standing_depth = np.maximum(water_level - H, 0.0).astype(np.float32)
 
     # Couple groundwater capillary fringe from open water into `soil_moisture_base`!
     wm_t = torch.as_tensor(water_mask, device=DEVICE, dtype=torch.float32)
@@ -594,11 +687,10 @@ def simulate_biome_ecology(
     # Optional coupled winter / arctic / alpine snowpack
     snow_mask = None
     if season == "winter" or biome_name in ("arctic_tundra_fjord", "alpine_cirque"):
-        snow_depth = 1.45 if biome_name == "arctic_tundra_fjord" else (1.15 if season == "winter" else 0.75)
-        frz_frac = 0.04 if (biome_name == "arctic_tundra_fjord" or season == "winter") else 0.36
+        snow_depth, frz_frac, melt = _snowpack_forcing(biome_name, season)
         sn_out = simulate_snowpack_accumulation(
             H, clim, snow_depth_m=snow_depth, freezing_frac=frz_frac,
-            wind_drift=0.72, solar_melt=(0.14 if season == "winter" else 0.36), cell_size_m=dx,
+            wind_drift=0.72, solar_melt=melt, cell_size_m=dx,
         )
         snow_mask = sn_out["snow_mask"].detach().cpu().numpy().astype(np.float32)
 
@@ -645,13 +737,32 @@ def simulate_biome_ecology(
             f_m = float(np.clip(1.0 - (m_eff - tr.moist_opt) / max(tr.moist_max - tr.moist_opt + 0.10, 0.10), 0.10, 1.0))
         return f_l * f_m * (1.0 + tr.nurse_log_affinity * nlog_v)
 
-    # 3. Multi-Decade GPU Coupled Ecological Competition Loop!
-    #    State rows for canopy plants: [x, z, sp_idx, h, dbh, age, alive, char_h, nurse_log, stress_acc, seed]
+    _rooting_depth_limit_m = {"red_mangrove": 0.75, "cattail_reeds": 0.70, "water_lily_pads": 2.3}
+
+    # Species light traits are fractions of open-sky PAR. `insolation` holds the irradiance at one sun angle, ~0.5 on open
+    # flat ground under a low sun, which starves sun-demanding trees in full sun. The open stands are therefore
+    # normalised by the unshaded flat-ground value; the closed forests keep the calibration of their competition runs.
+    par_ref = 1.0
+    if spec.clump_count > 0:
+        flat = (slope_deg < 10.0) & (water_mask < 0.1)
+        par_ref = float(np.clip(np.quantile(insolation[flat], 0.75), 0.35, 1.0)) if int(flat.sum()) > 50 else 1.0
+
+    def _flood_factor(name: str, depth_m: float) -> float:
+        lim = _rooting_depth_limit_m.get(name)
+        return 1.0 if lim is None else float(np.clip((lim - depth_m) / (0.4 * lim), 0.0, 1.0))
+
+    # 3. Closed-Loop Multi-Decade Biosphere <-> Climate <-> Hydrology <-> Wildfire <-> Understory Engine!
+    #    State rows for canopy plants: [x, z, sp_idx, h, dbh, age, alive, char_h, nurse_log, stress_acc, seed, site_index]
     canopy_pool = [SPECIES_TRAITS[s] for s in spec.canopy_species]
     plants: list[list[float]] = []
     nurse_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
     lai_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    canopy_h_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    root_cohesion_t = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
     uptake_grid = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    understory_bio_t = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    ash_n_pulse_t = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
+    burn_t = torch.zeros((ny, nx), device=DEVICE, dtype=torch.float32)
     soil_n_base_t = (0.35 + 0.65 * (torch.as_tensor(soil_depth, device=DEVICE) / 1.4).clamp(0.0, 1.0)) * (0.45 + 0.55 * moist_base_t)
     soil_n_t = soil_n_base_t.clone()
     irrad_3d_t: torch.Tensor | None = None
@@ -659,22 +770,28 @@ def simulate_biome_ecology(
     moist_eff_t = moist_base_t.clone()
     wildfire_scar: np.ndarray | None = None
     lx_v, lz_v, ly_v, z_max_v = 64, 64, 24, 34.0
+    darcy_res = None
+    postfire_runoff_boost = 1.0
+    bare_erosion_mag = float(clim["erosion_delta_m"].abs().mean().item())
+    final_erosion_mag = bare_erosion_mag
 
     def _recompute_competition_fields():
-        nonlocal lai_grid, uptake_grid, par_grid_t, moist_eff_t, nurse_grid, soil_n_t, irrad_3d_t
+        nonlocal lai_grid, canopy_h_grid, root_cohesion_t, uptake_grid, par_grid_t, moist_eff_t, nurse_grid, soil_n_t, irrad_3d_t, understory_bio_t
         lai_grid.zero_()
+        canopy_h_grid.zero_()
+        root_cohesion_t.zero_()
         uptake_grid.zero_()
         nurse_grid.zero_()
         if not plants:
             irrad_3d_t = None
             par_grid_t = insol_t.clone()
             moist_eff_t = moist_base_t.clone()
-            soil_n_t = soil_n_base_t.clone()
+            soil_n_t = (soil_n_base_t + ash_n_pulse_t).clamp(0.08, 1.45)
             return
         alive_rows = [p for p in plants if p[6] > 0.5]
         dead_logs = [p for p in plants if p[6] < 0.5 and p[8] > 0.5]
 
-        # 3D Volumetric Beer-Lambert Canopy Irradiance Solver (GPU, migrated from tree_biomech.py!)
+        # 3D Volumetric Beer-Lambert Canopy Irradiance Solver (GPU)
         irrad_3d_t, par_v_g, lai_v_g = solve_3d_voxel_irradiance_gpu(
             alive_rows, canopy_pool, L, spec.sun_dir_env,
             lx=lx_v, lz=lz_v, ly=ly_v, z_max_m=z_max_v, ext_k=0.44,
@@ -685,31 +802,156 @@ def simulate_biome_ecology(
 
         if alive_rows:
             arr = torch.tensor(alive_rows, device=DEVICE, dtype=torch.float32)
-            px, pz, ph = arr[:, 0], arr[:, 1], arr[:, 3]
+            px, pz, ph, pdbh = arr[:, 0], arr[:, 1], arr[:, 3], arr[:, 4]
             rr = torch.tensor([canopy_pool[int(r[2])].root_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.85
+            cr = torch.tensor([canopy_pool[int(r[2])].crown_r_ratio for r in alive_rows], device=DEVICE) * ph + 0.65
             wu = torch.tensor([canopy_pool[int(r[2])].water_uptake for r in alive_rows], device=DEVICE) * (0.45 + 0.55 * (ph / 12.0).clamp(0.0, 1.4))
+            # Wu-Waldron root mechanical soil cohesion (kPa) scales with root cross-sectional area & DBH!
+            rc_kpa = (6.0 + 18.0 * (pdbh / 0.55).clamp(0.1, 1.8))
             for c0 in range(0, len(alive_rows), 32):
                 c1 = min(len(alive_rows), c0 + 32)
                 d2_r = (gx_t[None] - px[c0:c1, None, None]) ** 2 + (gz_t[None] - pz[c0:c1, None, None]) ** 2
-                uptake_grid.add_((wu[c0:c1, None, None] * torch.exp(-d2_r / (rr[c0:c1, None, None] ** 2 * 1.05))).sum(dim=0))
+                w_root = torch.exp(-d2_r / (rr[c0:c1, None, None] ** 2 * 1.05))
+                uptake_grid.add_((wu[c0:c1, None, None] * w_root).sum(dim=0))
+                root_cohesion_t.add_((rc_kpa[c0:c1, None, None] * w_root).sum(dim=0))
+                w_cr = (d2_r <= (cr[c0:c1, None, None] ** 2)).float() * ph[c0:c1, None, None]
+                canopy_h_grid = torch.maximum(canopy_h_grid, w_cr.max(dim=0).values)
+            root_cohesion_t.clamp_(0.0, 28.0)
 
         if dead_logs:
             darr = torch.tensor(dead_logs, device=DEVICE, dtype=torch.float32)
             d2_n = (gx_t[None] - darr[:, 0, None, None]) ** 2 + (gz_t[None] - darr[:, 1, None, None]) ** 2
             nurse_grid = torch.exp(-d2_n / (3.2 ** 2)).sum(dim=0).clamp(0.0, 1.5)
 
+        # Co-evolving herbaceous/shrub understory biomass competing for PAR & topsoil water (and fueling surface fire!)
+        sd_t = torch.as_tensor(soil_depth, device=DEVICE, dtype=torch.float32)
+        wm_ok = (1.0 - wm_t).clamp(0.0, 1.0)
+        u_target = (
+            (sd_t / 0.25).clamp(0.0, 1.0)
+            * wm_ok
+            * (0.25 + 0.75 * par_grid_t.pow(0.6))
+            * (moist_base_t.clamp(0.04, 1.0).pow(0.55))
+            * (1.0 - 0.85 * burn_t)
+        ).clamp(0.0, 1.0)
+        understory_bio_t = (0.55 * understory_bio_t + 0.45 * u_target).clamp(0.0, 1.0)
+        root_cohesion_t = (root_cohesion_t + 2.5 * understory_bio_t).clamp(0.0, 30.0)
+
+        # Canopy shading reduces soil evaporative loss while roots + understory extract moisture
+        canopy_cover_t = (1.0 - torch.exp(-0.5 * lai_grid)).clamp(0.0, 1.0)
+        evap_shelter = 0.08 * canopy_cover_t * (1.0 - 0.5 * burn_t)
         recharge_damp = float(np.clip(0.85 / max(precip_scale ** 0.75, 0.22), 0.35, 1.35))
-        moist_eff_t = (moist_base_t - uptake_grid * recharge_damp).clamp(0.01, 1.0)
-        # Mineral N balances weathering/litter base + decaying nurse-log release - living root uptake!
-        soil_n_t = (soil_n_base_t + 0.28 * nurse_grid - 0.35 * uptake_grid).clamp(0.08, 1.35)
+        moist_eff_t = (moist_base_t + evap_shelter - (uptake_grid + 0.07 * understory_bio_t) * recharge_damp - 0.14 * burn_t).clamp(0.01, 1.0)
+        # Mineral N balances weathering/litter base + decaying nurse-log release + post-fire ash N pulse - living uptake!
+        soil_n_t = (soil_n_base_t + 0.28 * nurse_grid + ash_n_pulse_t + 0.08 * canopy_cover_t - 0.35 * uptake_grid).clamp(0.08, 1.50)
+
+    def _couple_climate_hydrology_feedback(is_postfire: bool = False):
+        """Close the feedback loop: living canopy LAI + height + roots + burn scar re-drive 3D wind, runoff, erosion & Darcy-Richards!"""
+        nonlocal clim, wind_x, wind_z, gust, moist_clim, moist_base_t, soil_moisture_base, H, H_t, darcy_res, postfire_runoff_boost, final_erosion_mag, freeze_thaw_np
+        clim = solve_climate_fields(
+            H, clim_cfg,
+            canopy_lai=lai_grid,
+            canopy_height_m=canopy_h_grid.clamp_min(2.0),
+            root_cohesion=root_cohesion_t,
+            burn_severity=burn_t,
+            runoff_steps=28,
+            wind_steps=10,
+            wind_state=wind_state,
+        )
+        wind_x = clim["wind_x"].detach().cpu().numpy().astype(np.float32)
+        wind_z = clim["wind_y"].detach().cpu().numpy().astype(np.float32)
+        gust = clim["gust_exposure"].detach().cpu().numpy().astype(np.float32)
+        moist_clim = clim["soil_moisture"].detach().cpu().numpy().astype(np.float32)
+        freeze_thaw_np = clim["freeze_thaw"].detach().cpu().numpy().astype(np.float32)
+        final_erosion_mag = float(clim["erosion_delta_m"].abs().mean().item())
+
+        # Root-protected hydraulic erosion gently modifies micro-relief (urban paved street stays untouched)
+        if spec.erode_steps > 0:
+            er_d = (clim["erosion_delta_m"] * 0.04).detach().cpu().numpy().astype(np.float32)
+            H = np.maximum(0.0, H + er_d).astype(np.float32)
+            H_t = torch.as_tensor(H, device=DEVICE, dtype=torch.float32)
+
+        # 4-horizon Darcy-Richards subsurface soil hydrology with post-fire hydrophobicity!
+        hydro_map = (0.85 * burn_t).detach().cpu().numpy().astype(np.float32)
+        storm_ms = float(np.clip(spec.climate.annual_precip_mm / 8.0e7, 1.5e-6, 1.8e-5))
+        eff_storm = 1.0e-5 if is_postfire else storm_ms
+        # Wildfires occur in dry late-summer soil (S0 ~ 0.38), so first autumn storm triggers classic hydrophobic runoff!
+        s0_eff = 0.38 if is_postfire else float(np.clip(w_budyko, 0.12, 0.82))
+        darcy_res = solve_darcy_richards_horizons_gpu(
+            H, soil_depth, dx,
+            precip_rate_ms=eff_storm,
+            evap_rate_ms=storm_ms * 0.18,
+            hydrophobicity=hydro_map,
+            init_saturation=s0_eff,
+            steps=12, dt_s=300.0,
+        )
+        if is_postfire:
+            darcy_clean = solve_darcy_richards_horizons_gpu(
+                H, soil_depth, dx,
+                precip_rate_ms=eff_storm,
+                evap_rate_ms=storm_ms * 0.18,
+                hydrophobicity=0.0,
+                init_saturation=s0_eff,
+                steps=12, dt_s=300.0,
+            )
+            burned_m = hydro_map > 0.12
+            if bool(burned_m.any()):
+                postfire_runoff_boost = float(
+                    (darcy_res.runoff_excess_m[burned_m].mean() + 1e-6)
+                    / (darcy_clean.runoff_excess_m[burned_m].mean() + 1e-6)
+                )
+            else:
+                postfire_runoff_boost = 1.0
+
+        # Blend Darcy root-zone saturation + updated climate wetness into living soil_moisture_base
+        mc_new = torch.as_tensor(moist_clim, device=DEVICE, dtype=torch.float32)
+        mc_rel_n = (mc_new / mc_new.mean().clamp_min(1e-3)).clamp(0.35, 2.2)
+        rz_t = torch.as_tensor(darcy_res.root_zone_moisture, device=DEVICE, dtype=torch.float32)
+        moist_base_t = (
+            0.78 * (w_budyko * (0.45 + 0.55 * mc_rel_n) * (1.0 - 0.25 * (insol_t - 0.5)) + wt_halo * 0.52)
+            + 0.22 * rz_t
+        ).clamp(0.02, 0.98)
+        soil_moisture_base = moist_base_t.detach().cpu().numpy().astype(np.float32)
+
+    is_urban = biome_name == "urban_street_courtyard"
+    clumped = spec.clump_count > 0
+    clump_sites: list[tuple[float, float, float]] = []  # (x, z, relative size)
+
+    def _site_fits(x: float, z: float, cand: list[int], par_np, moist_np, nlog_np) -> list[tuple[float, int]]:
+        pv, mv, sv = min(1.0, _samp(par_np, x, z) / par_ref), _samp(moist_np, x, z), _samp(soil_depth, x, z)
+        sl, wv, nv, dv = _samp(slope_deg, x, z), _samp(water_mask, x, z), _samp(nlog_np, x, z), _samp(standing_depth, x, z)
+        return [(_niche_fitness(canopy_pool[si], pv, mv, sv, sl, wv, nv) * _flood_factor(canopy_pool[si].name, dv), si) for si in cand]
+
+    def _seed_clump_sites(par_np, moist_np, nlog_np) -> None:
+        """Parent points of the Thomas process: suitable ground only, log-normal sizes, at least 1.8 sigma apart."""
+        for _ in range(4000):
+            if len(clump_sites) >= spec.clump_count:
+                return
+            x, z = (float(c) for c in rng.uniform(-half * 0.86, half * 0.86, 2))
+            if any(math.hypot(x - a, z - b) < 1.8 * spec.clump_sigma_m for a, b, _ in clump_sites):
+                continue
+            if rng.random() < 1.4 * max(f for f, _ in _site_fits(x, z, list(range(len(canopy_pool))), par_np, moist_np, nlog_np)):
+                clump_sites.append((x, z, float(np.clip(rng.lognormal(0.0, 0.40), 0.45, 1.9))))
+
+    def _site_index(x: float, z: float) -> float:
+        """Attainable share of the species' asymptotic height: veterans hold a clump's core, later recruits its rim."""
+        if not clump_sites:
+            return 1.0
+        core = max(math.exp(-0.5 * ((x - a) ** 2 + (z - b) ** 2) / (spec.clump_sigma_m * s) ** 2) * min(1.15, 0.72 + 0.32 * s) for a, b, s in clump_sites)
+        return float(np.clip(0.30 + 0.66 * core + rng.normal(0.0, 0.13), 0.28, 1.12))
 
     def _recruit_cohort(n_trials: int, use_parent_seeds: bool):
+        if is_urban and use_parent_seeds:
+            return  # paving is swept and mown: only planted trees
         par_np = par_grid_t.detach().cpu().numpy()
         moist_np = moist_eff_t.detach().cpu().numpy()
         nlog_np = nurse_grid.detach().cpu().numpy()
         alive_adults = [p for p in plants if p[6] > 0.5 and p[3] >= canopy_pool[int(p[2])].h_max_m * 0.28]
 
-        for _ in range(n_trials):
+        if clumped and not clump_sites:
+            _seed_clump_sites(par_np, moist_np, nlog_np)
+        clump_w = np.array([s**2 for *_, s in clump_sites], dtype=np.float64)
+
+        for trial in range(len(URBAN_TREE_PITS_XZ) if is_urban else n_trials):
             if sum(1 for p in plants if p[6] > 0.5) >= spec.target_canopy_cap:
                 break
             if use_parent_seeds and alive_adults and rng.random() < 0.74:
@@ -719,14 +961,25 @@ def simulate_biome_ecology(
                 tr = canopy_pool[sp_i]
                 wx_p = _samp(wind_x, par_p[0], par_p[1])
                 wz_p = _samp(wind_z, par_p[0], par_p[1])
-                dist = float(rng.exponential(tr.seed_range_m * 0.55)) + 1.8
+                # Clumping species establish mostly from propagules and suckers that stay inside the parent stand
+                dist = float(rng.exponential(tr.seed_range_m * (0.16 if clumped else 0.55))) + (1.0 if clumped else 1.8)
                 ang = float(rng.uniform(0.0, 2.0 * math.pi))
                 # Downwind dispersal drift!
-                x = float(par_p[0] + math.cos(ang) * dist + wx_p * 0.42)
-                z = float(par_p[1] + math.sin(ang) * dist + wz_p * 0.42)
+                drift = 0.12 if clumped else 0.42
+                x = float(par_p[0] + math.cos(ang) * dist + wx_p * drift)
+                z = float(par_p[1] + math.sin(ang) * dist + wz_p * drift)
                 if abs(x) > half * 0.90 or abs(z) > half * 0.90:
                     continue
                 cand_species = [sp_i]
+            elif is_urban:
+                x, z = URBAN_TREE_PITS_XZ[trial]
+                cand_species = list(range(len(canopy_pool)))
+            elif clump_sites and rng.random() < 0.88:
+                a, b_z, s_c = clump_sites[int(rng.choice(len(clump_sites), p=clump_w / clump_w.sum()))]
+                x, z = (float(c + rng.normal(0.0, spec.clump_sigma_m * s_c)) for c in (a, b_z))
+                if abs(x) > half * 0.90 or abs(z) > half * 0.90:
+                    continue
+                cand_species = list(range(len(canopy_pool)))
             else:
                 x = float(rng.uniform(-half * 0.90, half * 0.90))
                 z = float(rng.uniform(-half * 0.90, half * 0.90))
@@ -744,24 +997,23 @@ def simulate_biome_ecology(
             if too_close:
                 continue
 
-            pv = _samp(par_np, x, z)
-            mv = _samp(moist_np, x, z)
-            sv = _samp(soil_depth, x, z)
-            sl = _samp(slope_deg, x, z)
-            wv = _samp(water_mask, x, z)
-            nv = _samp(nlog_np, x, z)
-
-            fits = [(_niche_fitness(canopy_pool[si], pv, mv, sv, sl, wv, nv), si) for si in cand_species]
-            tot_f = sum(f for f, _ in fits)
-            if tot_f < 0.08:
+            fits = _site_fits(x, z, cand_species, par_np, moist_np, nlog_np)
+            if is_urban:
+                fits = [(max(f, 0.05), si) for f, si in fits]  # irrigated pits: the city chooses the species
+            if sum(f for f, _ in fits) < 0.08:
                 continue
+            fits = [(f * spec.canopy_odds.get(canopy_pool[si].name, 1.0), si) for f, si in fits]
+            tot_f = sum(f for f, _ in fits)
             probs = np.array([f / tot_f for f, _ in fits], dtype=np.float64)
             pick_idx = int(rng.choice(len(fits), p=probs))
             fit_w, sp_i = fits[pick_idx]
-            if rng.random() > min(0.95, fit_w * 1.15):
+            if not is_urban and rng.random() > min(0.95, fit_w * 1.15):
                 continue
             tr = canopy_pool[sp_i]
-            plants.append([x, z, float(sp_i), tr.h_init_m, max(0.05, tr.dbh_max_m * 0.14), 2.0, 1.0, 0.0, 0.0, 0.0, float(rng.integers(100, 99999))])
+            site_ix = float(rng.uniform(0.62, 0.95)) if is_urban else (_site_index(x, z) if clumped else 1.0)
+            # Street trees go in semi-mature, 5-7.5 m tall; everything else establishes as a seedling
+            h0 = min(float(rng.uniform(5.0, 7.5)) if is_urban else tr.h_init_m, tr.h_max_m * site_ix * 0.9)
+            plants.append([x, z, float(sp_i), h0, max(0.05, tr.dbh_max_m * 0.14), 2.0, 1.0, 0.0, 0.0, 0.0, float(rng.integers(100, 99999)), site_ix])
 
     # Pioneer colonization + multi-decade competition loop!
     _recompute_competition_fields()
@@ -776,17 +1028,22 @@ def simulate_biome_ecology(
 
     for yr in range(dt_yr, total_yrs + 1, dt_yr):
         _recompute_competition_fields()
+        # Close canopy <-> 3D windbreak / interception / root-erosion / Darcy-Richards feedback every 16 years!
+        if yr % 16 == 0:
+            _couple_climate_hydrology_feedback(is_postfire=False)
+            _recompute_competition_fields()
         par_np = par_grid_t.detach().cpu().numpy()
         moist_np = moist_eff_t.detach().cpu().numpy()
+        soil_n_cur = soil_n_t.detach().cpu().numpy()
 
-        # Grow each living tree using 3D Voxel Beer-Lambert irradiance, soil N, root water & wind!
+        # Grow each living tree with Ball-Berry stomatal conductance, hydraulic cavitation & soil-N balance!
         irrad_np = irrad_3d_t.detach().cpu().numpy() if irrad_3d_t is not None else None
         for p in plants:
             if p[6] < 0.5:
                 continue
             sp_i = int(p[2])
             tr = canopy_pool[sp_i]
-            ins_here = _samp(insolation, p[0], p[1])
+            ins_here = min(1.0, _samp(insolation, p[0], p[1]) / par_ref)
             if irrad_np is not None:
                 ix_v = int(np.clip((p[0] + half) / L * (lx_v - 1), 0, lx_v - 1))
                 iz_v = int(np.clip((p[1] + half) / L * (lz_v - 1), 0, lz_v - 1))
@@ -796,56 +1053,98 @@ def simulate_biome_ecology(
             else:
                 par_crown = ins_here
             moist_here = _samp(moist_np, p[0], p[1])
+            n_here = _samp(soil_n_cur, p[0], p[1])
             gust_here = _samp(gust, p[0], p[1])
 
-            # Compute physiological light & water stress
+            # Ball-Berry-inspired stomatal conductance g_s coupled to PAR & root moisture + soil N fertility
             l_factor = float(np.clip((par_crown - tr.light_min * 0.5) / max(tr.light_opt - tr.light_min * 0.5, 0.08), 0.0, 1.0))
             m_factor = float(np.clip((moist_here - tr.moist_min * 0.5) / max(tr.moist_opt - tr.moist_min * 0.5, 0.05), 0.0, 1.0))
+            n_factor = float(np.clip(0.55 + 0.55 * n_here, 0.55, 1.18))
+            g_stomatal = (l_factor ** 0.72) * (m_factor ** 0.80)
             # Extreme wind stunts vertical height on coastal headlands & alpine ridges!
             wind_stunt = 1.0 / (1.0 + 0.35 * tr.wind_flex * max(0.0, gust_here * spec.climate.wind_speed_ms - 6.5) / 8.0)
 
-            vigor = (l_factor ** 0.80) * (m_factor ** 0.75) * wind_stunt
-            rem_h = max(0.04, 1.0 - p[3] / (tr.h_max_m * wind_stunt))
-            p[3] = min(tr.h_max_m * wind_stunt, p[3] + tr.growth_m_yr * dt_yr * vigor * rem_h)
+            vigor = g_stomatal * n_factor * wind_stunt
+            h_cap = tr.h_max_m * wind_stunt * p[11]
+            rem_h = max(0.04, 1.0 - p[3] / h_cap)
+            p[3] = min(max(h_cap, p[3]), p[3] + tr.growth_m_yr * dt_yr * vigor * rem_h)
             p[4] = min(tr.dbh_max_m, max(0.05, tr.dbh_max_m * ((p[3] / max(tr.h_max_m, 1.0)) ** 1.12)))
             p[5] += float(dt_yr)
-            p[9] = 1.0 - min(l_factor, m_factor)  # instantaneous stress
+            # Accumulate xylem cavitation stress under repeated drought, recover in wet years
+            inst_stress = 1.0 - min(l_factor, m_factor)
+            p[9] = float(np.clip(0.55 * p[9] + 0.45 * inst_stress, 0.0, 1.0))
 
-            # Competitive suppression mortality (shade self-thinning & root drought starvation!)
+            # Competitive suppression & hydraulic cavitation mortality
+            if is_urban:
+                continue  # pruned, watered and replaced by the city: no competitive mortality
             if p[5] > 14.0 and par_crown < tr.light_min * 0.88 and rng.random() < 0.22:
                 p[6] = 0.0; p[8] = 1.0 if p[3] > 6.5 else 0.0; death_light += 1
-            elif p[5] > 14.0 and moist_here < tr.moist_min * 0.78 and rng.random() < 0.20:
+            elif p[5] > 14.0 and (moist_here < tr.moist_min * 0.78 or p[9] > 0.88) and rng.random() < 0.20:
                 p[6] = 0.0; death_drought += 1
             elif p[3] > 10.0 and gust_here * spec.climate.wind_speed_ms > 12.5 and rng.random() < 0.035 * tr.wind_flex:
                 # Windthrow creates a mossy nurse log!
                 p[6] = 0.0; p[8] = 1.0; death_wind += 1
 
+        # Post-fire ash mineral-N pulse & soil hydrophobicity decay naturally over decades
+        if fire_done:
+            ash_n_pulse_t.mul_(0.84)
+            burn_t.mul_(0.88)
+
         # Wind-advected seed recruitment every 8 years
         if yr % 8 == 0:
             _recruit_cohort(n_trials=max(36, spec.target_canopy_cap), use_parent_seeds=True)
 
-        # Terrain/wind/fuel-driven Rothermel cellular wildfire propagation PDE!
-        if spec.fire_year is not None and not fire_done and yr >= spec.fire_year:
-            fire_done = True
+        # Emergent / fuel-moisture-wind Rothermel cellular wildfire + hydrophobic runoff & ash nutrient pulse!
+        if not fire_done:
             lai_cur = lai_grid.detach().cpu().numpy().astype(np.float32)
-            fuel_load = np.clip(0.32 + 0.55 * np.clip(lai_cur / 3.0, 0.0, 1.0) + 0.35 * np.clip(soil_depth / 1.2, 0.0, 1.0), 0.0, 1.2)
-            wildfire_scar = solve_rothermel_wildfire_gpu(
-                H, dx, moist_np, fuel_load, wind_x, wind_z, water_mask, soil_depth, steps=58, seed=seed,
+            ubio_cur = understory_bio_t.detach().cpu().numpy().astype(np.float32)
+            fuel_load = np.clip(
+                0.22 + 0.48 * np.clip(lai_cur / 3.0, 0.0, 1.0) + 0.42 * ubio_cur + 0.20 * np.clip(soil_depth / 1.2, 0.0, 1.0),
+                0.0, 1.3,
             )
-            for p in plants:
-                if p[6] < 0.5:
-                    continue
-                tr = canopy_pool[int(p[2])]
-                fi = _samp(wildfire_scar, p[0], p[1])
-                if fi < 0.22:
-                    continue
-                armor = (p[4] / max(tr.dbh_max_m, 0.2)) * 1.45 * tr.fire_bark_tol
-                p[7] = max(p[7], min(p[3] * 0.45, (1.0 + 3.0 * fi) * (1.2 - 0.5 * tr.fire_bark_tol)))
-                if armor < 0.55 * fi and rng.random() < (0.80 - armor):
-                    p[6] = 0.0; p[8] = 0.0; death_fire += 1
+            dry_fuel = float((fuel_load * np.clip(1.0 - moist_np / 0.55, 0.0, 1.0)).mean())
+            emergent_fire = (
+                spec.fire_year is not None and yr >= max(12, spec.fire_year - 12)
+                and dry_fuel > 0.24 and rng.random() < min(0.75, dry_fuel * 1.6)
+            )
+            scheduled_fire = (spec.fire_year is not None and yr >= spec.fire_year)
+            if emergent_fire or scheduled_fire:
+                fire_done = True
+                wildfire_scar = solve_rothermel_wildfire_gpu(
+                    H, dx, moist_np, fuel_load, wind_x, wind_z, water_mask, soil_depth, steps=58, seed=seed,
+                )
+                burn_t = torch.as_tensor(wildfire_scar, device=DEVICE, dtype=torch.float32).clamp(0.0, 1.0)
+                # Post-fire ash mineral-N pulse + surface fuel consumption + hydrophobic runoff surge!
+                ash_n_pulse_t = (0.38 * burn_t).clamp(0.0, 0.45)
+                understory_bio_t.mul_((1.0 - 0.88 * burn_t).clamp(0.0, 1.0))
+                for p in plants:
+                    if p[6] < 0.5:
+                        continue
+                    tr = canopy_pool[int(p[2])]
+                    fi = _samp(wildfire_scar, p[0], p[1])
+                    if fi < 0.22:
+                        continue
+                    armor = (p[4] / max(tr.dbh_max_m, 0.2)) * 1.45 * tr.fire_bark_tol
+                    p[7] = max(p[7], min(p[3] * 0.45, (1.0 + 3.0 * fi) * (1.2 - 0.5 * tr.fire_bark_tol)))
+                    if armor < 0.55 * fi and rng.random() < (0.80 - armor):
+                        p[6] = 0.0; p[8] = 0.0; death_fire += 1
+                _recompute_competition_fields()
+                _couple_climate_hydrology_feedback(is_postfire=True)
 
-    # Final competition field recomputation + 3D voxel light-gap gradient + 3D Kirchhoff mycelium!
+    # Final coupled closure: recompute competition fields, final 3D windbreak + Darcy hydrology + canopy-shaded snowpack!
     _recompute_competition_fields()
+    _couple_climate_hydrology_feedback(is_postfire=False)
+    _recompute_competition_fields()
+    snow_mass_res = 0.0
+    if season == "winter" or biome_name in ("arctic_tundra_fjord", "alpine_cirque"):
+        snow_depth, frz_frac, melt = _snowpack_forcing(biome_name, season)
+        sn_out = simulate_snowpack_accumulation(
+            H, clim, snow_depth_m=snow_depth, freezing_frac=frz_frac,
+            wind_drift=0.72, solar_melt=melt,
+            cell_size_m=dx, canopy_lai=lai_grid, sun_dir_yup=spec.sun_dir_env,
+        )
+        snow_mask = sn_out["snow_mask"].detach().cpu().numpy().astype(np.float32)
+        snow_mass_res = float(sn_out["mass_residual_kgm2"].abs().max().item())
     par_np = par_grid_t.detach().cpu().numpy().astype(np.float32)
     moist_eff_np = moist_eff_t.detach().cpu().numpy().astype(np.float32)
     soil_n_np = soil_n_t.detach().cpu().numpy().astype(np.float32)
@@ -859,7 +1158,7 @@ def simulate_biome_ecology(
     n_snags_kept = 0
     n_logs_kept = 0
     for p in plants:
-        x, z, sp_f, h_m, dbh_m, age, alive_f, char_h, nlog_f, stress, sd_f = p
+        x, z, sp_f, h_m, dbh_m, age, alive_f, char_h, nlog_f, stress, sd_f, _site = p
         if alive_f < 0.5:
             is_log = (nlog_f > 0.5)
             if is_log:
@@ -912,13 +1211,26 @@ def simulate_biome_ecology(
     # Includes clonal rhizome patch propagation (65% of spawns bud organically near thriving neighbors -> real fern beds & wildflower carpets!)
     under_pool = [SPECIES_TRAITS[s] for s in spec.understory_species]
     under_xy: list[tuple[float, float]] = []
+    under_sp: list[int] = []
     for _ in range(spec.target_understory_cap * 12):
         if len(under_xy) >= spec.target_understory_cap:
             break
-        if len(under_xy) >= 8 and rng.random() < 0.58:
-            ax, az = under_xy[int(rng.integers(0, len(under_xy)))]
+        parent_ui = -1
+        if is_urban:
+            # Paving is sealed: weeds only root in the open soil of the tree pits and in the dirt along wall and bench feet
+            if rng.random() < 0.62:
+                px, pz = URBAN_TREE_PITS_XZ[int(rng.integers(0, len(URBAN_TREE_PITS_XZ)))]
+                r_p, a_p = float(rng.uniform(0.30, 0.66)), float(rng.uniform(0.0, 2.0 * math.pi))
+                x, z = px + r_p * math.cos(a_p), pz + r_p * math.sin(a_p)
+            else:
+                foot = 19.86 if rng.random() < 0.6 else 13.8 + 0.40 * float(rng.choice([-1.0, 1.0]))
+                x = foot * float(rng.choice([-1.0, 1.0]))
+                z = float(rng.uniform(-19.0, 19.0)) if foot > 19.0 else float(rng.choice([-12.5, -5.5, 5.5, 12.5])) + float(rng.uniform(-1.7, 1.7))
+        elif len(under_xy) >= 8 and rng.random() < (0.80 if clumped else 0.70):
+            k_par = int(rng.integers(0, len(under_xy)))
+            (ax, az), parent_ui = under_xy[k_par], under_sp[k_par]
             ang_c = float(rng.uniform(0.0, 2.0 * math.pi))
-            rad_c = float(rng.uniform(0.65, 3.2))
+            rad_c = float(rng.uniform(0.65, 2.6))
             x = float(np.clip(ax + math.cos(ang_c) * rad_c, -half * 0.92, half * 0.92))
             z = float(np.clip(az + math.sin(ang_c) * rad_c, -half * 0.92, half * 0.92))
         else:
@@ -930,12 +1242,17 @@ def simulate_biome_ecology(
         sl = _samp(slope_deg, x, z)
         wv = _samp(water_mask, x, z)
         nv = _samp(nlog_np, x, z)
+        dv = _samp(standing_depth, x, z)
+        if snow_mask is not None and season != "winter" and _samp(snow_mask, x, z) > (0.75 if biome_name == "arctic_tundra_fjord" else 0.40):
+            continue  # buried under the summer snowfield: no growing season (tundra tussocks stand through thin edges)
 
         fits = []
         me_v = _samp(myc_ecto, x, z)
         ms_v = _samp(myc_sapro, x, z)
         for ui, utr in enumerate(under_pool):
-            fv = _niche_fitness(utr, pv, mv, sv, sl, wv, nv)
+            fv = _niche_fitness(utr, pv, mv, sv, sl, wv, nv) * _flood_factor(utr.name, dv)
+            if ui == parent_ui:
+                fv *= 4.0  # a ramet is the same species as the rhizome it grows from
             # Couple fungal fruiting strictly to solved 3D Kirchhoff mycelium maps!
             if utr.name == "toadstool_mushrooms":
                 fv *= (0.15 + 1.85 * max(me_v, ms_v * 0.65))
@@ -952,12 +1269,16 @@ def simulate_biome_ecology(
         if rng.random() > min(0.92, fit_w * 1.10):
             continue
         # Competitive micro-spacing against same-stratum understory neighbors (stronger in arid deserts!)
-        min_sp = 1.35 if utr.moist_opt < 0.25 else 0.58
-        if any((ux - x) ** 2 + (uz - z) ** 2 < min_sp * min_sp for ux, uz in under_xy[-120:]):
+        # Floating pads of one rhizome spread to a ~0.5 m radius before they shade each other
+        min_sp = 1.05 if utr.aquatic_only else (1.35 if utr.moist_opt < 0.25 else 0.58)
+        if is_urban:
+            min_sp = 0.24
+        if any((ux - x) ** 2 + (uz - z) ** 2 < min_sp * min_sp for ux, uz in under_xy):
             continue
         under_xy.append((x, z))
+        under_sp.append(ui)
         yg = _samp(H, x, z)
-        h_u = utr.h_max_m * float(rng.uniform(0.65, 1.15)) * (0.75 + 0.30 * fit_w)
+        h_u = utr.h_max_m * float(np.clip(rng.lognormal(-0.16, 0.30), 0.42, 1.30)) * (0.75 + 0.30 * min(fit_w, 1.0)) * (0.55 if is_urban else 1.0)
         individuals.append(PlantIndividual(
             species=utr.name, is_canopy=False, x=x, z=z, y_ground=yg,
             height_m=h_u, dbh_m=utr.dbh_max_m, age_yr=float(rng.uniform(3.0, 22.0)),
@@ -978,6 +1299,9 @@ def simulate_biome_ecology(
         if ind.alive:
             sp_counts[ind.species] = sp_counts.get(ind.species, 0) + 1
 
+    root_coh_np = root_cohesion_t.detach().cpu().numpy().astype(np.float32)
+    under_bio_np = understory_bio_t.detach().cpu().numpy().astype(np.float32)
+    gust_coupled_mean = float(gust.mean())
     metrics = {
         "n_canopy_alive": len(alive_can),
         "n_dead_snags_logs": len(dead_can),
@@ -990,6 +1314,14 @@ def simulate_biome_ecology(
         "mean_lai": round(float(lai_np.mean()), 4),
         "mean_moist_base": round(float(soil_moisture_base.mean()), 4),
         "mean_moist_eff": round(float(moist_eff_np.mean()), 4),
+        "mean_svf": round(float(svf_np.mean()), 4),
+        "mean_soil_N": round(float(soil_n_np.mean()), 4),
+        "mean_root_cohesion_kpa": round(float(root_coh_np.mean()), 3),
+        "wind_shelter_ratio": round(gust_coupled_mean / max(gust_bare_mean, 1e-4), 4),
+        "erosion_protected_frac": round(1.0 - final_erosion_mag / max(bare_erosion_mag, 1e-6), 4) if bare_erosion_mag > 1e-6 else 0.0,
+        "postfire_runoff_boost": round(float(postfire_runoff_boost), 3),
+        "darcy_water_balance_err": round(float(darcy_res.water_balance_rel_err), 7) if darcy_res is not None else 0.0,
+        "snow_mass_residual_kgm2": round(float(snow_mass_res), 6),
         "species_counts": sp_counts,
     }
     return BiomeSimState(
@@ -1002,4 +1334,8 @@ def simulate_biome_ecology(
         wildfire_scar=wildfire_scar, individuals=individuals, metrics=metrics,
         soil_N=soil_n_np, mycelium_ecto_2d=myc_ecto, mycelium_sapro_2d=myc_sapro,
         mycelium_cords={k: myc_out[k] for k in ("cords_p0", "cords_p1", "cords_rad", "cords_flux_c", "cords_flux_np", "cords_guild")},
+        svf=svf_np, freeze_thaw=freeze_thaw_np, root_cohesion_kpa=root_coh_np,
+        understory_biomass=under_bio_np,
+        soil_horizons_theta=darcy_res.theta_horizons if darcy_res is not None else None,
+        darcy_runoff_m=darcy_res.runoff_excess_m if darcy_res is not None else None,
     )

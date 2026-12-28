@@ -109,9 +109,6 @@ def anatomy(recipe, x3, y3, z3):
     gen = torch.Generator(device=device).manual_seed(recipe.seed)
     spec = SPECIES_PRESETS[recipe.species]
 
-    H, W = recipe.res_y, recipe.res_x
-    px_per_mm_x = W / recipe.width_mm
-    px_per_mm_y = H / recipe.height_mm
 
     # 1. Climate / Resource-Carryover Annual Ring Radii (mm)
     water = 0.62
@@ -590,6 +587,133 @@ def generate_wood_pbr(recipe: WoodRecipe, out_dir: Path) -> dict:
     }
     (out_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
+
+
+@dataclass
+class WoodHygroMechanicsResult:
+    """3D orthotropic wood seasoning result (Fickian moisture diffusion + cylindrical shrinkage + cupping/checking)."""
+
+    moisture_3d: np.ndarray          # (nz, ny, nx) final moisture content field [fraction, e.g. 0.08..0.30]
+    strain_radial: np.ndarray        # (nz, ny, nx) radial shrinkage strain
+    strain_tangential: np.ndarray    # (nz, ny, nx) tangential shrinkage strain (~2x radial!)
+    tensile_stress_mpa: np.ndarray   # (nz, ny, nx) internal drying residual stress [MPa]
+    cup_deflection_mm: np.ndarray    # (ny, nx) out-of-plane cupping/warping displacement [mm]
+    end_check_risk: np.ndarray       # (ny, nx) end-grain & surface checking initiation field [0..1]
+    mean_mc_final: float
+    max_cup_mm: float
+    end_vs_core_mc_diff: float
+
+
+def solve_orthotropic_wood_hygromechanics_3d(
+    width_mm: float = 240.0,
+    height_mm: float = 120.0,
+    thickness_mm: float = 24.0,
+    *,
+    init_mc: float = 0.30,
+    ambient_emc: float = 0.09,
+    pith_offset_z_mm: float = 54.0,
+    beta_tangential: float = 0.082,
+    beta_radial: float = 0.041,
+    beta_longitudinal: float = 0.002,
+    nx: int = 48,
+    ny: int = 24,
+    nz: int = 12,
+    steps: int = 80,
+    device: str | torch.device | None = None,
+) -> WoodHygroMechanicsResult:
+    """Solve 3D orthotropic Fickian moisture diffusion, cylindrical R/T/L shrinkage & physical board cupping on GPU.
+
+    Implements genuine wood-science transport & mechanics:
+      1. Orthotropic moisture diffusivity `D_L : D_R : D_T = 10 : 1.4 : 1.0` (end-grain dries ~10x faster than faces!)
+      2. Convective Robin surface evaporation boundary condition toward ambient equilibrium moisture content (`ambient_emc`).
+      3. Cylindrical growth-ring tangent/radial frame around `(y=0, z=-pith_offset_z_mm)` where tangential shrinkage
+         (`beta_T ~ 2 * beta_R`) bends flat-sawn boards away from the pith (classic concave bark-side cupping!).
+      4. Differential drying gradient `(MC_core - MC_surface)` produces tensile case-hardening / end-check stress!
+    """
+    dev = torch.device(device) if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    with torch.no_grad():
+        dx = float(width_mm) / max(nx - 1, 1)
+        dy = float(height_mm) / max(ny - 1, 1)
+        dz = float(thickness_mm) / max(nz - 1, 1)
+
+        # Physical diffusivities in mm^2/hr (longitudinal ~ 10x transverse!)
+        D_L = 4.2
+        D_T = 0.42
+        D_R = 0.58
+        # Stability-safe Courant step for explicit 3D orthotropic stencil
+        dt = 0.42 / (2.0 * (D_L / (dx * dx) + D_T / (dy * dy) + D_R / (dz * dz)))
+
+        mc = torch.full((nz, ny, nx), float(init_mc), device=dev, dtype=torch.float32)
+        emc = float(ambient_emc)
+        h_conv = 0.35  # surface convective mass-transfer relaxation factor
+
+        peak_surface_grad = torch.zeros((nz, ny, nx), device=dev, dtype=torch.float32)
+        for _ in range(max(10, int(steps))):
+            # 3D orthotropic Fickian diffusion with zero-flux interior pad + convective Robin boundary faces
+            mp = F.pad(mc[None, None], (1, 1, 1, 1, 1, 1), mode="replicate")[0, 0]
+            d2x = (mp[1:-1, 1:-1, 2:] - 2.0 * mc + mp[1:-1, 1:-1, :-2]) / (dx * dx)
+            d2y = (mp[1:-1, 2:, 1:-1] - 2.0 * mc + mp[1:-1, :-2, 1:-1]) / (dy * dy)
+            d2z = (mp[2:, 1:-1, 1:-1] - 2.0 * mc + mp[:-2, 1:-1, 1:-1]) / (dz * dz)
+            mc = mc + dt * (D_L * d2x + D_T * d2y + D_R * d2z)
+            # Convective moisture loss on all 6 exposed board faces (ends + broad faces + edges)
+            mc[0, :, :] = mc[0, :, :] - h_conv * (mc[0, :, :] - emc)
+            mc[-1, :, :] = mc[-1, :, :] - h_conv * (mc[-1, :, :] - emc)
+            mc[:, 0, :] = mc[:, 0, :] - h_conv * (mc[:, 0, :] - emc)
+            mc[:, -1, :] = mc[:, -1, :] - h_conv * (mc[:, -1, :] - emc)
+            mc[:, :, 0] = mc[:, :, 0] - min(0.85, h_conv * 1.9) * (mc[:, :, 0] - emc)
+            mc[:, :, -1] = mc[:, :, -1] - min(0.85, h_conv * 1.9) * (mc[:, :, -1] - emc)
+            mc = mc.clamp(emc, float(init_mc))
+            # Track peak differential moisture tension (core minus local MC)
+            core_mc = mc.mean(dim=0, keepdim=True)
+            peak_surface_grad = torch.maximum(peak_surface_grad, (core_mc - mc).clamp_min(0.0))
+
+        # Cylindrical shrinkage relative to fiber saturation point (FSP = 0.28)
+        fsp = 0.28
+        dmc = (torch.clamp(torch.tensor(init_mc, device=dev), max=fsp) - mc.clamp(max=fsp)).clamp_min(0.0)
+        eps_R = dmc * (float(beta_radial) / fsp)
+        eps_T = dmc * (float(beta_tangential) / fsp)
+
+        # Board coordinates relative to trunk pith at (y=0, z=-pith_offset_z_mm)
+        zs = torch.linspace(-0.5 * thickness_mm, 0.5 * thickness_mm, nz, device=dev, dtype=torch.float32)
+        ys = torch.linspace(-0.5 * height_mm, 0.5 * height_mm, ny, device=dev, dtype=torch.float32)
+        xs = torch.linspace(0.0, width_mm, nx, device=dev, dtype=torch.float32)
+        ZZ, YY, XX = torch.meshgrid(zs, ys, xs, indexing="ij")
+        z_pith = ZZ + float(pith_offset_z_mm)
+        theta = torch.atan2(YY, z_pith.clamp_min(4.0))
+        cos2 = torch.cos(theta) ** 2
+        sin2 = torch.sin(theta) ** 2
+        # Cross-width (Y) shrinkage strain varies through board thickness Z -> net bending moment -> cupping!
+        eps_y = eps_T * cos2 + eps_R * sin2
+        # Bending curvature kappa_y = -(12 / t^3) * integral(z * eps_y dz)
+        z_norm = ZZ / max(0.5 * thickness_mm, 1.0)
+        kappa_y = -(3.0 / max(0.5 * thickness_mm, 1.0)) * (z_norm * eps_y).mean(dim=0)  # (ny, nx) [1/mm]
+        # Integrate transverse curvature twice across width Y (zero at center Y=0) -> cupping deflection [mm]
+        cup_mm = 0.5 * kappa_y * (YY[0] ** 2)
+
+        # Orthotropic transverse tensile stress (E_T ~ 850 MPa) from constrained differential drying gradient
+        E_T_mpa = 850.0
+        stress_mpa = E_T_mpa * (peak_surface_grad * (float(beta_tangential) / fsp))
+        # End-check initiation risk peaks where surface tensile stress exceeds transverse wood strength (~3.5 MPa)
+        surf_stress = torch.maximum(stress_mpa[0], stress_mpa[-1])
+        end_prox = torch.exp(-torch.minimum(XX[0], width_mm - XX[0]) / 22.0)
+        end_check_risk = torch.sigmoid(((surf_stress * (1.0 + 0.85 * end_prox)) - 3.2) * 1.4).clamp(0.0, 1.0)
+
+        mc_np = mc.cpu().numpy().astype(np.float32)
+        end_mc = float(0.5 * (mc_np[:, :, 0].mean() + mc_np[:, :, -1].mean()))
+        core_mid_mc = float(mc_np[nz // 2, ny // 2, nx // 2])
+        cup_np = cup_mm.cpu().numpy().astype(np.float32)
+
+    return WoodHygroMechanicsResult(
+        moisture_3d=mc_np,
+        strain_radial=eps_R.cpu().numpy().astype(np.float32),
+        strain_tangential=eps_T.cpu().numpy().astype(np.float32),
+        tensile_stress_mpa=stress_mpa.cpu().numpy().astype(np.float32),
+        cup_deflection_mm=cup_np,
+        end_check_risk=end_check_risk.cpu().numpy().astype(np.float32),
+        mean_mc_final=round(float(mc_np.mean()), 5),
+        max_cup_mm=round(float(np.abs(cup_np).max()), 4),
+        end_vs_core_mc_diff=round(float(core_mid_mc - end_mc), 5),
+    )
 
 
 if __name__ == "__main__":
