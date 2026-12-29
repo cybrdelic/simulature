@@ -26,7 +26,7 @@ def _build() -> dict:
     print(f"[Biome2] GLB assembled: {json.dumps(res.metrics)}", flush=True)
     meta = {
         "glb_path": str(res.glb_path),
-        "gy_jun": float(state.sample_field(state.elev_m, -3.15, -0.45)),
+        "gy_jun": float(state.sample_field(state.elev_m, -2.95, 0.25)),
         "build_metrics": res.metrics,
     }
     (OUT_DIR / "build_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -50,8 +50,8 @@ def _render(meta: dict) -> None:
         TurntableShot(
             "02_redrock_macro_juniper",
             "2. Sub-Meter Macro: Stratified Red Sandstone, Shredded Juniper Bark & Wind Sand (44mm f/3.2)",
-            (-0.35, gy_jun + 0.92, 2.45), (-3.15, gy_jun + 0.45, -0.45), 44.0, True, 64,
-            dof=True, fstop=3.2, focus_m=3.9,
+            (-0.15, gy_jun + 0.95, 2.95), (-2.95, gy_jun + 0.55, 0.25), 44.0, True, 64,
+            dof=True, fstop=3.2, focus_m=3.8,
         ),
         TurntableShot(
             "03_redrock_waterline_oasis",
@@ -61,7 +61,7 @@ def _render(meta: dict) -> None:
         TurntableShot(
             "04_redrock_wide_mesas",
             "4. Wide Colorado Plateau Vista: 256 m Terraced Box Canyon & 2 km Flat-Topped Mesas",
-            (24.0, 32.0, 56.0), (-10.0, 28.0, -165.0), 26.0, True, 48,
+            (12.0, 58.0, 62.0), (-10.0, 26.0, -180.0), 26.0, True, 48,
         ),
         TurntableShot(
             "05_redrock_upstream_360",
@@ -81,9 +81,9 @@ def _render(meta: dict) -> None:
         title="Simulature v2 Biome #2 — Red-Rock Navajo Sandstone Canyon & 2 km Mesa Horizon (Pure-Code AgX 1080p)",
         shots=shots, include_ground=False, include_clay=False,
         width=1920, height=1080,
-        sun_dir="0.46,0.56,0.69", sun_intensity=185000.0, sun_color="1.0,0.80,0.48",
-        sky_exposure=1.30, exp_comp=1.10, fog_density=0.0015, cloud_cover=0.18,
-        tone_mapper="agx", contrast=1.10, saturation=1.08, caustics=1.35,
+        sun_dir="0.42,0.68,0.60", sun_intensity=175000.0, sun_color="1.0,0.87,0.68",
+        sky_exposure=1.08, exp_comp=0.84, fog_density=0.0011, cloud_cover=0.04,
+        tone_mapper="agx", contrast=1.12, saturation=1.08, caustics=1.35,
     )
     print(f"[Biome2] LookDev rendered in {ld['render_s']}s -> {sheet_path}", flush=True)
     for slug, dst in [
@@ -102,9 +102,9 @@ def _render(meta: dict) -> None:
         str(DEFAULT_ENGINE_EXE), "--headless", "--gltf", str(glb_path.resolve()),
         "--width", "1920", "--height", "1080", "--dlss", "rr", "--scale", "0.67",
         "--cam-pos", "2.60,1.85,8.20", "--cam-target", "-0.40,2.25,-10.0", "--focal", "26.0",
-        "--sun-dir", "0.46,0.56,0.69", "--sun-intensity", "185000", "--sun-color", "1.0,0.80,0.48",
-        "--sky-exposure", "1.30", "--cloud-cover", "0.18", "--fog", "0.0015", "--caustics", "1.35",
-        "--tone-mapper", "agx", "--contrast", "1.10", "--saturation", "1.08", "--exp-comp", "1.10",
+        "--sun-dir", "0.42,0.68,0.60", "--sun-intensity", "175000", "--sun-color", "1.0,0.87,0.68",
+        "--sky-exposure", "1.08", "--cloud-cover", "0.04", "--fog", "0.0011", "--caustics", "1.35",
+        "--tone-mapper", "agx", "--contrast", "1.12", "--saturation", "1.08", "--exp-comp", "0.84",
         "--frames", "60", "--render-frame", str(rt_png),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(DEFAULT_ENGINE_EXE.parent.parent))

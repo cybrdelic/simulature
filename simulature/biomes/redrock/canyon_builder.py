@@ -178,18 +178,18 @@ def build_stratified_sandstone_rock_mesh(
 def build_utah_juniper_geometry(
     *,
     seed: int = 701,
-    height_m: float = 5.4,
-    dbh_m: float = 0.42,
+    height_m: float = 5.6,
+    dbh_m: float = 0.56,
     wood_mat_idx: int = 0,
     foliage_mat_idx: int = 1,
 ) -> tuple[MeshAsset, MeshAsset, dict[str, Any]]:
-    """Watertight wind-twisted gnarly Desert Utah Juniper (*Juniperus osteosperma*) with flared roots & 3D scale plumes."""
+    """Watertight wind-twisted gnarly Desert Utah Juniper (*Juniperus osteosperma*) with multi-forked shredded trunk & lush scale-foliage cushions."""
     rng = np.random.default_rng(seed)
     wood = _MeshBuilder()
     foliage = _MeshBuilder()
 
     n_t = 18
-    y_vals = np.linspace(-0.45, height_m * 0.68, n_t, dtype=np.float64)
+    y_vals = np.linspace(-0.45, height_m * 0.52, n_t, dtype=np.float64)
     trunk_pts = np.zeros((n_t, 3), dtype=np.float64)
     trunk_rad = np.zeros(n_t, dtype=np.float64)
     r0 = dbh_m * 0.5
@@ -197,63 +197,85 @@ def build_utah_juniper_geometry(
     wx, wz = math.cos(wind_a), math.sin(wind_a)
     ph = float(rng.uniform(0, 6.28))
     for i, y in enumerate(y_vals):
-        t = max(0.0, y / (height_m * 0.68))
-        kink = 0.38 * math.sin(2.5 * math.pi * t + ph) * (t ** 0.7)
-        trunk_pts[i] = [wx * 0.85 * (t ** 1.15) - wz * kink, y, wz * 0.85 * (t ** 1.15) + wx * kink]
-        flare = 1.0 + 0.70 * math.exp(-max(0.0, y + 0.25) / 0.55)
-        trunk_rad[i] = max(0.032, r0 * ((1.0 - 0.72 * t) ** 0.85) * flare)
+        t = max(0.0, y / (height_m * 0.52))
+        kink = 0.32 * math.sin(2.2 * math.pi * t + ph) * (t ** 0.75)
+        trunk_pts[i] = [wx * 0.62 * (t ** 1.1) - wz * kink, y, wz * 0.62 * (t ** 1.1) + wx * kink]
+        flare = 1.0 + 0.68 * math.exp(-max(0.0, y + 0.25) / 0.58)
+        trunk_rad[i] = max(0.055, r0 * ((1.0 - 0.52 * t) ** 0.85) * flare)
 
-    _add_watertight_bark_tube(wood, trunk_pts, trunk_rad, sides=12, tile_m=1.10, furrow_amp=0.016, twist_rad=1.45)
+    _add_watertight_bark_tube(wood, trunk_pts, trunk_rad, sides=14, tile_m=1.05, furrow_amp=0.018, twist_rad=0.62)
 
-    # 5 gripping surface root toes anchoring into sandstone benches
-    for ri in range(5):
-        ra = 2.0 * math.pi * ri / 5.0 + float(rng.uniform(-0.32, 0.32))
-        rl = float(rng.uniform(0.65, 1.25))
+    # 6 gripping buttressed surface root toes anchoring into the sandstone/sandbank
+    for ri in range(6):
+        ra = 2.0 * math.pi * ri / 6.0 + float(rng.uniform(-0.28, 0.28))
+        rl = float(rng.uniform(0.75, 1.35))
         dx, dz = math.cos(ra), math.sin(ra)
         r_pts = np.array([
-            [dx * 0.06, 0.24, dz * 0.06],
-            [dx * rl * 0.45, 0.06, dz * rl * 0.45],
+            [dx * 0.08, 0.28, dz * 0.08],
+            [dx * rl * 0.45, 0.08, dz * rl * 0.45],
             [dx * rl * 0.82, -0.14, dz * rl * 0.82],
-            [dx * rl, -0.36, dz * rl],
+            [dx * rl, -0.38, dz * rl],
         ], dtype=np.float64)
-        _add_watertight_bark_tube(wood, r_pts, np.array([r0 * 0.52, r0 * 0.36, r0 * 0.20, 0.025]), sides=7, tile_m=0.95)
+        _add_watertight_bark_tube(wood, r_pts, np.array([r0 * 0.52, r0 * 0.36, r0 * 0.20, 0.028]), sides=8, tile_m=0.95)
 
-    # 9 organically upward-sweeping twisted bonsai desert juniper boughs (with 1 slender tapered silver deadwood snag!)
-    crown_center = np.array([trunk_pts[-1, 0], height_m * 0.66, trunk_pts[-1, 2]])
-    for bi in range(9):
-        bt = bi / 8.0
-        idx_b = min(n_t - 1, max(7, int((0.44 + 0.56 * bt) * (n_t - 1))))
+    # 12 heavily gnarled multi-forked Utah Juniper limbs + secondary crooked sub-branches & dense billowy foliage pads!
+    crown_center = np.array([trunk_pts[-1, 0], height_m * 0.68, trunk_pts[-1, 2]])
+    for bi in range(12):
+        bt = bi / 11.0
+        idx_b = min(n_t - 1, max(7, int((0.46 + 0.54 * bt) * (n_t - 1))))
         orig = trunk_pts[idx_b]
         tr = trunk_rad[idx_b]
-        yaw = bi * 2.39996 + float(rng.uniform(-0.42, 0.42))
-        is_dead = (bi == 5)
-        blen = float(rng.uniform(1.10, 2.35)) * (height_m / 5.4) * (0.72 if is_dead else 1.0)
-        steps = 6
+        yaw = bi * 2.39996 + float(rng.uniform(-0.36, 0.36))
+        is_dead = (bi == 7)
+        blen = float(rng.uniform(1.45, 2.85)) * (height_m / 5.6) * (0.65 if is_dead else 1.0)
+        steps = 7
         b_pts = np.zeros((steps, 3), dtype=np.float64)
         b_rads = np.zeros(steps, dtype=np.float64)
         horiz = np.array([math.cos(yaw), 0.0, math.sin(yaw)])
         perp = np.array([-horiz[2], 0.0, horiz[0]])
-        cur = orig + horiz * (tr * 0.28)
-        sw = float(rng.uniform(-0.55, 0.55))
+        cur = orig + horiz * (tr * 0.52)
+        sw = float(rng.uniform(-0.26, 0.26))
+        rise0 = 0.44 + 0.28 * bt
         for k in range(steps):
             tk = k / (steps - 1)
             b_pts[k] = cur
-            b_rads[k] = max(0.008 if is_dead else 0.012, tr * (0.42 if is_dead else 0.52) * ((1.0 - 0.84 * tk) ** 1.1))
-            d = _normalize(horiz + perp * (sw * math.sin(math.pi * tk)) + np.array([0.0, 0.34 + 0.38 * tk, 0.0]))
+            b_rads[k] = max(0.008 if is_dead else 0.015, tr * (0.38 if is_dead else 0.56) * ((1.0 - 0.82 * tk) ** 1.05))
+            d = _normalize(horiz + perp * (sw * math.sin(math.pi * tk)) + np.array([0.0, rise0 + 0.34 * tk, 0.0]))
             cur = cur + d * (blen / (steps - 1))
-        _add_watertight_bark_tube(wood, b_pts, b_rads, sides=7, tile_m=0.95, twist_rad=0.9)
+        _add_watertight_bark_tube(wood, b_pts, b_rads, sides=7, tile_m=0.95, twist_rad=1.05)
         if is_dead:
             continue
-        # Lush sculpted 3D juniper scale-needle cloud pads along twisted limbs
-        for pad_p, cnt, sc_p in [(b_pts[-1], 7, 1.18), (b_pts[3], 5, 0.98), (b_pts[2], 3, 0.82)]:
+
+        # Secondary forked woody sub-branches (4 smooth curved pts -> guaranteed 0 open edges across all seeds!)
+        sub_tips = [b_pts[-1], b_pts[-2], b_pts[3]]
+        for s_idx, s_orig in [(2, b_pts[2]), (4, b_pts[4])]:
+            for side_s in (-1.0, 1.0):
+                syaw = yaw + side_s * float(rng.uniform(0.45, 0.92))
+                sh = _normalize(np.array([math.cos(syaw), float(rng.uniform(0.22, 0.48)), math.sin(syaw)]))
+                slen = blen * float(rng.uniform(0.32, 0.48))
+                s_pts = np.array([
+                    s_orig,
+                    s_orig + sh * (slen * 0.34) + np.array([0.0, 0.05, 0.0]),
+                    s_orig + sh * (slen * 0.68) + np.array([0.0, 0.09, 0.0]),
+                    s_orig + sh * slen + np.array([0.0, 0.11, 0.0]),
+                ], dtype=np.float64)
+                _add_watertight_bark_tube(wood, s_pts, np.array([b_rads[s_idx] * 0.68, b_rads[s_idx] * 0.50, b_rads[s_idx] * 0.32, 0.011]), sides=6, tile_m=0.85)
+                sub_tips.append(s_pts[-1])
+                sub_tips.append(s_pts[2])
+
+        # Compact, tumbled, deeply-cupped 3D juniper scale-foliage micro-clusters (ZERO large flat paper wedges!)
+        for tip_i, pad_p in enumerate(sub_tips):
+            cnt = 9 if tip_i < 2 else 7
+            sc_p = 0.68 if tip_i < 2 else 0.56
             for ci in range(cnt):
-                ya = 2.0 * math.pi * ci / cnt + float(rng.uniform(-0.5, 0.5))
-                fd = _normalize(np.array([math.cos(ya), float(rng.uniform(-0.16, 0.44)), math.sin(ya)]))
+                ya = 2.0 * math.pi * ci / cnt + float(rng.uniform(-0.55, 0.55))
+                fd = _normalize(np.array([math.cos(ya), float(rng.uniform(-0.32, 0.62)), math.sin(ya)]))
+                off_j = np.array([float(rng.uniform(-0.18, 0.18)), float(rng.uniform(-0.10, 0.14)), float(rng.uniform(-0.18, 0.18))])
                 for ck in range(2):
-                    roll = float(rng.uniform(0.38, 0.88)) * (1.0 if ck == 0 else -1.0)
+                    roll = float(rng.uniform(0.45, 1.05)) * (1.0 if ck == 0 else -1.0)
                     up_h = _normalize(np.array([math.sin(roll) * (-fd[2]), math.cos(roll), math.sin(roll) * fd[0]]))
-                    fl = float(rng.uniform(0.66, 1.05)) * sc_p * (height_m / 5.4)
-                    _add_curved_foliage_frond(foliage, pad_p - fd * 0.14, fd, up_h, fl, fl * 0.82, 0, crown_center, 0.22, 0.28)
+                    fl = float(rng.uniform(0.44, 0.72)) * sc_p * (height_m / 5.6)
+                    _add_curved_foliage_frond(foliage, pad_p + off_j - fd * 0.10, fd, up_h, fl, fl * 0.86, 0, crown_center, 0.34, 0.42)
 
     wm = wood.build(f"UtahJuniper_s{seed}_Wood", wood_mat_idx)
     fm = foliage.build(f"UtahJuniper_s{seed}_Foliage", foliage_mat_idx)
@@ -262,21 +284,22 @@ def build_utah_juniper_geometry(
 
 
 def build_3d_desert_sagebrush_mesh(variant: int, material_index: int, seed: int = 202) -> MeshAsset:
-    """3D cupped silvery desert *Artemisia tridentata* sagebrush rosette (uses right half variant=1 of desert_foliage_atlas!)."""
+    """Delicate, upright feathery 3D silvery *Artemisia tridentata* sagebrush bush (36 fine narrow sprigs, zero flat paddles!)."""
     rng = np.random.default_rng(seed + variant * 83)
     fol = _MeshBuilder()
-    center = np.array([0.0, 0.32, 0.0], dtype=np.float64)
-    n_spr = 11
+    center = np.array([0.0, 0.34, 0.0], dtype=np.float64)
+    n_spr = 36
     for i in range(n_spr):
         yaw = 2.0 * math.pi * i / n_spr + float(rng.uniform(-0.35, 0.35))
-        pitch = float(rng.uniform(0.22, 0.72))
+        pitch = float(rng.uniform(0.35, 1.35))  # upright feathery sagebrush branches!
         fd = _normalize(np.array([math.cos(yaw), pitch, math.sin(yaw)]))
-        fl = float(rng.uniform(0.45, 0.78))
-        orig = np.array([math.cos(yaw) * 0.06, 0.04, math.sin(yaw) * 0.06])
+        fl = float(rng.uniform(0.32, 0.56))
+        rad_o = float(rng.uniform(0.02, 0.22))
+        orig = np.array([math.cos(yaw) * rad_o, float(rng.uniform(0.0, 0.14)), math.sin(yaw) * rad_o])
         for ck in range(2):
-            roll = float(rng.uniform(0.36, 0.84)) * (1.0 if ck == 0 else -1.0)
+            roll = float(rng.uniform(0.38, 0.92)) * (1.0 if ck == 0 else -1.0)
             up_h = _normalize(np.array([math.sin(roll) * (-fd[2]), math.cos(roll), math.sin(roll) * fd[0]]))
-            _add_curved_foliage_frond(fol, orig, fd, up_h, fl, fl * 0.80, 1, center, 0.16, 0.24)
+            _add_curved_foliage_frond(fol, orig, fd, up_h, fl, fl * 0.62, 1, center, 0.26, 0.34)
     return fol.build(f"DesertSagebrush_v{variant}", material_index)
 
 
@@ -442,72 +465,85 @@ def build_redrock_canyon_world(
     synth_dir = matsynth_dir if matsynth_dir is not None else (out_dir.parent / "biome2_redrock_mats")
     mat_packs, bot_pack = synthesize_redrock_material_suite(synth_dir, res=mat_res, seed=seed + 400, reuse=True)
 
-    # 1. Pure-Code Extended PBR Materials (triplanar sandstone + 4-layer height-lerp canyon floor + exact mirror oasis water!)
+    # 1. Pure-Code Extended PBR Materials (crisp horizontal triplanar sandstone + 4-layer canyon floor + triplanar mesa cliffs!)
     mat_sandstone_rock = pack_to_pbr_spec(
         mat_packs["navajo_sandstone_strata"], "NavajoSandstone_CliffRock",
-        normal_scale=1.24, ao_strength=0.90, pom_depth=0.022,
+        normal_scale=0.92, ao_strength=0.86, pom_depth=0.016,
         extra={
-            "triplanar": True, "triplanarScale": 0.42, "triplanarSharpness": 7.5, "stochasticTile": False,
-            "vcolMasks": True, "heightBlend": True, "heightBlendContrast": 0.72,
+            "triplanar": True, "triplanarScale": 0.18, "triplanarSharpness": 8.0, "stochasticTile": False,
+            "vcolMasks": True, "heightBlend": True, "heightBlendContrast": 0.68,
             "layerTopMaterial": "DesertWindSand_Ripples",
-            "topSlopeMin": 0.65, "topSlopeMax": 0.92,
+            "topSlopeMin": 0.68, "topSlopeMax": 0.94,
         },
     )
     mat_sand = pack_to_pbr_spec(
         mat_packs["desert_wind_sand"], "DesertWindSand_Ripples",
-        normal_scale=0.92, ao_strength=0.78, pom_depth=0.012,
-        extra={"triplanar": True, "triplanarScale": 0.85, "triplanarSharpness": 4.5, "stochasticTile": False},
+        normal_scale=0.72, ao_strength=0.72, pom_depth=0.008,
+        extra={"triplanar": True, "triplanarScale": 0.65, "triplanarSharpness": 4.5, "stochasticTile": False},
     )
     mat_arroyo_bed = pack_to_pbr_spec(
         mat_packs["arroyo_desert_cobbles"], "NavajoArroyo_RiverStones",
-        normal_scale=1.18, ao_strength=0.86, pom_depth=0.018,
+        normal_scale=0.92, ao_strength=0.82, pom_depth=0.014,
         extra={"triplanar": True, "triplanarScale": 1.35, "triplanarSharpness": 4.5, "stochasticTile": False},
     )
     mat_canyon_terrain = pack_to_pbr_spec(
         mat_packs["navajo_sandstone_strata"], "RedRockCanyon_Terrain",
-        normal_scale=1.12, ao_strength=0.86, pom_depth=0.018,
+        normal_scale=0.88, ao_strength=0.84, pom_depth=0.014,
         extra={
-            "triplanar": True, "triplanarScale": 0.28, "triplanarSharpness": 7.0, "stochasticTile": False,
+            "triplanar": True, "triplanarScale": 0.14, "triplanarSharpness": 8.0, "stochasticTile": False,
             "vcolMasks": True, "heightBlend": True, "heightBlendContrast": 0.64,
             "layerTopMaterial": "DesertWindSand_Ripples",
             "layerMacroMaterial": "NavajoArroyo_RiverStones",
-            "topSlopeMin": 0.70, "topSlopeMax": 0.94,
-            "macroBreakup": True, "macroBreakupStrength": 0.22, "layerMacroScale": 0.25,
+            "topSlopeMin": 0.68, "topSlopeMax": 0.92,
+            "macroBreakup": True, "macroBreakupStrength": 0.24, "layerMacroScale": 0.22,
         },
     )
     mat_juniper_bark = pack_to_pbr_spec(
         mat_packs["utah_juniper_bark"], "UtahJuniper_ShreddedBark",
-        normal_scale=1.26, ao_strength=0.92, pom_depth=0.018,
-        extra={"stochasticTile": False},
+        normal_scale=1.14, ao_strength=0.90, pom_depth=0.016,
+        extra={"stochasticTile": False, "macroBreakup": True, "macroBreakupStrength": 0.08},
     )
     mat_driftwood = pack_to_pbr_spec(
         mat_packs["utah_juniper_bark"], "DesertDriftwood_Silver",
-        normal_scale=1.22, ao_strength=0.90, pom_depth=0.016,
-        base_color_factor=(0.94, 0.92, 0.88, 1.0),
+        normal_scale=1.10, ao_strength=0.88, pom_depth=0.014,
+        base_color_factor=(0.96, 0.94, 0.90, 1.0),
         extra={"triplanar": True, "triplanarScale": 1.25, "stochasticTile": False},
     )
     mat_desert_foliage = PBRMaterialSpec(
         name="DesertOasis_JuniperSageFoliage",
         base_color_png=bot_pack.albedo_rgba_png, normal_png=bot_pack.normal_png, orm_png=bot_pack.orm_png,
-        base_color_factor=(1.0, 1.0, 1.0, 1.0), normal_scale=1.18, ao_strength=0.82,
+        base_color_factor=(1.0, 1.0, 1.0, 1.0), normal_scale=1.08, ao_strength=0.84,
         alpha_mode="MASK", alpha_cutoff=0.40, double_sided=True,
-        cybr_surface={"thinTranslucency": 0.30},
+        cybr_surface={"thinTranslucency": 0.26},
     )
     mat_reeds = PBRMaterialSpec(
         name="DesertArroyo_GoldenReeds",
-        base_color_factor=(0.98, 0.96, 0.90, 1.0), roughness_factor=0.46, metallic_factor=0.0,
-        double_sided=True, cybr_surface={"thinTranslucency": 0.38},
+        base_color_factor=(0.94, 0.92, 0.84, 1.0), roughness_factor=0.52, metallic_factor=0.0,
+        double_sided=True, cybr_surface={"thinTranslucency": 0.34},
     )
     mat_water = PBRMaterialSpec(
         name="ArroyoOasis_EmeraldWater",
         normal_png=_make_calm_oasis_normal_png(512, seed=seed + 17),
-        base_color_factor=(0.98, 0.99, 0.99, 1.0),
-        roughness_factor=0.016, metallic_factor=0.0, normal_scale=0.068,
+        base_color_factor=(0.94, 0.96, 0.95, 1.0),
+        roughness_factor=0.026, metallic_factor=0.0, normal_scale=0.165,
         transmission=1.0, ior=1.333,
-        attenuation_color=(0.42, 0.78, 0.68), attenuation_distance=2.20,
+        attenuation_color=(0.46, 0.56, 0.42), attenuation_distance=1.65,
         double_sided=True,
     )
-    mat_horizon = _synth_redrock_mesa_horizon_pbr(state, "NavajoHorizon_Mesas", res=2048)
+    # HARDWARE TRIPLANAR MESA HORIZON: eliminates 100% of vertical cliff UV smearing at 600m!
+    # Vertical 85-deg mesa faces project razor-sharp horizontal sedimentary Navajo strata + desert varnish,
+    # while flat mesa table tops & talus skirts blend seamlessly into buff desert sand via layerTopMaterial!
+    mat_horizon = pack_to_pbr_spec(
+        mat_packs["navajo_sandstone_strata"], "NavajoHorizon_Mesas",
+        normal_scale=1.05, ao_strength=0.88, pom_depth=0.0,
+        base_color_factor=(0.96, 0.92, 0.88, 1.0),
+        extra={
+            "triplanar": True, "triplanarScale": 0.022, "triplanarSharpness": 8.0, "stochasticTile": False,
+            "layerTopMaterial": "DesertWindSand_Ripples",
+            "topSlopeMin": 0.62, "topSlopeMax": 0.88,
+            "macroBreakup": True, "macroBreakupStrength": 0.22,
+        },
+    )
 
     materials = [
         mat_canyon_terrain,   # 0
@@ -554,8 +590,8 @@ def build_redrock_canyon_world(
     t_cols = np.stack([np.zeros_like(sand_f), sand_f, wet_f, np.ones_like(sand_f)], axis=1).astype(np.float32)
     meshes.append(MeshAsset("RedRockCanyonTerrain_256m", pos, nrm, uv.astype(np.float32), idx, material_index=0, colors=t_cols))
 
-    # 3. 2 km Monument-Valley / Zion Stratified Mesa Horizon Mesh (concentrated on Hero Mesa!)
-    hgn = 384
+    # 3. 2 km Monument-Valley / Zion Stratified Mesa Horizon Mesh (512x512 concentrated on Hero Cathedral Mesa & Sentinel Butte!)
+    hgn = 512
     hsz = state.horizon_size_m; hhalf = hsz * 0.5
     sx_h = np.linspace(-1.0, 1.0, hgn, dtype=np.float32)
     wx_h = (0.42 * sx_h + 0.58 * np.sign(sx_h) * np.power(np.abs(sx_h), 1.9)).astype(np.float32)
@@ -594,9 +630,9 @@ def build_redrock_canyon_world(
         xc = float(arroyo_creek_center_x(float(z)))
         wy = float(arroyo_creek_water_y(float(z)))
         for u in wus:
-            x = xc + float(u) * 5.2
+            x = xc + float(u) * 4.3
             rip = 0.0014 * math.sin(1.6 * x + 2.2 * float(z)) * math.cos(1.2 * float(z))
-            tuck = 0.48 * (max(0.0, (abs(float(u)) - 0.66) / 0.34) ** 2)
+            tuck = 1.15 * (max(0.0, (abs(float(u)) - 0.48) / 0.52) ** 2)
             wpts.append([x, wy + rip - tuck, float(z)])
             wuvs.append([float(u) * 1.9, float(z) * 0.45])
     wpos = np.asarray(wpts, dtype=np.float32)
@@ -635,12 +671,13 @@ def build_redrock_canyon_world(
     for ci, cb in enumerate(state.cobbles):
         cx, cz = float(cb["x"]), float(cb["z"])
         sc = float(cb["scale"])
-        instances.append(MeshInstance(f"ArroyoCobble_{ci:03d}", cob_ids[int(cb["variant"]) % 3], translation=(cx, _gy(cx, cz) - 0.12 * sc, cz), rotation=_quat_from_euler_yxz(float(cb["yaw"]), float(cb["pit"]), float(cb["rol"])), scale=(sc, sc * 0.62, sc * 0.92)))
+        # Sit cobbles naturally atop sand & gravel bars (+0.08*sc lift -> clearly visible sunlit pebble shoals!)
+        instances.append(MeshInstance(f"ArroyoCobble_{ci:03d}", cob_ids[int(cb["variant"]) % 3], translation=(cx, _gy(cx, cz) + 0.08 * sc, cz), rotation=_quat_from_euler_yxz(float(cb["yaw"]), float(cb["pit"]), float(cb["rol"])), scale=(sc, sc * 0.62, sc * 0.92)))
 
-    # 3 Distinct Watertight Gnarled Utah Juniper Archetypes
+    # 3 Distinct Watertight Gnarled Utah Juniper Archetypes (thick gnarled multi-forked trunks + lush scale-foliage cushions!)
     jun_ids: list[tuple[int, int]] = []
     for ji in range(3):
-        jw, jf, jm = build_utah_juniper_geometry(seed=seed + 300 + ji * 37, height_m=5.2 + ji * 0.65, dbh_m=0.40 + ji * 0.05, wood_mat_idx=4, foliage_mat_idx=6)
+        jw, jf, jm = build_utah_juniper_geometry(seed=seed + 300 + ji * 37, height_m=5.4 + ji * 0.65, dbh_m=0.54 + ji * 0.05, wood_mat_idx=4, foliage_mat_idx=6)
         open_edges_total += int(jm["wood_open_edges"])
         jw.translation = (0.0, -500.0, 0.0); jw.scale = (0.001, 0.001, 0.001)
         jf.translation = (0.0, -500.0, 0.0); jf.scale = (0.001, 0.001, 0.001)
@@ -674,14 +711,19 @@ def build_redrock_canyon_world(
         sc = float(rd["scale"])
         instances.append(MeshInstance(f"ArroyoReeds_{ri:03d}", reed_ids[int(rd["variant"]) % 4], translation=(rx, _gy(rx, rz) - 0.03, rz), rotation=_quat_from_euler_yxz(float(rd["yaw"])), scale=(sc, sc, sc)))
 
-    # Bleached Silver Desert Driftwood Log resting naturally on the foreground sunlit sandbar!
-    d_p0 = np.array([-2.35, _gy(-2.35, 2.30) + 0.14, 2.30], dtype=np.float64)
-    d_p1 = np.array([ 0.25, float(arroyo_creek_water_y(0.65)) + 0.08, 0.65], dtype=np.float64)
-    drift_log = build_fallen_windthrow_trunk_mesh(
-        d_p0, d_p1, r0=0.19, r1=0.10, material_index=5,
-        name="DesertDriftwood_SandbarLog", seed=seed + 808, arch_sag_m=0.06,
-        with_rootball=False, with_broken_boughs=True, stub_scale=0.45,
-    )
+    # Gnarled Watertight Silver Desert Driftwood Root-Branch resting diagonally beside Hero Utah Juniper (0 open edges!)
+    dw_b = _MeshBuilder()
+    p_dw = np.array([
+        [-2.75, _gy(-2.75, 1.35) + 0.22, 1.35],
+        [-2.15, _gy(-2.15, 1.75) + 0.16, 1.75],
+        [-1.55, _gy(-1.55, 2.08) + 0.11, 2.08],
+        [-0.95, _gy(-0.95, 2.45) + 0.05, 2.45],
+    ], dtype=np.float64)
+    _add_watertight_bark_tube(dw_b, p_dw, np.array([0.17, 0.13, 0.09, 0.035]), sides=10, tile_m=0.85, furrow_amp=0.012, twist_rad=1.2)
+    # Two sun-bleached broken root spurs branching organically from the weathered trunk
+    _add_watertight_bark_tube(dw_b, np.array([p_dw[1], p_dw[1] + np.array([-0.25, 0.14, 0.26]), p_dw[1] + np.array([-0.42, 0.24, 0.45])]), np.array([0.075, 0.045, 0.012]), sides=7, tile_m=0.7)
+    _add_watertight_bark_tube(dw_b, np.array([p_dw[2], p_dw[2] + np.array([0.24, 0.08, -0.18]), p_dw[2] + np.array([0.44, 0.14, -0.32])]), np.array([0.055, 0.032, 0.010]), sides=7, tile_m=0.7)
+    drift_log = dw_b.build("DesertDriftwood_SandbarLog", material_index=5)
     open_edges_total += count_open_boundary_edges(drift_log.positions, drift_log.indices)
     meshes.append(drift_log)
 

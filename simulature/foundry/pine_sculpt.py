@@ -232,12 +232,12 @@ def _add_watertight_bark_tube(
     grid_p = np.zeros((n_rings, cols, 3), dtype=np.float64)
     grid_uv = np.zeros((n_rings, cols, 2), dtype=np.float64)
 
+    # Constant integer U repeat per tube (prevents mid-trunk discrete round() UV jump bands!)
+    circ_tiles = max(1.0, round(2.0 * math.pi * max(float(np.median(radii)), 0.08) / tile_m))
     for i in range(n_rings):
         r0 = float(radii[i])
         y_world = float(pts[i, 1])
         v_coord = float(arc[i]) / tile_m
-        # Scale U repeat to true circumference (quantized >= 1 integer repeat so seam wraps seamlessly!)
-        circ_tiles = max(1.0, round(2.0 * math.pi * max(r0, 0.08) / tile_m))
         t_frac = i / max(1, n_rings - 1)
         for j in range(cols):
             # Seam column j == sides uses EXACT angle 0.0 so position is bit-identical to j == 0!

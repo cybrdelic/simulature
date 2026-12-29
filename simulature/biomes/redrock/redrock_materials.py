@@ -57,63 +57,71 @@ def synth_navajo_sandstone_strata(
 
     with torch.no_grad():
         y, x = _axes(R, dev)
-        warp_x = _fbm_periodic(R, [(2, 0.55), (5, 0.30), (11, 0.15)], gen, dev)
-        warp_y = _fbm_periodic(R, [(2, 0.50), (6, 0.32), (14, 0.18)], gen, dev)
-        cross_bed = _fbm_periodic(R, [(3, 0.55), (8, 0.30), (18, 0.15)], gen, dev)
-        grain = _fbm_periodic(R, [(64, 0.42), (160, 0.35), (360, 0.23)], gen, dev)
-        varnish_n = _fbm_periodic(R, [(10, 0.55), (26, 0.45)], gen, dev)
+        warp_x = _fbm_periodic(R, [(2, 0.60), (5, 0.30), (10, 0.10)], gen, dev)
+        warp_y = _fbm_periodic(R, [(2, 0.65), (5, 0.25), (10, 0.10)], gen, dev)
+        bed_var = _fbm_periodic(R, [(3, 0.55), (8, 0.30), (18, 0.15)], gen, dev)
+        grain = _fbm_periodic(R, [(48, 0.45), (120, 0.35), (260, 0.20)], gen, dev)
+        varnish_n = _fbm_periodic(R, [(6, 0.55), (16, 0.45)], gen, dev)
 
-        # Cross-bedded aeolian sedimentary dune laminae (smooth flowing Zion sandstone beds — no harsh black zig-zags!)
-        bed_phase = (y * 12.0 + 0.32 * warp_y + 0.16 * torch.sin(2.0 * math.pi * (x * 2.0 + 0.25 * warp_x))) * 2.0 * math.pi
-        fine_bed = (y * 44.0 + 0.72 * cross_bed + 0.24 * warp_y) * 2.0 * math.pi
-        strata_major = 0.5 + 0.5 * torch.sin(bed_phase)
-        strata_fine = 0.5 + 0.5 * torch.sin(fine_bed)
-        ledge_step = (strata_major ** 0.78) * 0.68 + (strata_fine ** 1.15) * 0.32
+        # TRUE APERIODIC SEDIMENTARY NAVAJO / WINGATE SANDSTONE (varying thick/thin geological strata, ZERO brick-wall grid!)
+        y_bed = (y + 0.018 * warp_y).remainder(1.0)
+        # Multi-scale incommensurate horizontal strata frequencies (authentic geological beds of varying thickness!)
+        s1 = 0.5 + 0.5 * torch.sin(2.0 * math.pi * (y_bed * 2.0 + 0.14 * warp_y))
+        s2 = 0.5 + 0.5 * torch.sin(2.0 * math.pi * (y_bed * 5.0 - 0.10 * warp_y + 0.08 * bed_var))
+        s3 = 0.5 + 0.5 * torch.sin(2.0 * math.pi * (y_bed * 11.0 + 0.18 * bed_var))
+        s4 = 0.5 + 0.5 * torch.sin(2.0 * math.pi * (y_bed * 23.0 - 0.15 * bed_var))
+        # Natural geological bedding ledges (uneven horizontal shale partings rather than equal-height bricks!)
+        bed_profile = 0.42 * s1 + 0.30 * s2 + 0.18 * s3 + 0.10 * s4
+        parting_a = torch.exp(-(((s2 - 0.18) / 0.07) ** 2))
+        parting_b = torch.exp(-(((s3 - 0.12) / 0.06) ** 2)) * 0.65
+        bed_seam = (parting_a * 0.72 + parting_b * 0.55).clamp(0.0, 1.0)
 
-        # Soft weathered sedimentary fracture seams (warm burnt-umber crevices, never sharp black ink lines!)
+        # Sparse vertical tectonic cliff fractures (broad irregular cliff blocks — NOT a regular brick pattern!)
         gap_j, blk_trait, _ = _plates_torus(
-            x + 0.025 * warp_x, y + 0.018 * warp_y, nx=4, ny=8, gen=gen,
+            x + 0.032 * warp_x, y_bed + 0.014 * warp_y, nx=3, ny=4, gen=gen,
         )
-        joint_crack = (1.0 - (gap_j * 11.0).clamp(0.0, 1.0)) ** 3.2
+        joint_crack = (1.0 - (gap_j * 16.0).clamp(0.0, 1.0)) ** 3.0
 
-        # Subtle wind-eroded sandstone dimples along softer beds
-        tafoni_raw = _fbm_periodic(R, [(18, 0.50), (42, 0.35), (90, 0.15)], gen, dev)
-        tafoni_pit = _smoothstep(0.75, 1.65, tafoni_raw) * (1.0 - strata_major * 0.55)
+        # Subtle wind-eroded recesses along soft horizontal partings
+        tafoni_raw = _fbm_periodic(R, [(14, 0.55), (34, 0.45)], gen, dev)
+        tafoni_pit = _smoothstep(0.85, 1.75, tafoni_raw) * (0.35 + 0.65 * bed_seam)
 
         h_mm = (
-            14.5 * ledge_step
-            + 3.6 * blk_trait
-            + 2.8 * warp_x
-            - 7.5 * joint_crack
-            - 4.5 * tafoni_pit
-            + 1.3 * grain
+            13.5 * bed_profile
+            + 3.5 * blk_trait
+            + 2.4 * warp_x
+            - 7.5 * bed_seam
+            - 6.2 * joint_crack
+            - 3.2 * tafoni_pit
+            + 0.85 * grain
         )
 
-        # Authentic sunlit Zion / Monument Valley mineral palette (rich terracotta, warm apricot-ochre & cream caprock)
-        c_terra   = torch.tensor((0.595, 0.255, 0.148), device=dev) ** 2.2  # rich Wingate/Navajo terracotta red-rock
-        c_ochre   = torch.tensor((0.725, 0.425, 0.238), device=dev) ** 2.2  # sunlit apricot-ochre sandstone bed
-        c_buff    = torch.tensor((0.795, 0.615, 0.445), device=dev) ** 2.2  # warm cream-buff sandstone band
-        c_varnish = torch.tensor((0.235, 0.165, 0.145), device=dev) ** 2.2  # warm manganese desert varnish
-        c_crack   = torch.tensor((0.265, 0.125, 0.078), device=dev) ** 2.2  # warm deep sienna shadow crevice (never pitch black)
+        # Luminous photographic Zion / Red-Rock mineral palette (warm terracotta-rose, golden ochre-sandstone & cream-buff)
+        c_umber   = torch.tensor((0.525, 0.285, 0.188), device=dev) ** 2.2  # rich Zion warm terracotta-umber
+        c_rose    = torch.tensor((0.645, 0.398, 0.268), device=dev) ** 2.2  # sunlit dusty terracotta-ochre
+        c_buff    = torch.tensor((0.755, 0.605, 0.458), device=dev) ** 2.2  # warm cream-buff sandstone stratum
+        c_varnish = torch.tensor((0.185, 0.135, 0.118), device=dev) ** 2.2  # vertical rainwater desert varnish
+        c_crack   = torch.tensor((0.235, 0.132, 0.092), device=dev) ** 2.2  # warm sienna shadowed bedding seam
 
-        band_sel = _smoothstep(0.18, 0.82, strata_major * 0.65 + 0.35 * blk_trait + 0.14 * cross_bed)
-        alb = torch.lerp(c_terra, c_ochre, band_sel[..., None])
-        buff_m = _smoothstep(0.68, 0.94, strata_fine * 0.55 + strata_major * 0.45) * 0.52
+        band_sel = _smoothstep(0.20, 0.82, s1 * 0.50 + s2 * 0.35 + 0.15 * blk_trait)
+        alb = torch.lerp(c_umber, c_rose, band_sel[..., None])
+        buff_m = _smoothstep(0.62, 0.92, s2 * 0.55 + s3 * 0.45) * 0.58
         alb = torch.lerp(alb, c_buff, buff_m[..., None])
 
-        # Subtle manganese desert varnish streaks on vertical faces
-        v_streak = _smoothstep(0.55, 1.45, varnish_n + 0.30 * torch.sin(2.0 * math.pi * (x * 6.0 + 0.12 * warp_x))) * 0.36
+        # Vertical manganese-iron desert varnish streaks weeping naturally down cliff faces
+        v_col = _sample_torus(torch.randn((22, 8), device=dev, generator=gen), (x + 0.020 * warp_x).remainder(1.0), y)
+        v_streak = _smoothstep(0.48, 1.45, v_col + 0.32 * varnish_n) * 0.52
         alb = torch.lerp(alb, c_varnish, v_streak[..., None])
-        alb = torch.lerp(alb, c_crack, (joint_crack * 0.48 + tafoni_pit * 0.30).clamp(0.0, 0.62)[..., None])
-        alb = alb * torch.exp((0.14 * grain).clamp(-0.28, 0.28)[..., None])
+        alb = torch.lerp(alb, c_crack, (bed_seam * 0.42 + joint_crack * 0.44 + tafoni_pit * 0.22).clamp(0.0, 0.62)[..., None])
+        alb = alb * torch.exp((0.07 * grain).clamp(-0.16, 0.16)[..., None])
 
         normal_gl, ao = _height_to_normal_hbao(
             h_mm, tile_mm_x=width_mm, tile_mm_y=height_mm,
-            normal_blur_px=0.35, normal_gain=1.06, hbao_strength=0.95, max_radius_mm=34.0,
+            normal_blur_px=0.65, normal_gain=0.76, hbao_strength=0.80, max_radius_mm=34.0,
         )
-        ao = (ao * (1.0 - 0.22 * joint_crack - 0.15 * tafoni_pit)).clamp(0.32, 1.0)
-        alb = (alb * (0.76 + 0.24 * ao[..., None])).clamp(0.025, 0.68)
-        rgh = (0.88 - 0.20 * v_streak + 0.04 * tafoni_pit + 0.03 * grain).clamp(0.60, 0.97)
+        ao = (ao * (1.0 - 0.22 * bed_seam - 0.18 * joint_crack - 0.10 * tafoni_pit)).clamp(0.34, 1.0)
+        alb = (alb * (0.78 + 0.22 * ao[..., None])).clamp(0.025, 0.58)
+        rgh = (0.89 - 0.22 * v_streak + 0.04 * tafoni_pit + 0.03 * grain).clamp(0.62, 0.97)
 
     return _pack_and_audit("navajo_sandstone_strata", alb, normal_gl, ao, rgh, h_mm, out_dir)
 
@@ -138,27 +146,27 @@ def synth_desert_wind_sand(
         grains = _fbm_periodic(R, [(140, 0.45), (320, 0.35), (640, 0.20)], gen, dev)
         pebbles = _smoothstep(1.35, 2.20, _fbm_periodic(R, [(48, 0.55), (110, 0.45)], gen, dev))
 
-        # Silky aeolian desert wind ripples (soft gentle troughs, golden-apricot crests, zero harsh dark cracks!)
-        ph = (x * 9.0 + y * 2.0 + 0.28 * meander) * 2.0 * math.pi
-        rip = torch.sin(ph) + 0.22 * torch.sin(2.0 * ph - 0.55)
-        rip_crest = _smoothstep(-0.15, 0.95, rip)
-        h_mm = 5.4 * rip + 2.4 * dune_s + 1.8 * pebbles + 0.55 * grains
+        # Soft pale-tan wind-swept desert sandbank (gentle broad organic swells + fine quartz grain — NO zebra squiggles!)
+        ph = (x * 5.0 + y * 1.0 + 0.35 * meander) * 2.0 * math.pi
+        rip = torch.sin(ph) + 0.16 * torch.sin(2.0 * ph - 0.45)
+        rip_crest = _smoothstep(-0.25, 0.95, rip)
+        h_mm = 3.2 * rip + 3.8 * dune_s + 1.6 * pebbles + 0.48 * grains
 
-        c_trough = torch.tensor((0.665, 0.418, 0.275), device=dev) ** 2.2
-        c_crest  = torch.tensor((0.795, 0.578, 0.398), device=dev) ** 2.2
-        c_peb    = torch.tensor((0.505, 0.295, 0.195), device=dev) ** 2.2
+        c_trough = torch.tensor((0.565, 0.395, 0.258), device=dev) ** 2.2  # warm golden-ochre sand trough
+        c_crest  = torch.tensor((0.715, 0.538, 0.368), device=dev) ** 2.2  # rich sunlit Utah golden-tan sand (never bleached!)
+        c_peb    = torch.tensor((0.425, 0.295, 0.205), device=dev) ** 2.2
 
-        alb = torch.lerp(c_trough, c_crest, rip_crest[..., None])
-        alb = torch.lerp(alb, c_peb, (pebbles * 0.55)[..., None])
-        alb = alb * torch.exp((0.11 * grains + 0.06 * dune_s).clamp(-0.22, 0.22)[..., None])
+        alb = torch.lerp(c_trough, c_crest, (0.55 * rip_crest + 0.45 * _smoothstep(-0.8, 1.0, dune_s)).clamp(0, 1)[..., None])
+        alb = torch.lerp(alb, c_peb, (pebbles * 0.48)[..., None])
+        alb = alb * torch.exp((0.09 * grains + 0.06 * dune_s).clamp(-0.20, 0.20)[..., None])
 
         normal_gl, ao = _height_to_normal_hbao(
             h_mm, tile_mm_x=tile_mm, tile_mm_y=tile_mm,
-            normal_blur_px=0.45, normal_gain=0.92, hbao_strength=0.68, max_radius_mm=20.0,
+            normal_blur_px=0.55, normal_gain=0.68, hbao_strength=0.52, max_radius_mm=18.0,
         )
-        alb = (alb * (0.86 + 0.14 * ao[..., None])).clamp(0.03, 0.72)
-        glint = _smoothstep(1.45, 2.35, grains) * 0.24
-        rgh = (0.86 - 0.08 * rip_crest - glint + 0.05 * pebbles).clamp(0.50, 0.96)
+        alb = (alb * (0.88 + 0.12 * ao[..., None])).clamp(0.03, 0.62)
+        glint = _smoothstep(1.55, 2.45, grains) * 0.20
+        rgh = (0.88 - 0.06 * rip_crest - glint + 0.05 * pebbles).clamp(0.56, 0.97)
 
     return _pack_and_audit("desert_wind_sand", alb, normal_gl, ao, rgh, h_mm, out_dir)
 
@@ -190,23 +198,24 @@ def synth_arroyo_desert_cobbles(
         is_stone = _smoothstep(1.8, 5.2, cob_h)
         h_mm = cob_h + 1.2 * micro * is_stone + 0.8 * warp * (1.0 - is_stone)
 
-        c_silt  = torch.tensor((0.445, 0.265, 0.175), device=dev) ** 2.2
-        c_red   = torch.tensor((0.505, 0.245, 0.158), device=dev) ** 2.2
-        c_tan   = torch.tensor((0.595, 0.445, 0.315), device=dev) ** 2.2
-        c_slate = torch.tensor((0.365, 0.345, 0.325), device=dev) ** 2.2
+        # Natural multi-mineral desert river cobbles (pale buff, weathered river-grey, muted rose-brown & dark wet silt!)
+        c_silt  = torch.tensor((0.365, 0.278, 0.215), device=dev) ** 2.2
+        c_red   = torch.tensor((0.455, 0.285, 0.215), device=dev) ** 2.2
+        c_tan   = torch.tensor((0.615, 0.535, 0.435), device=dev) ** 2.2
+        c_slate = torch.tensor((0.405, 0.400, 0.392), device=dev) ** 2.2
 
         trait = torch.where(cob1 * 18.0 >= cob2 * 9.5, t1, t2)
-        st_col = torch.lerp(c_red, c_tan, _smoothstep(0.15, 0.72, trait)[..., None])
-        st_col = torch.lerp(st_col, c_slate, _smoothstep(0.75, 0.96, trait)[..., None])
+        st_col = torch.lerp(c_red, c_tan, _smoothstep(0.15, 0.62, trait)[..., None])
+        st_col = torch.lerp(st_col, c_slate, _smoothstep(0.64, 0.94, trait)[..., None])
         alb = torch.lerp(c_silt, st_col, is_stone[..., None])
-        alb = alb * torch.exp((0.16 * micro).clamp(-0.30, 0.30)[..., None])
+        alb = alb * torch.exp((0.12 * micro).clamp(-0.24, 0.24)[..., None])
 
         normal_gl, ao = _height_to_normal_hbao(
             h_mm, tile_mm_x=tile_mm, tile_mm_y=tile_mm,
-            normal_blur_px=0.25, normal_gain=1.22, hbao_strength=1.20, max_radius_mm=28.0,
+            normal_blur_px=0.42, normal_gain=0.88, hbao_strength=0.95, max_radius_mm=24.0,
         )
-        alb = (alb * (0.68 + 0.32 * ao[..., None])).clamp(0.015, 0.62)
-        rgh = (0.36 + 0.28 * (1.0 - is_stone) + 0.10 * micro).clamp(0.20, 0.78)
+        alb = (alb * (0.74 + 0.26 * ao[..., None])).clamp(0.020, 0.54)
+        rgh = (0.38 + 0.28 * (1.0 - is_stone) + 0.08 * micro).clamp(0.22, 0.78)
 
     return _pack_and_audit("arroyo_desert_cobbles", alb, normal_gl, ao, rgh, h_mm, out_dir)
 
@@ -282,12 +291,12 @@ def synth_desert_foliage_atlas(
         alpha = torch.zeros((R, R), device=dev, dtype=torch.float32)
         rough = torch.full((R, R), 0.62, device=dev, dtype=torch.float32)
 
-        c_twig   = torch.tensor([0.34, 0.28, 0.23], device=dev) ** 2.2
-        c_jun_d  = torch.tensor([0.16, 0.24, 0.14], device=dev) ** 2.2  # olive-sage desert juniper
-        c_jun_l  = torch.tensor([0.28, 0.36, 0.20], device=dev) ** 2.2
-        c_sage_d = torch.tensor([0.24, 0.31, 0.24], device=dev) ** 2.2  # silvery-sage desert Artemisia
-        c_sage_l = torch.tensor([0.42, 0.48, 0.38], device=dev) ** 2.2
-        c_gold   = torch.tensor([0.52, 0.42, 0.20], device=dev) ** 2.2  # warm desert oasis sunlit leaves
+        c_twig   = torch.tensor([0.24, 0.18, 0.14], device=dev) ** 2.2
+        c_jun_d  = torch.tensor([0.13, 0.16, 0.08], device=dev) ** 2.2  # deep olive shadow core (real juniper canopy!)
+        c_jun_l  = torch.tensor([0.29, 0.32, 0.16], device=dev) ** 2.2  # dusty sunlit desert olive scale tips
+        c_sage_d = torch.tensor([0.24, 0.26, 0.20], device=dev) ** 2.2  # shaded silvery-ash sagebrush core
+        c_sage_l = torch.tensor([0.45, 0.47, 0.38], device=dev) ** 2.2  # soft dusty silver-sage tips (never chalk white!)
+        c_gold   = torch.tensor([0.42, 0.36, 0.22], device=dev) ** 2.2  # dry desert flower tips
 
         def _draw_segment(p0, p1, r0, r1, col_t, zd, rgh_v) -> None:
             nonlocal alb, h_mm, alpha, rough
@@ -304,12 +313,12 @@ def synth_desert_foliage_atlas(
             px_c, py_c = x0 + t * dx, y0 + t * dy
             dist = torch.sqrt((gx - px_c) ** 2 + (gy - py_c) ** 2 + 1e-10)
             rl = r0 * (1.0 - t) + r1 * t
-            cov = _bot_sstep(1.04, 0.82, dist / rl.clamp_min(1e-4))
+            cov = _bot_sstep(1.04, 0.80, dist / rl.clamp_min(1e-4))
             if not (cov > 0.06).any():
                 return
             prof = (1.0 - (dist / rl.clamp_min(1e-4)).clamp(0, 1) ** 2).sqrt()
-            hl = zd + 2.2 * prof + 0.25 * micro[by0:by1, bx0:bx1]
-            c_loc = col_t * (0.76 + 0.34 * prof[..., None])
+            hl = zd + 2.0 * prof + 0.25 * micro[by0:by1, bx0:bx1]
+            c_loc = col_t * (0.72 + 0.36 * prof[..., None])
             sl_a, sl_h, sl_c, sl_r = alpha[by0:by1, bx0:bx1], h_mm[by0:by1, bx0:bx1], alb[by0:by1, bx0:bx1], rough[by0:by1, bx0:bx1]
             upd = (cov > 0.08) & ((sl_a < 0.5) | (hl >= sl_h - 0.1))
             alpha[by0:by1, bx0:bx1] = torch.maximum(sl_a, cov)
@@ -319,57 +328,66 @@ def synth_desert_foliage_atlas(
 
         def _paint_spray(u_ctr: float, is_sage: bool, s_seed: int) -> None:
             rng = np.random.default_rng(s_seed)
-            # Woody gnarled central stem + 5 asymmetric branches
-            pts = [(u_ctr, 0.96)]
-            cx, cy = u_ctr, 0.96
+            # Irregular organic desert branch skeleton — NO triangular fan outline!
+            pts = [(u_ctr, 0.94)]
+            cx, cy = u_ctr, 0.94
             for _ in range(5):
-                cx += float(rng.uniform(-0.028, 0.028))
-                cy -= float(rng.uniform(0.12, 0.16))
-                pts.append((cx, max(0.18, cy)))
+                cx += float(rng.uniform(-0.036, 0.036))
+                cy -= float(rng.uniform(0.13, 0.17))
+                pts.append((cx, max(0.14, cy)))
             branches = []
             for k in range(len(pts) - 1):
-                branches.append((pts[k], pts[k + 1], 0.011 * (1 - 0.45 * k / 5), 0.011 * (1 - 0.45 * (k + 1) / 5)))
-            for p_i, side in [(1, -1), (2, 1), (2, -1), (3, 1), (4, -1), (4, 1)]:
-                ox, oy = pts[p_i]
-                ang = -math.pi * 0.5 + side * float(rng.uniform(0.42, 1.05))
-                bl = float(rng.uniform(0.11, 0.19))
-                branches.append(((ox, oy), (ox + math.cos(ang) * bl, oy + math.sin(ang) * bl), 0.007, 0.0035))
+                branches.append((pts[k], pts[k + 1], 0.0085 * (1 - 0.45 * k / 5), 0.0085 * (1 - 0.45 * (k + 1) / 5)))
+            # Asymmetric gnarled sub-twigs reaching out organically to irregular depths (breaks up straight edges!)
+            for p_i, side in [(1, -1), (1, 1), (2, -1), (2, 1), (3, -1), (3, 1), (4, -1), (4, 1), (5, -1), (5, 1)]:
+                ox, oy = pts[min(p_i, len(pts) - 1)]
+                ang = -math.pi * 0.5 + side * float(rng.uniform(0.28, 1.15))
+                bl = float(rng.uniform(0.08, 0.19)) if not is_sage else float(rng.uniform(0.06, 0.15))
+                end = (float(np.clip(ox + math.cos(ang) * bl, u_ctr - 0.21, u_ctr + 0.21)), float(np.clip(oy + math.sin(ang) * bl, 0.06, 0.94)))
+                branches.append(((ox, oy), end, 0.0048, 0.0020))
+                for sf in (-1.0, 1.0):
+                    mx = 0.55 * ox + 0.45 * end[0]; my = 0.55 * oy + 0.45 * end[1]
+                    sang = ang + sf * float(rng.uniform(0.32, 0.85))
+                    sl = bl * float(rng.uniform(0.38, 0.65))
+                    e2 = (float(np.clip(mx + math.cos(sang) * sl, u_ctr - 0.22, u_ctr + 0.22)), float(np.clip(my + math.sin(sang) * sl, 0.05, 0.94)))
+                    branches.append(((mx, my), e2, 0.0028, 0.0014))
 
             for p0, p1, r0, r1 in branches:
-                _draw_segment(p0, p1, r0, r1, c_twig, 2.5, 0.86)
-                # Dense desert foliage scale-sprays / ovate sage leaves clustering along branchlets
-                n_spr = 22 if not is_sage else 16
-                for si in range(n_spr):
-                    tf = 0.14 + 0.85 * (si / max(1, n_spr - 1))
-                    fx = p0[0] + (p1[0] - p0[0]) * tf
-                    fy = p0[1] + (p1[1] - p0[1]) * tf
-                    tang = math.atan2(p1[1] - p0[1], p1[0] - p0[0])
-                    sgn = -1.0 if (si % 2 == 0) else 1.0
-                    lang = tang + sgn * float(rng.uniform(0.25, 0.95))
-                    llen = float(rng.uniform(0.055, 0.105)) if not is_sage else float(rng.uniform(0.045, 0.088))
-                    lw0 = 0.0065 if not is_sage else 0.0125
-                    lw1 = 0.0032 if not is_sage else 0.0055
-                    if not is_sage:
-                        col = torch.lerp(c_jun_d, c_jun_l, float(rng.uniform(0.15, 0.92)))
-                        r_l = 0.46
-                    else:
-                        col = torch.lerp(c_sage_d, c_sage_l, float(rng.uniform(0.20, 0.90)))
-                        if rng.random() < 0.25:
-                            col = torch.lerp(col, c_gold, 0.55)
-                        r_l = 0.54
-                    _draw_segment(
-                        (fx, fy), (fx + math.cos(lang) * llen, fy + math.sin(lang) * llen),
-                        lw0, lw1, col, float(rng.uniform(1.5, 5.2)), r_l,
-                    )
+                _draw_segment(p0, p1, r0, r1, c_twig, 2.0, 0.90)
+                # Thousands of tiny finely-separated irregular juniper scale-tuft sprigs / slender fuzzy sage leaves!
+                n_cl = 23 if not is_sage else 19
+                for si in range(n_cl):
+                    tf = 0.12 + 0.88 * (si / max(1, n_cl - 1))
+                    fx = float(np.clip(p0[0] + (p1[0] - p0[0]) * tf + float(rng.uniform(-0.024, 0.024)), u_ctr - 0.23, u_ctr + 0.23))
+                    fy = float(np.clip(p0[1] + (p1[1] - p0[1]) * tf + float(rng.uniform(-0.024, 0.024)), 0.04, 0.95))
+                    for sub in range(5):
+                        lang = float(rng.uniform(0.0, 2.0 * math.pi))
+                        llen = float(rng.uniform(0.008, 0.019)) if not is_sage else float(rng.uniform(0.012, 0.027))
+                        lw0 = 0.0038 if not is_sage else 0.0048
+                        lw1 = 0.0020 if not is_sage else 0.0022
+                        # Inner branchlets darker for genuine 3D depth; outer tips sunlit olive/silver!
+                        shade_t = float(np.clip(tf * 0.65 + rng.uniform(-0.25, 0.35), 0.0, 1.0))
+                        if not is_sage:
+                            col = torch.lerp(c_jun_d, c_jun_l, shade_t)
+                            r_l = 0.62
+                        else:
+                            col = torch.lerp(c_sage_d, c_sage_l, shade_t)
+                            if rng.random() < 0.20:
+                                col = torch.lerp(col, c_gold, 0.40)
+                            r_l = 0.74
+                        _draw_segment(
+                            (fx, fy), (fx + math.cos(lang) * llen, fy + math.sin(lang) * llen),
+                            lw0, lw1, col, float(rng.uniform(1.4, 5.6)), r_l,
+                        )
 
         _paint_spray(0.25, is_sage=False, s_seed=seed + 13)
         _paint_spray(0.75, is_sage=True,  s_seed=seed + 41)
         if dev.type == "cuda":
             torch.cuda.synchronize()
-        nrm_gl, ao = _bot_nrm_ao(h_mm, alpha, tile_mm=420.0, normal_gain=1.22, ao_radius_px=16.0, ao_strength=0.68)
-        alb = alb * (0.70 + 0.30 * ao[..., None])
+        nrm_gl, ao = _bot_nrm_ao(h_mm, alpha, tile_mm=420.0, normal_gain=1.08, ao_radius_px=12.0, ao_strength=0.72)
+        alb = alb * (0.68 + 0.32 * ao[..., None])
 
-    return _pack_botanical_atlas("desert_foliage_atlas", alb, alpha, nrm_gl, ao, rough, target_lin_lum=0.092, out_dir=out_dir)
+    return _pack_botanical_atlas("desert_foliage_atlas", alb, alpha, nrm_gl, ao, rough, target_lin_lum=0.074, out_dir=out_dir)
 
 
 def synthesize_redrock_material_suite(
