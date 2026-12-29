@@ -5,7 +5,7 @@ __pycache__/
 build/
 dist/
 out/
-qa/
+/qa/
 local_archive/
 examples/out/
 hero_review_*/
