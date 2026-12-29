@@ -26,7 +26,7 @@ def _build() -> dict:
     print(f"[Biome2] GLB assembled: {json.dumps(res.metrics)}", flush=True)
     meta = {
         "glb_path": str(res.glb_path),
-        "gy_jun": float(state.sample_field(state.elev_m, -2.95, 0.25)),
+        "gy_jun": float(state.sample_field(state.elev_m, -3.75, 0.75)),
         "build_metrics": res.metrics,
     }
     (OUT_DIR / "build_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -49,9 +49,9 @@ def _render(meta: dict) -> None:
         ),
         TurntableShot(
             "02_redrock_macro_juniper",
-            "2. Sub-Meter Macro: Stratified Red Sandstone, Shredded Juniper Bark & Wind Sand (44mm f/3.2)",
-            (-0.15, gy_jun + 0.95, 2.95), (-2.95, gy_jun + 0.55, 0.25), 44.0, True, 64,
-            dof=True, fstop=3.2, focus_m=3.8,
+            "2. Sub-Meter Macro: Fluted Xia-Hutchinson Juniper Bark, Driftwood & Golden Sand (44mm f/3.2)",
+            (-0.85, gy_jun + 1.15, 3.85), (-3.55, gy_jun + 0.90, 0.85), 44.0, True, 64,
+            dof=True, fstop=3.2, focus_m=3.95,
         ),
         TurntableShot(
             "03_redrock_waterline_oasis",
@@ -81,8 +81,8 @@ def _render(meta: dict) -> None:
         title="Simulature v2 Biome #2 — Red-Rock Navajo Sandstone Canyon & 2 km Mesa Horizon (Pure-Code AgX 1080p)",
         shots=shots, include_ground=False, include_clay=False,
         width=1920, height=1080,
-        sun_dir="0.42,0.68,0.60", sun_intensity=185000.0, sun_color="1.0,0.88,0.70",
-        sky_exposure=1.18, exp_comp=1.02, fog_density=0.0012, cloud_cover=0.04,
+        sun_dir="0.46,0.62,0.64", sun_intensity=195000.0, sun_color="1.0,0.86,0.66",
+        sky_exposure=1.12, exp_comp=1.06, fog_density=0.0009, cloud_cover=0.02,
         tone_mapper="agx", contrast=1.08, saturation=1.06, caustics=1.35,
     )
     print(f"[Biome2] LookDev rendered in {ld['render_s']}s -> {sheet_path}", flush=True)
@@ -102,9 +102,9 @@ def _render(meta: dict) -> None:
         str(DEFAULT_ENGINE_EXE), "--headless", "--gltf", str(glb_path.resolve()),
         "--width", "1920", "--height", "1080", "--dlss", "rr", "--scale", "0.67",
         "--cam-pos", "2.60,1.85,8.20", "--cam-target", "-0.40,2.25,-10.0", "--focal", "26.0",
-        "--sun-dir", "0.42,0.68,0.60", "--sun-intensity", "185000", "--sun-color", "1.0,0.88,0.70",
-        "--sky-exposure", "1.18", "--cloud-cover", "0.04", "--fog", "0.0012", "--caustics", "1.35",
-        "--tone-mapper", "agx", "--contrast", "1.08", "--saturation", "1.06", "--exp-comp", "1.02",
+        "--sun-dir", "0.46,0.62,0.64", "--sun-intensity", "195000", "--sun-color", "1.0,0.86,0.66",
+        "--sky-exposure", "1.12", "--cloud-cover", "0.02", "--fog", "0.0009", "--caustics", "1.35",
+        "--tone-mapper", "agx", "--contrast", "1.08", "--saturation", "1.06", "--exp-comp", "1.06",
         "--frames", "60", "--render-frame", str(rt_png),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(DEFAULT_ENGINE_EXE.parent.parent))
