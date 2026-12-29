@@ -81,9 +81,9 @@ def _render(meta: dict) -> None:
         title="Simulature v2 Biome #2 — Red-Rock Navajo Sandstone Canyon & 2 km Mesa Horizon (Pure-Code AgX 1080p)",
         shots=shots, include_ground=False, include_clay=False,
         width=1920, height=1080,
-        sun_dir="0.42,0.68,0.60", sun_intensity=175000.0, sun_color="1.0,0.87,0.68",
-        sky_exposure=1.08, exp_comp=0.84, fog_density=0.0011, cloud_cover=0.04,
-        tone_mapper="agx", contrast=1.12, saturation=1.08, caustics=1.35,
+        sun_dir="0.42,0.68,0.60", sun_intensity=185000.0, sun_color="1.0,0.88,0.70",
+        sky_exposure=1.18, exp_comp=1.02, fog_density=0.0012, cloud_cover=0.04,
+        tone_mapper="agx", contrast=1.08, saturation=1.06, caustics=1.35,
     )
     print(f"[Biome2] LookDev rendered in {ld['render_s']}s -> {sheet_path}", flush=True)
     for slug, dst in [
@@ -102,9 +102,9 @@ def _render(meta: dict) -> None:
         str(DEFAULT_ENGINE_EXE), "--headless", "--gltf", str(glb_path.resolve()),
         "--width", "1920", "--height", "1080", "--dlss", "rr", "--scale", "0.67",
         "--cam-pos", "2.60,1.85,8.20", "--cam-target", "-0.40,2.25,-10.0", "--focal", "26.0",
-        "--sun-dir", "0.42,0.68,0.60", "--sun-intensity", "175000", "--sun-color", "1.0,0.87,0.68",
-        "--sky-exposure", "1.08", "--cloud-cover", "0.04", "--fog", "0.0011", "--caustics", "1.35",
-        "--tone-mapper", "agx", "--contrast", "1.12", "--saturation", "1.08", "--exp-comp", "0.84",
+        "--sun-dir", "0.42,0.68,0.60", "--sun-intensity", "185000", "--sun-color", "1.0,0.88,0.70",
+        "--sky-exposure", "1.18", "--cloud-cover", "0.04", "--fog", "0.0012", "--caustics", "1.35",
+        "--tone-mapper", "agx", "--contrast", "1.08", "--saturation", "1.06", "--exp-comp", "1.02",
         "--frames", "60", "--render-frame", str(rt_png),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(DEFAULT_ENGINE_EXE.parent.parent))

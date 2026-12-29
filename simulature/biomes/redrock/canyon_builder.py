@@ -24,6 +24,7 @@ from simulature.biomes.redrock.canyon_solver import (
     arroyo_creek_water_y,
 )
 from simulature.biomes.redrock.redrock_materials import synthesize_redrock_material_suite
+from simulature.foundry.blender_runner import run_blender_script
 from simulature.foundry.gltf_pack import MeshAsset, MeshInstance, PBRMaterialSpec, write_glb
 from simulature.foundry.material_synth import pack_to_pbr_spec
 from simulature.foundry.micro_kit import (
@@ -442,6 +443,162 @@ def _synth_redrock_mesa_horizon_pbr(state: RedRockWorldState, name: str = "Navaj
     )
 
 
+def _load_tier_a_sculpt_npz(npz_path: Path, name: str, material_index: int, *, use_vcol: bool = True) -> tuple[MeshAsset, int]:
+    d = np.load(npz_path)
+    pos = d["positions"].astype(np.float32)
+    nrm = d["normals"].astype(np.float32)
+    uvs = d["uvs"].astype(np.float32)
+    idx = d["indices"].astype(np.uint32)
+    cols = d["colors"].astype(np.float32) if (use_vcol and "colors" in d) else None
+    oe = count_open_boundary_edges(pos, idx)
+    return MeshAsset(name, pos, nrm, uvs, idx, material_index=material_index, colors=cols), oe
+
+
+def _build_utah_juniper_from_vdb(
+    vdb_info: dict[str, Any],
+    *,
+    variant: int,
+    seed: int,
+    wood_mat_idx: int,
+    foliage_mat_idx: int,
+) -> tuple[MeshAsset, MeshAsset, dict[str, Any]]:
+    """Combine Blender 4.5 OpenVDB multi-stranded gnarled trunk + 4-level recursive crooked twig filigree + scaly juniper canopy!"""
+    rng = np.random.default_rng(seed + variant * 89)
+    d = np.load(vdb_info["npz"])
+    v_pos = d["positions"].astype(np.float32)
+    v_nrm = d["normals"].astype(np.float32)
+    v_uv = d["uvs"].astype(np.float32)
+    v_idx = d["indices"].astype(np.uint32)
+
+    twigs = _MeshBuilder()
+    foliage = _MeshBuilder()
+    anchors = vdb_info.get("bough_anchors", [])
+
+    # Estimate crown centroid for natural outward hemispherical leaf-normal shading
+    if anchors:
+        pts_a = np.array([a["pos_yup"] for a in anchors], dtype=np.float64)
+        crown_center = np.mean(pts_a, axis=0) + np.array([0.0, 0.35, 0.0])
+    else:
+        crown_center = np.array([0.0, 3.4, 0.0])
+
+    def _grow_crooked_limb(
+        orig: np.ndarray,
+        base_dir: np.ndarray,
+        r0: float,
+        length: float,
+        level: int,
+    ) -> None:
+        # Smooth organic crooked 4-point limb (monotonic forward progression -> guaranteed 0 open edges!)
+        steps = 4
+        pts = np.zeros((steps, 3), dtype=np.float64)
+        rads = np.zeros(steps, dtype=np.float64)
+        cur = orig.copy()
+        d_cur = _normalize(base_dir)
+        for k in range(steps):
+            tk = k / (steps - 1)
+            pts[k] = cur
+            rads[k] = max(0.0095, r0 * ((1.0 - 0.60 * tk) ** 0.9))
+            jitter = np.array([float(rng.uniform(-0.24, 0.24)), float(rng.uniform(-0.04, 0.28)), float(rng.uniform(-0.24, 0.24))])
+            d_next = _normalize(d_cur + jitter * 0.42)
+            if float(np.dot(d_next, d_cur)) < 0.5:
+                d_next = d_cur
+            d_cur = d_next
+            cur = cur + d_cur * (length / (steps - 1))
+        _add_watertight_bark_tube(twigs, pts, rads, sides=6, tile_m=0.80)
+
+        if level > 0:
+            n_ch = 2
+            for ci in range(n_ch):
+                attach = pts[2] if (ci == 0 and level == 2) else pts[-1]
+                yaw_off = (-0.65 if ci == 0 else 0.65) + float(rng.uniform(-0.30, 0.30))
+                cy, sy = math.cos(yaw_off), math.sin(yaw_off)
+                rot_d = np.array([d_cur[0] * cy - d_cur[2] * sy, max(0.10, d_cur[1] + float(rng.uniform(0.0, 0.34))), d_cur[0] * sy + d_cur[2] * cy])
+                _grow_crooked_limb(attach, _normalize(rot_d), rads[-1] * 0.85, length * float(rng.uniform(0.56, 0.76)), level - 1)
+
+        # Cohesive, sweeping dappled juniper umbrella foliage woven organically along BOTH mid-limbs (L1) & outer tips (L0)!
+        # (Eliminates bare arms holding isolated tip pompoms — gnarled branches weave naturally through sunlit olive foliage!)
+        if level <= 1:
+            n_cl = 4 if level == 0 else 2
+            pads = (pts[-1], pts[2]) if level == 0 else (pts[2],)
+            for pad_p in pads:
+                for ci in range(n_cl):
+                    ya = 2.0 * math.pi * ci / n_cl + float(rng.uniform(-0.50, 0.50))
+                    fd = _normalize(np.array([math.cos(ya), float(rng.uniform(-0.18, 0.52)), math.sin(ya)]))
+                    off_j = np.array([float(rng.uniform(-0.14, 0.14)), float(rng.uniform(-0.06, 0.12)), float(rng.uniform(-0.14, 0.14))])
+                    for ck in range(2):
+                        roll = float(rng.uniform(0.42, 0.96)) * (1.0 if ck == 0 else -1.0)
+                        up_h = _normalize(np.array([math.sin(roll) * (-fd[2]), math.cos(roll), math.sin(roll) * fd[0]]))
+                        fl = float(rng.uniform(0.42, 0.68)) * (1.04 if level == 0 else 0.92)
+                        _add_curved_foliage_frond(foliage, pad_p + off_j - fd * 0.08, fd, up_h, fl, fl * 0.84, 0, crown_center, 0.30, 0.36)
+
+    # Spawn graceful crooked secondary -> tertiary -> fine dark twig filigree from every sculpted VDB bough!
+    for anc in anchors:
+        p0 = np.array(anc["pos_yup"], dtype=np.float64)
+        d0 = _normalize(np.array(anc["dir_yup"], dtype=np.float64))
+        rad = float(anc["radius_m"])
+        n_fork = 2 if anc.get("is_tip", False) else 1
+        for fi in range(n_fork):
+            ang = ((fi - 0.5) * 0.85 if n_fork == 2 else float(rng.uniform(-0.55, 0.55))) + float(rng.uniform(-0.25, 0.25))
+            ca, sa = math.cos(ang), math.sin(ang)
+            fd = _normalize(np.array([d0[0] * ca - d0[2] * sa, max(0.14, d0[1] + float(rng.uniform(0.02, 0.36))), d0[0] * sa + d0[2] * ca]))
+            llen = float(rng.uniform(0.68, 1.15)) if anc.get("is_tip", False) else float(rng.uniform(0.55, 0.92))
+            _grow_crooked_limb(p0, fd, max(0.020, rad * 0.68), llen, level=2)
+
+    tw_m = twigs.build(f"UtahJuniperVDB_v{variant}_Twigs", wood_mat_idx)
+    # Merge VDB sculpted trunk + recursive crooked twig filigree into ONE clean watertight wood mesh!
+    off_v = len(v_pos)
+    all_p = np.concatenate([v_pos, tw_m.positions], axis=0)
+    all_n = np.concatenate([v_nrm, tw_m.normals], axis=0)
+    all_u = np.concatenate([v_uv, tw_m.uvs], axis=0)
+    all_i = np.concatenate([v_idx, tw_m.indices + np.uint32(off_v)], axis=0)
+    wm = MeshAsset(f"UtahJuniperVDB_v{variant}_Wood", all_p, all_n, all_u, all_i, material_index=wood_mat_idx)
+    fm = foliage.build(f"UtahJuniperVDB_v{variant}_Foliage", foliage_mat_idx)
+    oe = count_open_boundary_edges(wm.positions, wm.indices)
+    return wm, fm, {"wood_tris": len(wm.indices) // 3, "foliage_tris": len(fm.indices) // 3, "wood_open_edges": oe}
+
+
+def build_3d_woody_sagebrush_pair(
+    variant: int,
+    wood_mat_idx: int,
+    foliage_mat_idx: int,
+    seed: int = 202,
+) -> tuple[MeshAsset, MeshAsset, int]:
+    """Real 3D woody-stemmed desert *Artemisia tridentata* sagebrush bush (22 pale-silver gnarled woody stems + 44 feathery sprigs!)."""
+    rng = np.random.default_rng(seed + variant * 83)
+    wood = _MeshBuilder()
+    fol = _MeshBuilder()
+    center = np.array([0.0, 0.36, 0.0], dtype=np.float64)
+
+    n_stems = 22
+    for i in range(n_stems):
+        yaw = 2.0 * math.pi * i / n_stems + float(rng.uniform(-0.28, 0.28))
+        pitch = float(rng.uniform(0.38, 1.25))
+        dx, dz = math.cos(yaw), math.sin(yaw)
+        slen = float(rng.uniform(0.38, 0.72))
+        ox, oz = dx * float(rng.uniform(0.02, 0.14)), dz * float(rng.uniform(0.02, 0.14))
+        sw = float(rng.uniform(-0.10, 0.10))
+        px, pz = -dz, dx
+        pts = np.array([
+            [ox, -0.04, oz],
+            [ox + dx * slen * 0.36 + px * sw, slen * 0.32 * pitch, oz + dz * slen * 0.36 + pz * sw],
+            [ox + dx * slen * 0.70 - px * sw * 0.5, slen * 0.64 * pitch, oz + dz * slen * 0.70 - pz * sw * 0.5],
+            [ox + dx * slen, slen * 0.92 * pitch, oz + dz * slen],
+        ], dtype=np.float64)
+        _add_watertight_bark_tube(wood, pts, np.array([0.011, 0.0085, 0.006, 0.0035]), sides=6, tile_m=0.55)
+        # Attach dense feathery silver-sage leaf sprigs directly along the real 3D woody branch tips!
+        for tip in (pts[2], pts[3]):
+            fd = _normalize(np.array([dx + float(rng.uniform(-0.35, 0.35)), float(rng.uniform(0.35, 1.15)), dz + float(rng.uniform(-0.35, 0.35))]))
+            fl = float(rng.uniform(0.28, 0.46))
+            for ck in range(2):
+                roll = float(rng.uniform(0.42, 0.95)) * (1.0 if ck == 0 else -1.0)
+                up_h = _normalize(np.array([math.sin(roll) * (-fd[2]), math.cos(roll), math.sin(roll) * fd[0]]))
+                _add_curved_foliage_frond(fol, tip - fd * 0.05, fd, up_h, fl, fl * 0.62, 1, center, 0.24, 0.30)
+
+    wm = wood.build(f"DesertSagebrush_v{variant}_Wood", wood_mat_idx)
+    fm = fol.build(f"DesertSagebrush_v{variant}_Foliage", foliage_mat_idx)
+    return wm, fm, count_open_boundary_edges(wm.positions, wm.indices)
+
+
 @dataclass
 class RedRockBuildResult:
     glb_path: Path
@@ -453,6 +610,7 @@ def build_redrock_canyon_world(
     out_dir: Path,
     *,
     matsynth_dir: Path | None = None,
+    sculpt_dir: Path | None = None,
     mat_res: int = 2048,
 ) -> RedRockBuildResult:
     """Assemble full 256 m Red-Rock Navajo Canyon + 2 km Monument-Valley Mesa GLB for `cybrvybe-engine`."""
@@ -465,54 +623,62 @@ def build_redrock_canyon_world(
     synth_dir = matsynth_dir if matsynth_dir is not None else (out_dir.parent / "biome2_redrock_mats")
     mat_packs, bot_pack = synthesize_redrock_material_suite(synth_dir, res=mat_res, seed=seed + 400, reuse=True)
 
-    # 1. Pure-Code Extended PBR Materials (crisp horizontal triplanar sandstone + 4-layer canyon floor + triplanar mesa cliffs!)
+    # Load or auto-sculpt Tier-A Blender 4.5 LTS OpenVDB redrock kits (flagstones, talus, Wingate cliffs & gnarled VDB Utah Juniper!)
+    sc_dir = (sculpt_dir if sculpt_dir is not None else (out_dir.parent / "biome2_redrock_sculpts")).resolve()
+    sc_json = sc_dir / "_blender_redrock_sculpt_result.json"
+    if not sc_json.exists():
+        sc_dir.mkdir(parents=True, exist_ok=True)
+        run_blender_script(Path(__file__).with_name("_blender_redrock_sculpt.py"), {"out_dir": str(sc_dir), "seed": seed}, sc_dir, timeout_s=300)
+    sculpts = json.loads(sc_json.read_text(encoding="utf-8"))
+
+    # 1. Pure-Code Extended PBR Materials (triplanar Wingate sandstone + 3 solid single-mineral river stones + triplanar VDB bark + triplanar mesas!)
     mat_sandstone_rock = pack_to_pbr_spec(
         mat_packs["navajo_sandstone_strata"], "NavajoSandstone_CliffRock",
-        normal_scale=0.92, ao_strength=0.86, pom_depth=0.016,
+        normal_scale=0.88, ao_strength=0.86, pom_depth=0.014,
         extra={
-            "triplanar": True, "triplanarScale": 0.18, "triplanarSharpness": 8.0, "stochasticTile": False,
+            "triplanar": True, "triplanarScale": 0.16, "triplanarSharpness": 8.0, "stochasticTile": False,
             "vcolMasks": True, "heightBlend": True, "heightBlendContrast": 0.68,
             "layerTopMaterial": "DesertWindSand_Ripples",
-            "topSlopeMin": 0.68, "topSlopeMax": 0.94,
+            "topSlopeMin": 0.72, "topSlopeMax": 0.94,
         },
     )
     mat_sand = pack_to_pbr_spec(
         mat_packs["desert_wind_sand"], "DesertWindSand_Ripples",
-        normal_scale=0.72, ao_strength=0.72, pom_depth=0.008,
+        normal_scale=0.68, ao_strength=0.70, pom_depth=0.006,
         extra={"triplanar": True, "triplanarScale": 0.65, "triplanarSharpness": 4.5, "stochasticTile": False},
     )
     mat_arroyo_bed = pack_to_pbr_spec(
-        mat_packs["arroyo_desert_cobbles"], "NavajoArroyo_RiverStones",
-        normal_scale=0.92, ao_strength=0.82, pom_depth=0.014,
+        mat_packs["arroyo_desert_cobbles"], "NavajoArroyo_StreamBed",
+        normal_scale=0.88, ao_strength=0.82, pom_depth=0.012,
         extra={"triplanar": True, "triplanarScale": 1.35, "triplanarSharpness": 4.5, "stochasticTile": False},
     )
     mat_canyon_terrain = pack_to_pbr_spec(
         mat_packs["navajo_sandstone_strata"], "RedRockCanyon_Terrain",
-        normal_scale=0.88, ao_strength=0.84, pom_depth=0.014,
+        normal_scale=0.84, ao_strength=0.84, pom_depth=0.012,
         extra={
             "triplanar": True, "triplanarScale": 0.14, "triplanarSharpness": 8.0, "stochasticTile": False,
             "vcolMasks": True, "heightBlend": True, "heightBlendContrast": 0.64,
             "layerTopMaterial": "DesertWindSand_Ripples",
-            "layerMacroMaterial": "NavajoArroyo_RiverStones",
-            "topSlopeMin": 0.68, "topSlopeMax": 0.92,
+            "layerMacroMaterial": "NavajoArroyo_StreamBed",
+            "topSlopeMin": 0.66, "topSlopeMax": 0.92,
             "macroBreakup": True, "macroBreakupStrength": 0.24, "layerMacroScale": 0.22,
         },
     )
     mat_juniper_bark = pack_to_pbr_spec(
         mat_packs["utah_juniper_bark"], "UtahJuniper_ShreddedBark",
-        normal_scale=1.14, ao_strength=0.90, pom_depth=0.016,
-        extra={"stochasticTile": False, "macroBreakup": True, "macroBreakupStrength": 0.08},
+        normal_scale=1.18, ao_strength=0.90, pom_depth=0.016,
+        extra={"triplanar": True, "triplanarScale": 1.15, "triplanarSharpness": 5.5, "stochasticTile": False, "macroBreakup": True, "macroBreakupStrength": 0.08},
     )
     mat_driftwood = pack_to_pbr_spec(
         mat_packs["utah_juniper_bark"], "DesertDriftwood_Silver",
         normal_scale=1.10, ao_strength=0.88, pom_depth=0.014,
-        base_color_factor=(0.96, 0.94, 0.90, 1.0),
+        base_color_factor=(0.98, 0.96, 0.92, 1.0),
         extra={"triplanar": True, "triplanarScale": 1.25, "stochasticTile": False},
     )
     mat_desert_foliage = PBRMaterialSpec(
         name="DesertOasis_JuniperSageFoliage",
         base_color_png=bot_pack.albedo_rgba_png, normal_png=bot_pack.normal_png, orm_png=bot_pack.orm_png,
-        base_color_factor=(1.0, 1.0, 1.0, 1.0), normal_scale=1.08, ao_strength=0.84,
+        base_color_factor=(1.0, 1.0, 1.0, 1.0), normal_scale=1.10, ao_strength=0.84,
         alpha_mode="MASK", alpha_cutoff=0.40, double_sided=True,
         cybr_surface={"thinTranslucency": 0.26},
     )
@@ -530,19 +696,35 @@ def build_redrock_canyon_world(
         attenuation_color=(0.46, 0.56, 0.42), attenuation_distance=1.65,
         double_sided=True,
     )
-    # HARDWARE TRIPLANAR MESA HORIZON: eliminates 100% of vertical cliff UV smearing at 600m!
-    # Vertical 85-deg mesa faces project razor-sharp horizontal sedimentary Navajo strata + desert varnish,
-    # while flat mesa table tops & talus skirts blend seamlessly into buff desert sand via layerTopMaterial!
     mat_horizon = pack_to_pbr_spec(
         mat_packs["navajo_sandstone_strata"], "NavajoHorizon_Mesas",
-        normal_scale=1.05, ao_strength=0.88, pom_depth=0.0,
-        base_color_factor=(0.96, 0.92, 0.88, 1.0),
+        normal_scale=1.02, ao_strength=0.88, pom_depth=0.0,
+        base_color_factor=(0.94, 0.90, 0.86, 1.0),
         extra={
-            "triplanar": True, "triplanarScale": 0.022, "triplanarSharpness": 8.0, "stochasticTile": False,
+            "triplanar": True, "triplanarScale": 0.026, "triplanarSharpness": 8.0, "stochasticTile": False,
             "layerTopMaterial": "DesertWindSand_Ripples",
             "topSlopeMin": 0.62, "topSlopeMax": 0.88,
-            "macroBreakup": True, "macroBreakupStrength": 0.22,
+            "macroBreakup": True, "macroBreakupStrength": 0.26,
         },
+    )
+    # 3 INDIVIDUAL SOLID SINGLE-MINERAL RIVER STONE MATERIALS (NEVER a multi-pebble sheet on a single cobble!)
+    mat_stone_buff = pack_to_pbr_spec(
+        mat_packs["single_river_stone"], "RiverStone_WarmBuff",
+        normal_scale=0.82, ao_strength=0.78, pom_depth=0.0,
+        base_color_factor=(0.96, 0.88, 0.76, 1.0),
+        extra={"triplanar": True, "triplanarScale": 2.4, "triplanarSharpness": 4.0, "stochasticTile": False},
+    )
+    mat_stone_rust = pack_to_pbr_spec(
+        mat_packs["single_river_stone"], "RiverStone_TerracottaRock",
+        normal_scale=0.86, ao_strength=0.80, pom_depth=0.0,
+        base_color_factor=(0.76, 0.52, 0.42, 1.0),
+        extra={"triplanar": True, "triplanarScale": 2.4, "triplanarSharpness": 4.0, "stochasticTile": False},
+    )
+    mat_stone_grey = pack_to_pbr_spec(
+        mat_packs["single_river_stone"], "RiverStone_RiverGrey",
+        normal_scale=0.80, ao_strength=0.78, pom_depth=0.0,
+        base_color_factor=(0.66, 0.65, 0.63, 1.0),
+        extra={"triplanar": True, "triplanarScale": 2.4, "triplanarSharpness": 4.0, "stochasticTile": False},
     )
 
     materials = [
@@ -556,6 +738,9 @@ def build_redrock_canyon_world(
         mat_reeds,            # 7
         mat_water,            # 8
         mat_horizon,          # 9
+        mat_stone_buff,       # 10
+        mat_stone_rust,       # 11
+        mat_stone_grey,       # 12
     ]
 
     meshes: list[MeshAsset] = []
@@ -630,9 +815,9 @@ def build_redrock_canyon_world(
         xc = float(arroyo_creek_center_x(float(z)))
         wy = float(arroyo_creek_water_y(float(z)))
         for u in wus:
-            x = xc + float(u) * 4.3
+            x = xc + float(u) * 3.85
             rip = 0.0014 * math.sin(1.6 * x + 2.2 * float(z)) * math.cos(1.2 * float(z))
-            tuck = 1.15 * (max(0.0, (abs(float(u)) - 0.48) / 0.52) ** 2)
+            tuck = 1.45 * (max(0.0, (abs(float(u)) - 0.44) / 0.56) ** 2)
             wpts.append([x, wy + rip - tuck, float(z)])
             wuvs.append([float(u) * 1.9, float(z) * 0.45])
     wpos = np.asarray(wpts, dtype=np.float32)
@@ -645,39 +830,49 @@ def build_redrock_canyon_world(
     wnrm = np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (len(wpos), 1))
     meshes.append(MeshAsset("ArroyoOasisWater_256m", wpos, wnrm, np.asarray(wuvs, dtype=np.float32), widx, material_index=8))
 
-    # 5. Watertight Sandstone Slabs, Boulders, Cobbles, Utah Junipers, Sagebrush, Reeds & Desert Driftwood
+    # 5. Tier-A Blender OpenVDB Flagstones, Talus Monoliths, Wingate Cliff Bastions, Single-Mineral Cobbles, VDB Utah Junipers & 3D Woody Sagebrush!
     open_edges_total = 0
-    slab_ids, bld_ids, cob_ids = [], [], []
+    flag_ids, talus_ids, cliff_ids = [], [], []
     for v in range(3):
-        sm, oe1 = build_stratified_sandstone_rock_mesh(v, is_slab=True, material_index=3, seed=seed)
-        sm.translation = (0.0, -500.0, 0.0); sm.scale = (0.001, 0.001, 0.001)
-        slab_ids.append(len(meshes)); meshes.append(sm); open_edges_total += oe1
+        fm, oe1 = _load_tier_a_sculpt_npz(Path(sculpts["flagstones"][v]["npz"]), f"WingateFlagstone_v{v}", material_index=3)
+        fm.translation = (0.0, -500.0, 0.0); fm.scale = (0.001, 0.001, 0.001)
+        flag_ids.append(len(meshes)); meshes.append(fm); open_edges_total += oe1
 
-        bm, oe2 = build_stratified_sandstone_rock_mesh(v, is_slab=False, material_index=3, seed=seed + 50)
-        bm.translation = (0.0, -500.0, 0.0); bm.scale = (0.001, 0.001, 0.001)
-        bld_ids.append(len(meshes)); meshes.append(bm); open_edges_total += oe2
+        tm_s, oe2 = _load_tier_a_sculpt_npz(Path(sculpts["talus"][v]["npz"]), f"WingateTalus_v{v}", material_index=3)
+        tm_s.translation = (0.0, -500.0, 0.0); tm_s.scale = (0.001, 0.001, 0.001)
+        talus_ids.append(len(meshes)); meshes.append(tm_s); open_edges_total += oe2
 
-        cm, oe3 = build_stratified_sandstone_rock_mesh(v, is_slab=False, is_cobble=True, material_index=2, seed=seed + 90)
-        cm.name = f"ArroyoCobble_v{v}"
-        cm.translation = (0.0, -500.0, 0.0); cm.scale = (0.001, 0.001, 0.001)
-        cob_ids.append(len(meshes)); meshes.append(cm); open_edges_total += oe3
+        cm_s, oe3 = _load_tier_a_sculpt_npz(Path(sculpts["cliffs"][v]["npz"]), f"WingateCliffBastion_v{v}", material_index=3)
+        cm_s.translation = (0.0, -500.0, 0.0); cm_s.scale = (0.001, 0.001, 0.001)
+        cliff_ids.append(len(meshes)); meshes.append(cm_s); open_edges_total += oe3
+
+    # 9 Individual Solid Single-Mineral River Stone Meshes (3 irregular shapes x 3 mineral colors: Buff, Terracotta, RiverGrey!)
+    cob_ids: list[list[int]] = [[], [], []]
+    for min_i, mat_i in enumerate((10, 11, 12)):
+        for v in range(3):
+            cm, oe_c = build_stratified_sandstone_rock_mesh(v, is_slab=False, is_cobble=True, material_index=mat_i, seed=seed + 90 + min_i * 17)
+            cm.name = f"RiverStone_m{min_i}_v{v}"
+            cm.translation = (0.0, -500.0, 0.0); cm.scale = (0.001, 0.001, 0.001)
+            cob_ids[min_i].append(len(meshes)); meshes.append(cm); open_edges_total += oe_c
 
     for sl in state.slabs:
         sx, sz = float(sl["x"]), float(sl["z"])
-        instances.append(MeshInstance(sl["name"], slab_ids[int(sl["var"]) % 3], translation=(sx, _gy(sx, sz) + float(sl["bury"]), sz), rotation=_quat_from_euler_yxz(float(sl["yaw"]), float(sl["pit"]), float(sl["rol"])), scale=tuple(float(k) for k in sl["scale"])))
+        kind = sl.get("kind", "flagstone")
+        pool = cliff_ids if kind == "cliff" else (talus_ids if kind == "talus" else flag_ids)
+        instances.append(MeshInstance(sl["name"], pool[int(sl["var"]) % 3], translation=(sx, _gy(sx, sz) + float(sl["bury"]), sz), rotation=_quat_from_euler_yxz(float(sl["yaw"]), float(sl["pit"]), float(sl["rol"])), scale=tuple(float(k) for k in sl["scale"])))
     for bl in state.boulders:
         bx, bz = float(bl["x"]), float(bl["z"])
-        instances.append(MeshInstance(bl["name"], bld_ids[int(bl["var"]) % 3], translation=(bx, _gy(bx, bz) + float(bl["bury"]), bz), rotation=_quat_from_euler_yxz(float(bl["yaw"]), float(bl["pit"]), float(bl["rol"])), scale=tuple(float(k) for k in bl["scale"])))
+        instances.append(MeshInstance(bl["name"], talus_ids[int(bl["var"]) % 3], translation=(bx, _gy(bx, bz) + float(bl["bury"]), bz), rotation=_quat_from_euler_yxz(float(bl["yaw"]), float(bl["pit"]), float(bl["rol"])), scale=tuple(float(k) for k in bl["scale"])))
     for ci, cb in enumerate(state.cobbles):
         cx, cz = float(cb["x"]), float(cb["z"])
         sc = float(cb["scale"])
-        # Sit cobbles naturally atop sand & gravel bars (+0.08*sc lift -> clearly visible sunlit pebble shoals!)
-        instances.append(MeshInstance(f"ArroyoCobble_{ci:03d}", cob_ids[int(cb["variant"]) % 3], translation=(cx, _gy(cx, cz) + 0.08 * sc, cz), rotation=_quat_from_euler_yxz(float(cb["yaw"]), float(cb["pit"]), float(cb["rol"])), scale=(sc, sc * 0.62, sc * 0.92)))
+        mi = int(cb.get("mineral", ci % 3)) % 3
+        instances.append(MeshInstance(f"RiverStone_{ci:04d}", cob_ids[mi][int(cb["variant"]) % 3], translation=(cx, _gy(cx, cz) + 0.14 * sc, cz), rotation=_quat_from_euler_yxz(float(cb["yaw"]), float(cb["pit"]), float(cb["rol"])), scale=(sc * 1.05, sc * 0.68, sc * 0.90)))
 
-    # 3 Distinct Watertight Gnarled Utah Juniper Archetypes (thick gnarled multi-forked trunks + lush scale-foliage cushions!)
+    # Tier-A Blender OpenVDB Multi-Stranded Twisted Gnarled Utah Junipers + 4-Level Recursive Crooked Twigs!
     jun_ids: list[tuple[int, int]] = []
-    for ji in range(3):
-        jw, jf, jm = build_utah_juniper_geometry(seed=seed + 300 + ji * 37, height_m=5.4 + ji * 0.65, dbh_m=0.54 + ji * 0.05, wood_mat_idx=4, foliage_mat_idx=6)
+    for ji in range(2):
+        jw, jf, jm = _build_utah_juniper_from_vdb(sculpts["junipers"][ji], variant=ji, seed=seed + 300 + ji * 37, wood_mat_idx=4, foliage_mat_idx=6)
         open_edges_total += int(jm["wood_open_edges"])
         jw.translation = (0.0, -500.0, 0.0); jw.scale = (0.001, 0.001, 0.001)
         jf.translation = (0.0, -500.0, 0.0); jf.scale = (0.001, 0.001, 0.001)
@@ -686,20 +881,27 @@ def build_redrock_canyon_world(
     for j in state.junipers:
         jx, jz = float(j["x"]), float(j["z"])
         sc = float(j["scale"])
-        jq = _quat_from_euler_yxz(float(j["yaw"]), float(rng.uniform(-0.05, 0.05)), float(rng.uniform(-0.05, 0.05)))
-        wi, fi = jun_ids[int(j["arch"]) % 3]
-        instances.append(MeshInstance(f"{j['name']}_Wood", wi, translation=(jx, _gy(jx, jz) - 0.14, jz), rotation=jq, scale=(sc, sc, sc)))
-        instances.append(MeshInstance(f"{j['name']}_Foliage", fi, translation=(jx, _gy(jx, jz) - 0.14, jz), rotation=jq, scale=(sc, sc, sc)))
+        jq = _quat_from_euler_yxz(float(j["yaw"]), float(rng.uniform(-0.04, 0.04)), float(rng.uniform(-0.04, 0.04)))
+        wi, fi = jun_ids[0 if j["name"] == "HeroUtahJuniper" else (int(j["arch"]) % 2)]
+        instances.append(MeshInstance(f"{j['name']}_Wood", wi, translation=(jx, _gy(jx, jz) - 0.10, jz), rotation=jq, scale=(sc, sc, sc)))
+        instances.append(MeshInstance(f"{j['name']}_Foliage", fi, translation=(jx, _gy(jx, jz) - 0.10, jz), rotation=jq, scale=(sc, sc, sc)))
 
-    sage_ids = []
+    # Real 3D Woody-Stemmed Desert Sagebrush Bushes (wood skeleton + feathery silver foliage!)
+    sage_ids: list[tuple[int, int]] = []
     for vi in range(3):
-        sm = build_3d_desert_sagebrush_mesh(vi, material_index=6, seed=seed)
-        sm.translation = (0.0, -500.0, 0.0); sm.scale = (0.001, 0.001, 0.001)
-        sage_ids.append(len(meshes)); meshes.append(sm)
+        sw_m, sf_m, oe_s = build_3d_woody_sagebrush_pair(vi, wood_mat_idx=5, foliage_mat_idx=6, seed=seed)
+        open_edges_total += oe_s
+        sw_m.translation = (0.0, -500.0, 0.0); sw_m.scale = (0.001, 0.001, 0.001)
+        sf_m.translation = (0.0, -500.0, 0.0); sf_m.scale = (0.001, 0.001, 0.001)
+        swi = len(meshes); meshes.append(sw_m); sfi = len(meshes); meshes.append(sf_m)
+        sage_ids.append((swi, sfi))
     for si, sb in enumerate(state.sagebrush):
         sx, sz = float(sb["x"]), float(sb["z"])
         sc = float(sb["scale"])
-        instances.append(MeshInstance(f"DesertSage_{si:03d}", sage_ids[int(sb["variant"]) % 3], translation=(sx, _gy(sx, sz) - 0.04, sz), rotation=_quat_from_euler_yxz(float(sb["yaw"])), scale=(sc, sc, sc)))
+        sq = _quat_from_euler_yxz(float(sb["yaw"]))
+        swi, sfi = sage_ids[int(sb["variant"]) % 3]
+        instances.append(MeshInstance(f"DesertSage_{si:03d}_Wood", swi, translation=(sx, _gy(sx, sz) - 0.03, sz), rotation=sq, scale=(sc, sc, sc)))
+        instances.append(MeshInstance(f"DesertSage_{si:03d}_Foliage", sfi, translation=(sx, _gy(sx, sz) - 0.03, sz), rotation=sq, scale=(sc, sc, sc)))
 
     reed_ids = []
     for vi in range(4):

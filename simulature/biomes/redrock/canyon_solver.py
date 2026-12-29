@@ -188,18 +188,21 @@ def solve_redrock_canyon_world(
         r_h = torch.sqrt(xx_h * xx_h + zz_h * zz_h + 1.0)
         base_h = 8.0 + 0.045 * (r_h - 120.0).clamp_min(0.0) + _gpu_fbm(xx_h, zz_h, [(320.0, 14.0), (110.0, 6.0)], seed + 41)
 
-        # Iconic Zion / Monument-Valley Cathedral Mesa + Detached Sentinel Butte framing open desert blue sky!
+        # Iconic Zion / Monument-Valley FACETED ANGULAR Cathedral Mesa + Detached Sentinel Butte (ridged buttress fins -> real lit-vs-shadow faces!)
         def _mesa(cx: float, cz: float, rx: float, rz: float, height: float, rot: float = 0.0) -> torch.Tensor:
             ca, sa = math.cos(rot), math.sin(rot)
             dx = (xx_h - cx) * ca - (zz_h - cz) * sa
             dz = (xx_h - cx) * sa + (zz_h - cz) * ca
-            # Angular fluted cliff buttresses + blocky horizontal plateau top
-            warp = _gpu_fbm(xx_h, zz_h, [(135.0, 0.12), (52.0, 0.065), (24.0, 0.025)], seed + int(abs(cx + cz)))
-            d = (((dx / rx).abs() ** 2.8 + (dz / rz).abs() ** 2.8 + 1e-5) ** (1.0 / 2.8)) + warp
-            # Sweeping banded talus skirt -> stepped mid-bench -> sheer caprock cliff -> crisp flat table top!
-            apron = height * 0.42 * _smoothstep_t(1.92, 1.02, d)
-            mid_bench = height * 0.22 * _smoothstep_t(1.18, 0.90, d)
-            cliff = height * 0.36 * _smoothstep_t(0.92, 0.74, d)
+            # Angular faceted cliff buttresses & recessed vertical shadow canyons (ridged abs() profile!)
+            n1 = _gpu_fbm(xx_h, zz_h, [(115.0, 0.24), (48.0, 0.14)], seed + int(abs(cx + cz)))
+            n2 = _gpu_fbm(xx_h, zz_h, [(68.0, 0.18), (28.0, 0.08)], seed + int(abs(cx - cz)) + 17)
+            facet_rib = 0.11 * (1.0 - n1.abs().clamp(0.0, 1.4)) - 0.07 * (1.0 - n2.abs().clamp(0.0, 1.4))
+            # Blocky angular superellipse (p=3.4) with carved dihedral cliff buttress indentations
+            d = (((dx / rx).abs() ** 3.4 + (dz / rz).abs() ** 3.4 + 1e-5) ** (1.0 / 3.4)) + facet_rib
+            # Sweeping banded talus skirt -> sharp mid-tier cliff bench -> sheer faceted caprock wall -> flat eroded mesa table!
+            apron = height * 0.40 * _smoothstep_t(1.96, 1.04, d)
+            mid_bench = height * 0.24 * _smoothstep_t(1.16, 0.88, d)
+            cliff = height * 0.36 * _smoothstep_t(0.90, 0.72, d)
             return apron + mid_bench + cliff
 
         mesa_list = [
@@ -255,63 +258,75 @@ def solve_redrock_canyon_world(
             + grid[iz + 1, ix] * (1 - fx) * fz + grid[iz + 1, ix + 1] * fx * fz
         )
 
-    # 3. Monumental Stratified Red-Rock Cliff Buttresses, Stepped Right Waterline Ledges & Fallen Talus Blocks!
+    # 3. Tier-A Sculpted Chiseled Flagstone Waterline Shelves, Angular Talus Blocks & Towering Wingate Cliff Bastions!
+    # kind: "flagstone" (sharp multi-tiered horizontal waterline plates), "cliff" (tall columnar fractured Zion walls), "talus" (angular fallen blocks)
     slabs: list[dict[str, Any]] = [
-        # Stepped flat sedimentary sandstone shelves lining midground right bank (B3/B4), leaving C3/C4 open for sunlit pebble gravel bar!
-        {"name": "RightLedge_LowStep1",   "x":  5.35, "z": -0.20, "bury": -0.58, "yaw": -0.18, "pit":  0.01, "rol":  0.02, "scale": (3.0, 0.85, 2.5), "var": 0},
-        {"name": "RightLedge_LowStep2",   "x":  7.05, "z": -1.10, "bury": -0.45, "yaw": -0.25, "pit":  0.02, "rol": -0.02, "scale": (3.2, 1.10, 2.7), "var": 1},
-        {"name": "RightLedge_MidStep",    "x":  5.85, "z": -4.10, "bury": -0.52, "yaw": -0.35, "pit": -0.02, "rol":  0.03, "scale": (3.4, 1.20, 3.0), "var": 2},
-        # Tilted angular fallen sandstone talus monoliths resting on the shadowed right cliff scree (B4)!
-        {"name": "RightTalus_AngledHero", "x":  8.40, "z": -4.80, "bury": -0.85, "yaw":  0.55, "pit":  0.18, "rol": -0.32, "scale": (2.6, 1.95, 2.2), "var": 0},
-        {"name": "RightCliff_ButtressA4", "x": 13.40, "z": -7.20, "bury": -2.40, "yaw": -0.20, "pit":  0.02, "rol": -0.04, "scale": (5.5, 9.20, 6.4), "var": 1},
-        {"name": "RightCliff_ButtressB4", "x": 13.80, "z": -17.0, "bury": -2.80, "yaw":  0.15, "pit": -0.02, "rol":  0.03, "scale": (6.0, 11.8, 7.2), "var": 2},
-        # Sunlit left canyon cliff benches & bend outcrops
-        {"name": "RedRockSlab_LeftHero",  "x": -6.80, "z": -2.20, "bury": -0.75, "yaw":  0.32, "pit":  0.04, "rol": -0.05, "scale": (3.2, 2.0, 2.6), "var": 0},
-        {"name": "RedRockSlab_BendLeft",  "x": -4.80, "z": -14.5, "bury": -0.90, "yaw":  0.85, "pit":  0.04, "rol": -0.04, "scale": (4.6, 3.8, 3.6), "var": 2},
-        {"name": "RedRockSlab_BendRight", "x":  8.20, "z": -22.0, "bury": -1.20, "yaw": -1.15, "pit": -0.04, "rol":  0.05, "scale": (5.2, 5.4, 4.2), "var": 0},
+        # Sharp multi-tiered sedimentary flagstone shelves seated deeply & physically into the right bank (ZERO hovering diving boards!)
+        {"name": "Flagstone_RightC3",     "kind": "flagstone", "x":  5.65, "z":  1.45, "bury": -0.46, "yaw": -0.22, "pit":  0.01, "rol":  0.02, "scale": (1.65, 0.88, 1.75), "var": 0},
+        {"name": "Flagstone_RightC4",     "kind": "flagstone", "x":  6.85, "z":  3.45, "bury": -0.38, "yaw": -0.35, "pit":  0.02, "rol": -0.02, "scale": (1.80, 1.00, 1.85), "var": 1},
+        {"name": "Flagstone_RightC3Base", "kind": "talus",     "x":  4.65, "z":  1.50, "bury": -0.45, "yaw":  0.40, "pit":  0.04, "rol": -0.04, "scale": (0.85, 0.42, 0.90), "var": 2},
+        {"name": "Flagstone_RightB4",     "kind": "flagstone", "x":  5.95, "z": -2.10, "bury": -0.36, "yaw": -0.15, "pit": -0.01, "rol":  0.02, "scale": (1.95, 1.20, 1.95), "var": 2},
+        {"name": "Flagstone_RightMid",    "kind": "flagstone", "x":  7.05, "z": -5.80, "bury": -0.34, "yaw": -0.40, "pit":  0.02, "rol":  0.01, "scale": (2.10, 1.45, 2.00), "var": 0},
+        # Chiseled stepped flagstone ledges on the sunlit left canyon bend (B2!)
+        {"name": "Flagstone_LeftBend",    "kind": "flagstone", "x": -4.85, "z": -1.95, "bury": -0.28, "yaw":  0.32, "pit":  0.02, "rol": -0.02, "scale": (1.55, 1.10, 1.60), "var": 1},
+        {"name": "Flagstone_LeftMid",     "kind": "flagstone", "x": -5.85, "z": -8.20, "bury": -0.32, "yaw":  0.55, "pit":  0.02, "rol": -0.02, "scale": (2.15, 1.70, 2.10), "var": 2},
+        # Towering vertical columnar fractured Wingate Cliff Bastions in FULL UNOBSTRUCTED VIEW on Right Wall (A4/B4/B3) & Left Wall (B2)!
+        {"name": "WingateCliff_RightA4",  "kind": "cliff", "x": 11.20, "z": -4.20, "bury": -1.30, "yaw": -1.52, "pit":  0.00, "rol":  0.00, "scale": (3.2, 4.8, 2.9), "var": 0},
+        {"name": "WingateCliff_RightB4",  "kind": "cliff", "x": 11.80, "z": -13.2, "bury": -1.40, "yaw": -1.42, "pit":  0.00, "rol":  0.00, "scale": (3.6, 5.4, 3.2), "var": 1},
+        {"name": "WingateCliff_RightB3",  "kind": "cliff", "x": 11.00, "z": -23.5, "bury": -1.60, "yaw": -1.68, "pit":  0.00, "rol":  0.00, "scale": (3.8, 5.6, 3.4), "var": 2},
+        {"name": "WingateCliff_RightFar", "kind": "cliff", "x": 13.50, "z": -36.0, "bury": -1.80, "yaw": -1.55, "pit":  0.00, "rol":  0.00, "scale": (4.5, 6.2, 3.8), "var": 0},
+        {"name": "WingateCliff_LeftB2",   "kind": "cliff", "x": -9.80, "z": -13.0, "bury": -1.40, "yaw":  1.45, "pit":  0.00, "rol":  0.00, "scale": (3.4, 3.8, 2.9), "var": 1},
+        {"name": "WingateCliff_LeftFar",  "kind": "cliff", "x":-11.50, "z": -25.5, "bury": -1.60, "yaw":  1.62, "pit":  0.00, "rol":  0.00, "scale": (4.0, 4.4, 3.4), "var": 2},
+        # Sharp angular tilted fallen sandstone talus monoliths on right scree slope (matching B4 of photo oracle!)
+        {"name": "RightTalus_AngledHero", "kind": "talus", "x":  7.55, "z": -3.10, "bury": -0.35, "yaw":  0.55, "pit":  0.24, "rol": -0.38, "scale": (1.55, 1.35, 1.38), "var": 0},
+        {"name": "RightTalus_UpperB4",    "kind": "talus", "x":  8.75, "z": -0.40, "bury": -0.35, "yaw": -0.45, "pit": -0.15, "rol":  0.26, "scale": (1.40, 1.20, 1.28), "var": 1},
+        {"name": "RightTalus_Scree3",     "kind": "talus", "x":  7.85, "z": -7.80, "bury": -0.40, "yaw":  1.25, "pit":  0.18, "rol": -0.22, "scale": (1.65, 1.30, 1.45), "var": 2},
     ]
-    for si in range(34):
+    for si in range(36):
         sz = float(rng.uniform(-96.0, 58.0))
         xc = float(arroyo_creek_center_x(sz))
         side = -1.0 if (si % 2 == 0) else 1.0
-        sx = xc + side * float(rng.uniform(6.4, 24.0))
-        sc = float(rng.uniform(2.2, 5.2))
+        sx = xc + side * float(rng.uniform(7.5, 24.0))
+        is_c = (si % 3 == 0)
+        sc = float(rng.uniform(2.6, 4.4)) if is_c else float(rng.uniform(1.4, 2.6))
         slabs.append({
-            "name": f"CanyonSlab_{si:02d}", "x": sx, "z": sz, "bury": -0.42 * sc,
-            "yaw": float(rng.uniform(0, 6.28)), "pit": float(rng.uniform(-0.10, 0.10)), "rol": float(rng.uniform(-0.14, 0.14)),
-            "scale": (sc * float(rng.uniform(0.9, 1.35)), sc * float(rng.uniform(0.65, 1.25)), sc * float(rng.uniform(0.85, 1.25))),
+            "name": f"CanyonSlab_{si:02d}", "kind": "cliff" if is_c else "flagstone",
+            "x": sx, "z": sz, "bury": -0.45 * sc if is_c else -0.22 * sc,
+            "yaw": (-1.55 if side > 0 else 1.55) + float(rng.uniform(-0.45, 0.45)),
+            "pit": float(rng.uniform(-0.05, 0.05)), "rol": float(rng.uniform(-0.06, 0.06)),
+            "scale": (sc, sc * (1.35 if is_c else 0.72), sc * 0.92),
             "var": si % 3,
         })
 
     boulders: list[dict[str, Any]] = []
-    for bi in range(64):
-        bz = float(rng.uniform(-48.0, 14.0)) if bi < 42 else float(rng.uniform(-92.0, 48.0))
+    for bi in range(88):
+        bz = float(rng.uniform(-44.0, 12.0)) if bi < 62 else float(rng.uniform(-92.0, 48.0))
         xc = float(arroyo_creek_center_x(bz))
-        side = 1.0 if (bi % 3 != 0) else -1.0  # heavier rocky talus scree along right canyon wall base!
-        bx = xc + side * float(rng.uniform(3.2, 11.5))
+        side = 1.0 if (bi % 4 != 0) else -1.0  # rich angular talus rubble carpeting the right canyon wall toe (B4/B3)!
+        bx = xc + side * float(rng.uniform(3.4, 11.2))
         if (bx - 2.6) ** 2 + (bz - 8.2) ** 2 < 14.0:
             continue
-        sc = float(rng.uniform(0.55, 1.85))
+        sc = float(rng.uniform(0.32, 1.15))
         boulders.append({
-            "name": f"SandstoneBoulder_{bi:02d}", "x": bx, "z": bz, "bury": -0.36 * sc,
-            "yaw": float(rng.uniform(0, 6.28)), "pit": float(rng.uniform(-0.18, 0.18)), "rol": float(rng.uniform(-0.22, 0.22)),
-            "scale": (sc * float(rng.uniform(0.85, 1.35)), sc * float(rng.uniform(0.52, 0.92)), sc * float(rng.uniform(0.80, 1.25))),
+            "name": f"SandstoneBoulder_{bi:02d}", "x": bx, "z": bz, "bury": -0.28 * sc,
+            "yaw": float(rng.uniform(0, 6.28)), "pit": float(rng.uniform(-0.24, 0.24)), "rol": float(rng.uniform(-0.26, 0.26)),
+            "scale": (sc * float(rng.uniform(0.85, 1.35)), sc * float(rng.uniform(0.55, 0.95)), sc * float(rng.uniform(0.80, 1.25))),
             "var": bi % 3,
         })
 
-    # 4. Gnarled Wind-Twisted Utah Junipers clustered into natural rocky-cleft guilds (Clark-Evans R < 0.85!)
+    # 4. Gnarled Wind-Twisted Utah Junipers — showcase towering exposed Wingate cliffs on right (A4/B4) & clean Cathedral Mesa view (A2/A3)!
     junipers: list[dict[str, Any]] = [
-        {"name": "HeroUtahJuniper", "x": -2.95, "z":  0.25, "scale": 1.24, "yaw": 0.35, "arch": 0},
-        {"name": "CanyonJuniper_R1", "x":  7.45, "z": -5.80, "scale": 0.94, "yaw": -1.35, "arch": 1},
-        {"name": "CanyonJuniper_L2", "x": -6.80, "z": -11.50, "scale": 1.08, "yaw": 2.10, "arch": 2},
+        {"name": "HeroUtahJuniper",  "x": -3.15, "z":  0.35, "scale": 1.06, "yaw":  0.22, "arch": 0},
+        {"name": "CliffScrubJun_R1", "x": 10.60, "z": -6.80, "scale": 0.44, "yaw": -1.35, "arch": 1},  # small crevice juniper on right cliff (A4/B4!)
+        {"name": "CanyonJuniper_L2", "x": -8.20, "z": -16.50, "scale": 0.72, "yaw": 2.10, "arch": 1},
     ]
-    # Generate 28 natural desert rock-pocket guild centers so junipers cluster organically instead of uniform grid scatter
+    # Generate 28 natural desert rock-pocket guild centers so junipers cluster organically
     guild_centers = []
     for gi in range(28):
         gz = float(rng.uniform(-102.0, 64.0))
         xc = float(arroyo_creek_center_x(gz))
         side = -1.0 if (gi % 2 == 0) else 1.0
-        gx = xc + side * float(rng.uniform(6.5, 42.0))
+        gx = xc + side * float(rng.uniform(7.5, 44.0))
         guild_centers.append((gx, gz))
     for ji in range(1200):
         if len(junipers) >= 165:
@@ -323,8 +338,8 @@ def solve_redrock_canyon_world(
         jz = float(np.clip(gcz + math.sin(ang) * rad, -118.0, 118.0))
         if (jx - 2.6) ** 2 + (jz - 8.2) ** 2 < 26.0:
             continue
-        # Keep immediate right-bank foreground shelf & hero juniper framing open
-        if -1.5 < jx < 6.2 and -2.5 < jz < 8.5:
+        # Keep the towering right Wingate cliff face (A4/B4/B3) and foreground creek corridor UNOBSTRUCTED by giant bushes!
+        if (jx > 3.2 and -32.0 < jz < 10.0) or (-4.5 < jx < 5.5 and -16.0 < jz < 8.5):
             continue
         if _sample(water_d_np, jx, jz) > 0.02:
             continue
@@ -332,8 +347,8 @@ def solve_redrock_canyon_world(
             continue
         junipers.append({
             "name": f"UtahJuniper_{len(junipers):03d}", "x": jx, "z": jz,
-            "scale": float(rng.uniform(0.62, 1.32)), "yaw": float(rng.uniform(0, 6.28)),
-            "arch": len(junipers) % 3,
+            "scale": float(rng.uniform(0.55, 1.05)), "yaw": float(rng.uniform(0, 6.28)),
+            "arch": len(junipers) % 2,
         })
 
     # 5. Bushy Silvery Desert Sagebrush & Golden Arroyo Reeds driven by Oasis Moisture Field!
@@ -366,13 +381,15 @@ def solve_redrock_canyon_world(
         })
 
     reeds: list[dict[str, Any]] = [
-        # Dense fountain-clump canyon sedges anchoring the left creek bend & bank (B2/C2!)
+        # Lush golden-olive canyon sedges anchoring the sunlit left sandbank & creek bend (C1/C2/B2!)
         {"x": -1.05, "z": -0.15, "scale": 1.55, "yaw": 0.30, "variant": 0},
         {"x": -0.85, "z": -0.75, "scale": 1.65, "yaw": 1.40, "variant": 1},
         {"x": -1.25, "z": -1.35, "scale": 1.48, "yaw": 2.70, "variant": 2},
         {"x": -1.55, "z": -2.10, "scale": 1.60, "yaw": 3.90, "variant": 3},
         {"x": -0.70, "z": -2.85, "scale": 1.50, "yaw": 5.10, "variant": 0},
-        {"x": -3.10, "z":  3.65, "scale": 1.15, "yaw": 0.80, "variant": 1},
+        {"x": -2.10, "z":  3.25, "scale": 1.35, "yaw": 0.80, "variant": 1},
+        {"x": -1.65, "z":  2.45, "scale": 1.42, "yaw": 2.20, "variant": 2},
+        {"x": -0.95, "z":  1.55, "scale": 1.38, "yaw": 4.10, "variant": 3},
     ]
     for ri in range(1500):
         if len(reeds) >= 420:
@@ -393,39 +410,39 @@ def solve_redrock_canyon_world(
             "yaw": float(rng.uniform(0, 6.28)), "variant": len(reeds) % 4,
         })
 
-    # 6. Natural Mixed-Size Desert River Pebble Shoals & Varied Arroyo Cobbles (dense sunlit gravel bar on C3/C4 + streambed!)
+    # 6. Chaotic Sorted Desert River Pebble Shoals & Single-Mineral Cobbles (2,100 varied Buff/Rust/Grey river stones!)
     cobbles: list[dict[str, Any]] = []
-    for ci in range(2100):
-        if len(cobbles) >= 1220:
+    for ci in range(3200):
+        if len(cobbles) >= 2100:
             break
-        if ci < 720:
-            # Dense sunlit foreground right gravel bar & shoreline pebble shoal (C3/C4!)
-            cz = float(rng.uniform(1.6, 7.8))
+        if ci < 1200:
+            # Dense foreground right gravel bar & shoreline pebble shoal (C3/C4!)
+            cz = float(rng.uniform(1.8, 7.9))
             xc = float(arroyo_creek_center_x(cz))
-            cx = xc + float(rng.uniform(0.2, 4.8))
-        elif ci < 1480:
-            # Foreground submerged riverbed & left water-edge pebbles (C1/C2/C3!)
+            cx = xc + float(rng.uniform(0.1, 4.6))
+        elif ci < 2450:
+            # Foreground submerged riverbed & sunlit left bank pebbles (C1/C2/C3!)
             cz = float(rng.uniform(-14.0, 8.2))
             xc = float(arroyo_creek_center_x(cz))
-            cx = xc + float(rng.uniform(-3.6, 3.8))
+            cx = xc + float(rng.uniform(-3.8, 3.8))
         else:
             cz = float(rng.uniform(-58.0, 24.0))
             xc = float(arroyo_creek_center_x(cz))
             cx = xc + float(rng.uniform(-4.8, 4.8))
         haw = _sample(elev_np, cx, cz) - _sample(water_y_np, cx, cz)
-        if haw > 1.25:
+        if haw > 1.10:
             continue
         u_sz = rng.random()
         if u_sz < 0.72:
-            sc = float(rng.uniform(0.075, 0.165))
-        elif u_sz < 0.94:
-            sc = float(rng.uniform(0.170, 0.285))
+            sc = float(rng.uniform(0.055, 0.135))   # crisp river pebbles & gravel!
+        elif u_sz < 0.95:
+            sc = float(rng.uniform(0.140, 0.245))   # medium tumbled river cobbles
         else:
-            sc = float(rng.uniform(0.295, 0.440))
+            sc = float(rng.uniform(0.255, 0.365))   # occasional fist-to-melon river accent stone
         cobbles.append({
             "x": cx, "z": cz, "scale": sc,
-            "yaw": float(rng.uniform(0, 6.28)), "pit": float(rng.uniform(-0.28, 0.28)), "rol": float(rng.uniform(-0.28, 0.28)),
-            "variant": len(cobbles) % 3, "is_wet": (haw < 0.24),
+            "yaw": float(rng.uniform(0, 6.28)), "pit": float(rng.uniform(-0.35, 0.35)), "rol": float(rng.uniform(-0.35, 0.35)),
+            "variant": len(cobbles) % 3, "mineral": int(rng.integers(0, 3)), "is_wet": (haw < 0.24),
         })
 
     solve_s = time.perf_counter() - t0
