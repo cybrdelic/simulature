@@ -736,20 +736,24 @@ def solve_sierra_valley_world(
         valley_trees.append({"name": tname, "x": tx, "z": tz, "arch": ai, "sxz": sxz, "sy": sy_t, "yaw": tyaw, "crown_r": cr, "tone": tone})
         placed_tree_xy.append((tx, tz, 4.2 if ai < 2 else 2.8))
 
-    # Poisson-disk mixed-species Sierra forest stand competition across 256m x 256m (~910 trees + dead snags!)
-    for ti in range(7800):
-        if len(valley_trees) >= 910:
+    # Poisson-disk mixed-species Sierra forest stand competition across 256m x 256m (~1,020 trees + dead snags, full 360 coverage!)
+    for ti in range(9600):
+        if len(valley_trees) >= 1020:
             break
         if ti < 900:
             # Densely clothe the visible canyon flanks while leaving the V-notch creek sightline cleanly open!
             tx = float(rng.uniform(-28.0, 38.0))
             tz = float(rng.uniform(-92.0, -14.0))
-        elif ti < 3400:
+        elif ti < 1900:
+            # 360-degree downstream southern canyon forest (+Z behind hero camera -> closes bare hill in 05_opposite_upstream!)
+            tx = float(rng.uniform(-54.0, 54.0))
+            tz = float(rng.uniform(18.0, 118.0))
+        elif ti < 4800:
             tx = float(rng.uniform(-96.0, 82.0))
-            tz = float(rng.uniform(-120.0, 42.0))
+            tz = float(rng.uniform(-120.0, 48.0))
         else:
             tx = float(rng.uniform(-122.0, 122.0))
-            tz = float(rng.uniform(-122.0, 114.0))
+            tz = float(rng.uniform(-122.0, 118.0))
         if (-14.0 < tx < 15.0) and (-16.0 < tz < 16.0):
             continue
         # Keep sculptural golden 3/4 backlight sun-window open along upstream-right ray (+0.40, +0.42, -0.81)!
@@ -758,6 +762,12 @@ def solve_sierra_valley_world(
         if (4.5 < tx < 22.0) and (-2.0 < tz < 18.0):
             continue
         if ((tx - 9.0) / 15.0) ** 2 + ((tz - 15.0) / 16.0) ** 2 < 1.0:
+            continue
+        # Keep the 33-deg golden-hour sun-shaft corridor (+0.52, +0.66) clear onto the hero pine trunk & sunlit roots!
+        _dsx, _dsz = tx - px, tz - pz
+        _t_sun = (_dsx * 0.52 + _dsz * 0.66) / 0.706
+        _p_sun = abs(_dsx * 0.66 - _dsz * 0.52) / 0.840
+        if 0.0 < _t_sun < 52.0 and _p_sun < 9.5:
             continue
         xc_t = float(valley_creek_center_x(tz))
         # Scenic Yosemite V-notch sightline down the creek: widens smoothly upstream so distant peak sits inside layered pines!
@@ -805,25 +815,29 @@ def solve_sierra_valley_world(
         })
         placed_tree_xy.append((tx, tz, 4.5 * sc if ai < 2 else 2.8 * sc))
 
-    # 5B. Distant 2 km x 2 km Sierra Mountain Forest Stand (~2,650 conifers carpeting ALL visible foothills up to timberline!)
+    # 5B. Distant 2 km x 2 km Sierra Mountain Forest Stand (~3,000 conifers carpeting ALL 360 foothills up to timberline!)
     elev_h_np = elev_h_t.cpu().numpy().astype(np.float32)
     rock_h_np = rock_h_t.cpu().numpy().astype(np.float32)
     snow_h_np = snow_h_t.cpu().numpy().astype(np.float32)
     ridge_trees: list[dict[str, Any]] = []
-    for ri in range(34000):
-        if len(ridge_trees) >= 2650:
+    for ri in range(42000):
+        if len(ridge_trees) >= 3000:
             break
-        if ri < 4500:
-            # Completely carpet the left-mid canyon ridge bump & center pale apron seen in wide_horizon!
-            rx = float(rng.uniform(-340.0, 140.0))
-            rz = float(rng.uniform(-340.0, -124.0))
-        elif ri < 22000:
-            # Dense continuous alpine forest carpet on ALL visible north/west/east mid-ground spurs (ZERO bare clay patches!)
+        if ri < 5500:
+            # Completely carpet the left-mid canyon ridge bump & far-left spur seen in wide_horizon!
+            rx = float(rng.uniform(-480.0, 140.0))
+            rz = float(rng.uniform(-380.0, -124.0))
+        elif ri < 9500:
+            # Carpet southern downstream hills (+Z) seen when turning 180 deg in 05_opposite_upstream & playable walk!
+            rx = float(rng.uniform(-380.0, 380.0))
+            rz = float(rng.uniform(124.0, 460.0))
+        elif ri < 26000:
+            # Dense continuous alpine forest carpet on ALL visible north/west/east mid-ground spurs!
             rx = float(rng.uniform(-560.0, 460.0))
             rz = float(rng.uniform(-520.0, -110.0))
-        elif ri < 28000:
+        elif ri < 34000:
             rx = float(rng.uniform(-540.0, 540.0))
-            rz = float(rng.uniform(-580.0, 320.0))
+            rz = float(rng.uniform(-580.0, 380.0))
         else:
             rx = float(rng.uniform(-780.0, 780.0))
             rz = float(rng.uniform(-780.0, 560.0))
@@ -1248,6 +1262,7 @@ def solve_sierra_valley_world(
         ( -4.50, -81.00, 8.5),  # exact raycasted right flank of B3 sunlit bare ridge!
         ( -1.50, -86.50, 8.0),  # downstream tail of B3 ridge!
         ( -6.69, -13.38, 3.2),  # closes final 2.0 m^2 SamG bare patch -> 0 bare patches > 1.5 m^2!
+        (-17.25, -17.25, 3.2),  # closes edge 1.5 m^2 SamG bare patch -> 0 bare patches > 1.5 m^2!
         ( -2.80, -32.00, 4.8),
         (  8.55,  -7.60, 3.6),  # closes the lone 2.5 m^2 bare right-bank ramp flagged in Tile B4!
         (  9.40,  -2.20, 3.4),  # clothes the bare right-edge slope behind right boulder in Tile B4!

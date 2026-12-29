@@ -971,8 +971,8 @@ def build_sierra_valley_world(
     mat_boulder_foam = PBRMaterialSpec(
         name="SierraCreek_BoulderFoamMask",
         base_color_png=pk_foam.albedo_rgba_png, normal_png=pk_foam.normal_png, orm_png=pk_foam.orm_png,
-        base_color_factor=(0.94, 0.97, 1.0, 1.0), normal_scale=0.65, ao_strength=0.40,
-        alpha_mode="MASK", alpha_cutoff=0.44, double_sided=True,
+        base_color_factor=(0.94, 0.97, 1.0, 1.0), normal_scale=0.60, ao_strength=0.35,
+        alpha_mode="MASK", alpha_cutoff=0.58, double_sided=True,
         cybr_surface={"thinTranslucency": 0.0},
     )
     # Blue-hazed weathered Yosemite granite material for 48 monumental instanced 3D ridge crag bastions!
@@ -1855,6 +1855,25 @@ def build_sierra_valley_world(
                 rotation=_quat_align_to_normal(float(lt["yaw"]), sn, tilt_blend=0.88),
                 scale=(sc, sc, sc),
             ))
+
+    # Subtle 3D physical peeling bark flake strips hugging the hero trunk silhouette edges (breaks smooth vertical profile!)
+    for pf_i in range(12):
+        h_pf = 0.72 + (pf_i / 11.0) * 3.15 + float(rng.uniform(-0.10, 0.10))
+        # Concentrate on the left/right silhouette limbs visible from the hero camera
+        side_ang = (0.28 if pf_i % 2 == 0 else (math.pi + 0.25)) + float(rng.uniform(-0.55, 0.55))
+        t_h = h_pf / 18.2
+        r_trk = 0.43 * (1.0 + 0.32 * math.exp(-h_pf / 1.15)) * ((1.0 - 0.82 * (t_h ** 1.1)) ** 0.90)
+        geot_pf = 1.0 - math.exp(-(h_pf + 0.25) / 2.8)
+        cx_pf = px + 0.38 * 0.65 * geot_pf * math.cos(pine_yaw) + 0.14 * 0.65 * geot_pf * math.sin(pine_yaw)
+        cz_pf = pz - 0.38 * 0.65 * geot_pf * math.sin(pine_yaw) + 0.14 * 0.65 * geot_pf * math.cos(pine_yaw)
+        fx_pf = cx_pf + math.cos(side_ang) * (r_trk - 0.012)
+        fz_pf = cz_pf + math.sin(side_ang) * (r_trk - 0.012)
+        instances.append(MeshInstance(
+            f"HeroTrunkPeelFlake_{pf_i:02d}", bark_slab_ids[pf_i % len(bark_slab_ids)],
+            translation=(fx_pf, py + h_pf, fz_pf),
+            rotation=_quat_from_euler_yxz(side_ang + math.pi * 0.5, math.pi * 0.5 + float(rng.uniform(0.10, 0.24)), float(rng.uniform(-0.16, 0.16))),
+            scale=(float(rng.uniform(0.28, 0.48)), float(rng.uniform(0.14, 0.26)), float(rng.uniform(0.45, 0.82))),
+        ))
 
     glb_path = out_dir / f"sierra_valley_s{seed}.glb"
     pack_stats = write_glb(glb_path, meshes, materials, instances=instances)

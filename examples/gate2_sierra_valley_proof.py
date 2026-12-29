@@ -43,7 +43,7 @@ def _run_1080p_realtime_benchmark(glb_path: Path, out_png: Path, cam_pos: tuple[
         "--cam-pos", p, "--cam-target", t, "--focal", f"{focal_mm:.2f}",
         "--sun-dir", "0.52,0.54,0.66", "--sun-intensity", "185000",
         "--sun-color", "1.0,0.77,0.42", "--sky-exposure", "1.36",
-        "--cloud-cover", "0.26", "--fog", "0.0052", "--caustics", "1.35",
+        "--cloud-cover", "0.34", "--fog", "0.0052", "--caustics", "1.35",
         "--tone-mapper", "agx", "--contrast", "1.08", "--saturation", "1.06",
         "--exp-comp", "1.22",
         "--frames", "60", "--render-frame", str(out_png),
@@ -82,7 +82,7 @@ def _run_6_lighting_audit(glb_path: Path, out_dir: Path, sheet_path: Path, cam_p
         aether_cache.unlink()
 
     conds = [
-        ("01_golden_hour",  "1. Golden Hour Raking Sun (33 deg + AgX Filmic HDR)",   "0.52,0.54,0.66", "185000", "1.0,0.77,0.42",  "1.36", "0.26", "0.0052", "1.22"),
+        ("01_golden_hour",  "1. Golden Hour Raking Sun (33 deg + AgX Filmic HDR)",   "0.52,0.54,0.66", "185000", "1.0,0.77,0.42",  "1.36", "0.34", "0.0052", "1.22"),
         ("02_backlit_gold", "2. V-Notch Backlit God-Rays (37 deg Down Canyon)",       "0.24,0.60,-0.76","188000", "1.0,0.80,0.46",  "1.32", "0.26", "0.0056", "1.32"),
         ("03_high_noon",    "3. High-Noon Overhead Sun (68 deg + Bright Stream)",     "0.22,0.93,0.30", "140000", "1.0,0.97,0.90",  "1.26", "0.24", "0.0032", "0.92"),
         ("04_raking_side",  "4. Dramatic Cross-Side Raking Sun (Long Shadows)",       "0.68,0.46,0.56", "186000", "1.0,0.75,0.40",  "1.24", "0.28", "0.0052", "1.24"),
@@ -266,7 +266,7 @@ def _render_world(meta: dict, skip_lighting: bool = False) -> None:
         sky_exposure=1.36,
         exp_comp=1.22,
         fog_density=0.0052,
-        cloud_cover=0.26,
+        cloud_cover=0.34,
         tone_mapper="agx",
         contrast=1.08,
         saturation=1.06,

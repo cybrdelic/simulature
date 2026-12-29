@@ -997,8 +997,8 @@ def _compute_flow_aligned_tree_uvs(
         if spline_data:
             tri_c = pos[tris].mean(axis=1)
             tri_r = np.hypot(tri_c[:, 0] - np.interp(tri_c[:, 1], [-1, 10], [0, base_lean_xz[0] * 0.5]), tri_c[:, 2])
-            # Smooth longitudinal metric outer-root UVs covering the full flared root knees -> ZERO transverse zebra stretch in B2!
-            root_tri_mask = (tri_r > (dbh_m * 0.78)) & (tri_c[:, 1] < 0.85)
+            # Smooth longitudinal metric outer-root UVs starting past the foreground macro knee -> ZERO macro UV seam!
+            root_tri_mask = (tri_r > (dbh_m * 0.94)) & (tri_c[:, 1] < 0.74)
             if np.any(root_tri_mask):
                 r_tidx = np.nonzero(root_tri_mask)[0]
                 tc = tri_c[r_tidx]  # (M, 3)
@@ -1290,7 +1290,7 @@ def build_sierra_fir_geometry(
     crown_base = 2.6 * h_scale
     crown_top = height_m - 0.15
     crown_center = np.array([trunk_pts[n_trunk // 2, 0], 0.52 * height_m, trunk_pts[n_trunk // 2, 2]])
-    n_whorls = 21 if lod1 else 25
+    n_whorls = 23 if lod1 else 28
     golden_ang = math.pi * (3.0 - math.sqrt(5.0))
 
     # Short naturally drooping lower dead stubs (zero horizontal coat-rack bars!)
@@ -1313,14 +1313,14 @@ def build_sierra_fir_geometry(
         base_yaw = w_i * golden_ang * 1.6 + float(rng.uniform(-0.28, 0.28))
 
         for l_i in range(n_limbs):
-            if 0 < w_i < n_whorls - 3 and rng.random() < 0.20:
+            if 0 < w_i < n_whorls - 3 and rng.random() < 0.14:
                 continue
             yaw = base_yaw + (2.0 * math.pi * l_i / n_limbs) + float(rng.uniform(-0.38, 0.38))
             o, tr = _sample_t(wh + float(rng.uniform(-0.20, 0.20)))
-            b_len = max(0.42, max_reach * float(rng.uniform(0.72, 1.26)))
-            is_dead_bough = (wt < 0.48 and rng.random() < 0.14)
+            b_len = max(0.46, max_reach * float(rng.uniform(0.76, 1.26)))
+            is_dead_bough = (wt < 0.36 and rng.random() < 0.11)
             horiz = np.array([math.cos(yaw), 0.0, math.sin(yaw)])
-            droop = (-0.52 if is_dead_bough else -0.40 * (1.0 - 0.72 * wt)) + float(rng.uniform(-0.10, 0.10))
+            droop = (-0.52 if is_dead_bough else -0.38 * (1.0 - 0.72 * wt)) + float(rng.uniform(-0.10, 0.10))
             p0 = o + horiz * (tr * 0.45)
             p1 = p0 + horiz * (b_len * 0.55) + np.array([0.0, droop * b_len * 0.55, 0.0])
             p2 = p0 + horiz * b_len + np.array([0.0, (droop * 0.42 + (0.04 if is_dead_bough else 0.16)) * b_len, 0.0])
@@ -1328,11 +1328,11 @@ def build_sierra_fir_geometry(
             if is_dead_bough:
                 continue
 
-            # Compact, deeply-cupped 3D crossed-rosette fir tufts exposing dark inner boughs & sky voids (ZERO flat green paper fans!)
+            # Wind-feathered 3D crossed-rosette fir boughs (lush natural spire in wide vista + crisp internal branches in A3!)
             if lod1:
-                stations = [(p2, 3, 0.96), (p1, 2, 0.90), (0.38 * p2 + 0.62 * p0, 1, 0.80)]
+                stations = [(p2, 3, 1.04), (p1, 2, 0.96), (0.38 * p2 + 0.62 * p0, 2, 0.88)]
             else:
-                stations = [(p2, 4, 0.98), (p1, 3, 0.92), (0.38 * p2 + 0.62 * p0, 2, 0.82)]
+                stations = [(p2, 4, 1.06), (p1, 3, 0.98), (0.38 * p2 + 0.62 * p0, 2, 0.90)]
             for pos_f, f_cnt, f_scl in stations:
                 for ci in range(f_cnt):
                     ya = (2.0 * math.pi * ci / max(1, f_cnt)) + float(rng.uniform(-0.58, 0.58))
@@ -1341,10 +1341,10 @@ def build_sierra_fir_geometry(
                     for ck in range(2):
                         roll = float(rng.uniform(0.42, 0.96)) * (1.0 if ck == 0 else -1.0)
                         up_h = _normalize(np.array([math.sin(roll) * (-fd[2]), math.cos(roll), math.sin(roll) * fd[0]]))
-                        fl = float(rng.uniform(0.66, 0.98)) * f_scl * (1.08 if lod1 else 0.96) * (0.74 + 0.30 * (1.0 - wt * 0.42))
+                        fl = float(rng.uniform(0.72, 1.04)) * f_scl * (1.10 if lod1 else 0.98) * (0.76 + 0.28 * (1.0 - wt * 0.42))
                         _add_curved_foliage_frond(
-                            foliage, pos_f - fd * (fl * 0.20), fd, up_h, fl, fl * 0.72,
-                            int(rng.integers(0, 2)), crown_center, arch_droop=0.32, v_cup=0.30,
+                            foliage, pos_f - fd * (fl * 0.20), fd, up_h, fl, fl * 0.74,
+                            int(rng.integers(0, 2)), crown_center, arch_droop=0.30, v_cup=0.28,
                         )
 
     # Pointed ragged alpine fir spire apex (tapers cleanly to a narrow natural leader — ZERO flat mushroom cap!)
